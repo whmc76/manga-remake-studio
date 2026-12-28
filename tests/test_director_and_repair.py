@@ -1349,3 +1349,54 @@ async def test_analyze_pages_auto_heals_gate_blocked_plan_once(tmp_path: Path) -
     assert "LAYOUT_MISMATCH" in calls[1]
     assert len(manifest.pages[0].panel_breakdown) == 2
     assert pipe.validate_page_plan(0).passed is True
+
+
+@pytest.mark.asyncio
+async def test_wait_for_external_gpu_lease_pauses_until_clear(tmp_path: Path) -> None:
+    manga = tmp_path / "gpu_wait_book"
+    out = tmp_path / "out"
+    _make_two_panel_manga(manga / "001.jpg")
+    manifest = open_or_create_project(manga, out)
+    events: list[dict] = []
+    pipe = MangaPipeline(
+        AppConfig(output_root=str(out), llm_base_url="http://127.0.0.1:30500/v1"),
+        manifest,
+        emit=events.append,
+    )
+
+    responses = [
+        {"active": [{"owner": "cwaf-build", "resource": "cwaf-unity-build", "internal": False}], "queue": []},
+        {"active": [], "queue": []},
+    ]
+    idx = 0
+
+    class FakeResp:
+        def __init__(self, payload: dict) -> None:
+            self.status_code = 200
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url: str):
+            nonlocal idx
+            p = responses[min(idx, len(responses) - 1)]
+            idx += 1
+            return FakeResp(p)
+
+    with patch("manga_remake.pipeline.httpx.AsyncClient", FakeClient):
+        await pipe._wait_for_external_gpu_lease(poll_interval_s=0.01)
+
+    assert idx == 2
+    assert any("cwaf-build" in str(e.get("message", "")) for e in events)
+    assert any("已释放" in str(e.get("message", "")) for e in events)

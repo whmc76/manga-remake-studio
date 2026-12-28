@@ -13,6 +13,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, Callable, Literal
 
+import httpx
 from PIL import Image
 from pydantic import BaseModel, Field, model_validator
 
@@ -644,6 +645,58 @@ class MangaPipeline:
         except Exception:
             return None
 
+    async def _wait_for_external_gpu_lease(
+        self,
+        cancel_event: asyncio.Event | None = None,
+        *,
+        poll_interval_s: float = 5.0,
+    ) -> None:
+        """Cooperatively wait when local-inference (:30500) reports an active external GPU lease."""
+        base_url = (self.config.llm_base_url or "").strip()
+        if base_url and ":30500" not in base_url:
+            return
+
+        waited_since: float | None = None
+        last_notice = 0.0
+        while True:
+            if cancel_event and cancel_event.is_set():
+                raise asyncio.CancelledError("Cancelled while waiting for external GPU lease.")
+            blocker: dict[str, Any] | None = None
+            try:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(1.5)) as client:
+                    resp = await client.get("http://127.0.0.1:30500/gpu/status")
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        for item in data.get("active") or []:
+                            if isinstance(item, dict) and not item.get("internal", False):
+                                blocker = item
+                                break
+            except Exception:
+                return
+
+            if blocker is None:
+                if waited_since is not None:
+                    self._emit_status(
+                        type="stage",
+                        stage="gpu_wait",
+                        message=f"外部 GPU 租约已释放（等待 {round(time.monotonic() - waited_since)}s），继续执行...",
+                    )
+                return
+
+            now = time.monotonic()
+            if waited_since is None:
+                waited_since = now
+            if (now - last_notice) >= 60.0 or last_notice == 0.0:
+                last_notice = now
+                owner = str(blocker.get("owner") or "external")
+                resource = str(blocker.get("resource") or "gpu")
+                self._emit_status(
+                    type="stage",
+                    stage="gpu_wait",
+                    message=f"GPU 正被外部任务占用（{owner}/{resource}），等待其自动释放后继续...",
+                )
+            await asyncio.sleep(poll_interval_s)
+
     async def ensure_whole_book_understood(
         self,
         cancel_event: asyncio.Event | None = None,
@@ -915,6 +968,7 @@ class MangaPipeline:
                         complete=False,
                         message=f"全书紧凑扫描 {c_idx + 1}/{total_c}（页 {batch[0] + 1}-{batch[-1] + 1}，已存 {len(notes_by_idx)}/{total_pages}）...",
                     )
+                    await self._wait_for_external_gpu_lease(cancel_event)
                     notes, prev_state = await self._scan_compact_with_split(
                         chunk_pages,
                         total_pages=total_pages,
@@ -964,6 +1018,7 @@ class MangaPipeline:
                     complete=False,
                     message=f"重点精读扫描 {d_idx + 1}/{total_d}（页 {batch[0] + 1}-{batch[-1] + 1}）...",
                 )
+                await self._wait_for_external_gpu_lease(cancel_event)
                 notes, prev_state = await self._scan_deep_with_split(
                     chunk_pages,
                     total_pages=total_pages,
@@ -1031,6 +1086,7 @@ class MangaPipeline:
                     complete=False,
                     message=f"分层窗口归纳 {w_pos}/{len(ranges)}（核心页 {cs + 1}-{ce + 1}）...",
                 )
+                await self._wait_for_external_gpu_lease(cancel_event)
                 sub_wins = await self._reduce_window_with_split(
                     notes_by_idx,
                     cs,
@@ -1309,6 +1365,7 @@ class MangaPipeline:
                 merged_guidance = "\n".join(
                     g for g in (extra_guidance.strip(), _heal_guidance.strip()) if g
                 )
+                await self._wait_for_external_gpu_lease(cancel_event)
                 active_vlm = self._active_vlm_for()
                 try:
                     plan = await active_vlm.plan_page_edit(
@@ -1388,7 +1445,7 @@ class MangaPipeline:
                 raise
             except Exception as exc:
                 page.status = "error"
-                page.error = str(exc)
+                page.error = str(exc).strip() or type(exc).__name__
                 self.manifest.save()
                 self._emit_status(
                     type="page_update",
@@ -1444,6 +1501,7 @@ class MangaPipeline:
                 message=f"批量规划分镜（页 {[i + 1 for i in chunk]}）...",
             )
 
+            await self._wait_for_external_gpu_lease(cancel_event)
             t_batch = time.monotonic()
             plans_by_idx: dict[int, Any] = {}
             active_vlm = self._active_vlm_for()
@@ -1698,7 +1756,7 @@ class MangaPipeline:
                 raise
             except Exception as exc:
                 page.status = "error"
-                page.error = str(exc)
+                page.error = str(exc).strip() or type(exc).__name__
                 self.manifest.save()
                 self._emit_status(
                     type="page_update",
@@ -2408,7 +2466,7 @@ class MangaPipeline:
                     raise
                 except Exception as exc:
                     page.status = "error"
-                    page.error = str(exc)
+                    page.error = str(exc).strip() or type(exc).__name__
                     self.manifest.save()
                     self._emit_status(
                         type="page_update",
