@@ -1400,3 +1400,62 @@ async def test_wait_for_external_gpu_lease_pauses_until_clear(tmp_path: Path) ->
     assert idx == 2
     assert any("cwaf-build" in str(e.get("message", "")) for e in events)
     assert any("已释放" in str(e.get("message", "")) for e in events)
+
+
+@pytest.mark.asyncio
+async def test_translate_and_render_call_external_gpu_wait(tmp_path: Path) -> None:
+    import io
+    from PIL import Image
+    from manga_remake.styles import TextMode
+
+    manga = tmp_path / "gpu_wait_stages"
+    out = tmp_path / "out"
+    _make_two_panel_manga(manga / "001.jpg")
+    manifest = open_or_create_project(manga, out)
+    manifest.target_language = "zh-CN"
+    manifest.text_mode = TextMode.TRANSLATE_RETYPESET
+    manifest.book_memory.source_language = "ja"
+    manifest.pages[0].edit_prompt = "Full page beach remake"
+    manifest.save()
+
+    pipe = MangaPipeline(
+        AppConfig(
+            output_root=str(out),
+            llm_base_url="http://127.0.0.1:30500/v1",
+            panel_by_panel=False,
+        ),
+        manifest,
+    )
+
+    wait_calls: list[str] = []
+
+    async def fake_wait(cancel_event=None, **kw):
+        wait_calls.append("wait")
+
+    async def fake_extract(*args, **kw):
+        wait_calls.append("translate")
+        return []
+
+    buf = io.BytesIO()
+    Image.new("RGB", (200, 300), (220, 220, 220)).save(buf, format="PNG")
+    fake_png = buf.getvalue()
+
+    async def fake_exec(*args, **kw):
+        wait_calls.append("render")
+        return fake_png, {}
+
+    with (
+        patch.object(pipe, "_wait_for_external_gpu_lease", side_effect=fake_wait),
+        patch("manga_remake.pipeline.extract_and_translate_bubbles", side_effect=fake_extract),
+        patch.object(pipe.comfy, "probe", return_value={"ok": True, "url": "http://127.0.0.1:8510", "object_info": {}, "has_qwen21_node": True, "has_qwen21_cache": False}),
+        patch.object(pipe.comfy, "upload_image", return_value="up.png"),
+        patch.object(pipe.comfy, "execute_workflow", side_effect=fake_exec),
+        patch.object(pipe.comfy, "free_vram", return_value=True),
+        patch.object(pipe.vlm, "unload_vram", return_value=True),
+        patch("manga_remake.pipeline.auto_select_models", return_value={}),
+        patch("manga_remake.pipeline.build_qwen21_workflow", return_value={"1": {}}),
+    ):
+        await pipe.translate_pages([0], force=True, auto_retypeset=False)
+        await pipe.render_pages([0], force=True)
+
+    assert wait_calls == ["wait", "translate", "wait", "render"]

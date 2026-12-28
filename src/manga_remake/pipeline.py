@@ -1706,6 +1706,7 @@ class MangaPipeline:
                     self.manifest.pages,
                     window=self.config.context_window,
                 )
+                await self._wait_for_external_gpu_lease(cancel_event)
                 if has_bubbles and not force:
                     updated_bubbles = await translate_existing_bubbles(
                         self.vlm,
@@ -2300,6 +2301,7 @@ class MangaPipeline:
                                 total=len(indices),
                                 message=f"ComfyUI 高清逐格渲染 {page.filename} · 第 {p_i + 1}/{len(detected_panels)} 格...",
                             )
+                            await self._wait_for_external_gpu_lease(cancel_event)
                             p_bytes, _meta = await self.comfy.execute_workflow(
                                 comfy_url,
                                 _build_wf(
@@ -2409,6 +2411,7 @@ class MangaPipeline:
                             backend=backend_caps,
                             erase_sfx=(text_mode != TextMode.PRESERVE_ORIGINAL_BUBBLES),
                         )
+                        await self._wait_for_external_gpu_lease(cancel_event)
                         img_bytes, _meta = await self.comfy.execute_workflow(
                             comfy_url,
                             _build_wf(
@@ -2637,6 +2640,7 @@ class MangaPipeline:
             }
             src_crop = crop_panel(src_path, dp)
             ren_bytes = Path(art.image_path).read_bytes()
+            await self._wait_for_external_gpu_lease(cancel_event=None)
             audit = await self.vlm.critique_panel(
                 source_crop=src_crop,
                 rendered_crop=ren_bytes,
@@ -2820,6 +2824,7 @@ class MangaPipeline:
                         filename_prefix=prefix,
                     )
 
+                await self._wait_for_external_gpu_lease(cancel_event)
                 p_bytes, _meta = await self.comfy.execute_workflow(comfy_url, wf, cancel_event=cancel_event)
                 p_file = page_panel_dir / f"p{dp.panel_index:02d}.png"
                 p_tmp = p_file.with_suffix(".png.tmp")
