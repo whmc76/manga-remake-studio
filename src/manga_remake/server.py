@@ -170,11 +170,38 @@ class AppState:
                 pass
 
 
+def _auto_restore_last_project(config: AppConfig) -> ProjectManifest | None:
+    """Restore the last opened manga project on startup without ever blocking server launch."""
+    try:
+        if config.last_project_path.strip():
+            last_p = Path(config.last_project_path.strip()).expanduser()
+            if last_p.exists():
+                return open_or_create_project(last_p, config.output_root)
+        out_root = Path(config.output_root).expanduser().resolve()
+        if out_root.exists():
+            manifests = sorted(
+                out_root.glob("*/project_manifest.json"),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            for mf in manifests:
+                try:
+                    loaded = ProjectManifest.load(mf)
+                    if loaded.source_dir and Path(loaded.source_dir).exists():
+                        return open_or_create_project(loaded.source_dir, config.output_root)
+                except Exception:
+                    continue
+    except Exception:
+        return None
+    return None
+
+
 def create_app(initial_config: AppConfig | None = None) -> FastAPI:
     app = FastAPI(title="Manga Remake Studio", version="0.2.0")
     state = AppState()
     if initial_config is not None:
         state.config = initial_config
+    state.manifest = _auto_restore_last_project(state.config)
     app.state.studio = state
 
     def _serialize_page(p: Any, m: ProjectManifest) -> dict[str, Any]:
@@ -357,6 +384,8 @@ def create_app(initial_config: AppConfig | None = None) -> FastAPI:
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         state.manifest = manifest
+        state.config.last_project_path = manifest.source_dir
+        save_config(state.config)
         state.emit({"type": "project_opened", "name": manifest.name})
         return {"project": _serialize_manifest(manifest)}
 
@@ -385,6 +414,8 @@ def create_app(initial_config: AppConfig | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail="上传文件中没有支持的图片或 .cbz/.zip 压缩包。")
         manifest = open_or_create_project(target, state.config.output_root)
         state.manifest = manifest
+        state.config.last_project_path = manifest.source_dir
+        save_config(state.config)
         state.emit({"type": "project_opened", "name": manifest.name})
         return {"project": _serialize_manifest(manifest)}
 
@@ -455,6 +486,7 @@ def create_app(initial_config: AppConfig | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Page index out of range.")
         page = m.pages[index]
         page.bubbles = list(req.bubbles)
+        page.bubbles_user_edited = True
         m.save()
         return {"page": _serialize_page(page, m)}
 
@@ -567,6 +599,19 @@ def create_app(initial_config: AppConfig | None = None) -> FastAPI:
                 page_index=req.page_index,
                 panel_indices=req.panel_indices,
                 cancel_event=cancel,
+            ),
+        )
+
+    @app.post("/api/jobs/plan-book")
+    async def api_job_plan_book(req: JobRequest) -> dict[str, Any]:
+        m = _require_manifest()
+        pipe = MangaPipeline(state.config, m, emit=state.emit)
+        return await _run_job(
+            "plan_book",
+            lambda cancel: pipe.plan_whole_book(
+                page_indices=req.page_indices or None,
+                cancel_event=cancel,
+                force=req.force,
             ),
         )
 

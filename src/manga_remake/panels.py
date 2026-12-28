@@ -120,63 +120,75 @@ def _xy_cut_recursive(
     if tw < min_panel_w or th < min_panel_h or depth >= 6:
         return [(tx1, ty1, tx2, ty2)]
 
-    # Build local sub-masks
-    row_white = [
-        sum(1 for px in gray_bytes[y * img_w + tx1 : y * img_w + tx2] if px >= 240) >= tw * 0.98
-        for y in range(ty1, ty2)
-    ]
-    h_gutters = _find_gutters(row_white, min_gutter_px, int(th * 0.08), int(th * 0.92))
-    if h_gutters:
-        # Split top-to-bottom bands along horizontal white gutters.
-        bands: list[tuple[int, int, int, int]] = []
-        cur_y = ty1
-        for gs, ge in h_gutters:
-            by2 = ty1 + gs
-            if by2 - cur_y >= min_panel_h:
+    # Pass 1: strict 98% pure-white gutters (unchanged behavior for clean pages).
+    def _split_at_ratio(white_ratio: float, min_g: int) -> list[tuple[int, int, int, int]] | None:
+        thresh_px = 238 if white_ratio < 0.95 else 240
+        row_white = [
+            sum(1 for px in gray_bytes[y * img_w + tx1 : y * img_w + tx2] if px >= thresh_px) >= tw * white_ratio
+            for y in range(ty1, ty2)
+        ]
+        h_gutters = _find_gutters(row_white, min_g, int(th * 0.08), int(th * 0.92))
+        if h_gutters:
+            bands: list[tuple[int, int, int, int]] = []
+            cur_y = ty1
+            for gs, ge in h_gutters:
+                by2 = ty1 + gs
+                if by2 - cur_y >= min_panel_h:
+                    bands.extend(
+                        _xy_cut_recursive(
+                            gray_bytes, img_w, tx1, cur_y, tx2, by2,
+                            min_gutter_px, min_panel_w, min_panel_h, depth + 1,
+                        )
+                    )
+                cur_y = ty1 + ge
+            if ty2 - cur_y >= min_panel_h:
                 bands.extend(
                     _xy_cut_recursive(
-                        gray_bytes, img_w, tx1, cur_y, tx2, by2,
+                        gray_bytes, img_w, tx1, cur_y, tx2, ty2,
                         min_gutter_px, min_panel_w, min_panel_h, depth + 1,
                     )
                 )
-            cur_y = ty1 + ge
-        if ty2 - cur_y >= min_panel_h:
-            bands.extend(
-                _xy_cut_recursive(
-                    gray_bytes, img_w, tx1, cur_y, tx2, ty2,
-                    min_gutter_px, min_panel_w, min_panel_h, depth + 1,
-                )
-            )
-        if bands:
-            return bands
+            if len(bands) >= 2:
+                return bands
 
-    col_white = [
-        sum(1 for y in range(ty1, ty2) if gray_bytes[y * img_w + x] >= 240) >= th * 0.98
-        for x in range(tx1, tx2)
-    ]
-    v_gutters = _find_gutters(col_white, min_gutter_px, int(tw * 0.08), int(tw * 0.92))
-    if v_gutters:
-        # Split right-to-left columns (Japanese manga reading order!).
-        cols_raw: list[tuple[int, int]] = []
-        cur_x = tx1
-        for gs, ge in v_gutters:
-            cx2 = tx1 + gs
-            if cx2 - cur_x >= min_panel_w:
-                cols_raw.append((cur_x, cx2))
-            cur_x = tx1 + ge
-        if tx2 - cur_x >= min_panel_w:
-            cols_raw.append((cur_x, tx2))
+        col_white = [
+            sum(1 for y in range(ty1, ty2) if gray_bytes[y * img_w + x] >= thresh_px) >= th * white_ratio
+            for x in range(tx1, tx2)
+        ]
+        v_gutters = _find_gutters(col_white, min_g, int(tw * 0.08), int(tw * 0.92))
+        if v_gutters:
+            cols_raw: list[tuple[int, int]] = []
+            cur_x = tx1
+            for gs, ge in v_gutters:
+                cx2 = tx1 + gs
+                if cx2 - cur_x >= min_panel_w:
+                    cols_raw.append((cur_x, cx2))
+                cur_x = tx1 + ge
+            if tx2 - cur_x >= min_panel_w:
+                cols_raw.append((cur_x, tx2))
 
-        cols_out: list[tuple[int, int, int, int]] = []
-        for cx1, cx2 in reversed(cols_raw):
-            cols_out.extend(
-                _xy_cut_recursive(
-                    gray_bytes, img_w, cx1, ty1, cx2, ty2,
-                    min_gutter_px, min_panel_w, min_panel_h, depth + 1,
+            cols_out: list[tuple[int, int, int, int]] = []
+            for cx1, cx2 in reversed(cols_raw):
+                cols_out.extend(
+                    _xy_cut_recursive(
+                        gray_bytes, img_w, cx1, ty1, cx2, ty2,
+                        min_gutter_px, min_panel_w, min_panel_h, depth + 1,
+                    )
                 )
-            )
-        if cols_out:
-            return cols_out
+            if len(cols_out) >= 2:
+                return cols_out
+        return None
+
+    strict = _split_at_ratio(0.98, min_gutter_px)
+    if strict:
+        return strict
+
+    # Pass 2: bounded relaxed fallback (88% white, thicker gutter) ONLY on large unsplit regions
+    # where a tiny hair/bubble/SFX overlap crosses a real white gutter.
+    if depth <= 2 and tw >= min_panel_w * 2.8 and th >= min_panel_h * 3.0:
+        relaxed = _split_at_ratio(0.88, max(3, min_gutter_px))
+        if relaxed:
+            return relaxed
 
     return [(tx1, ty1, tx2, ty2)]
 

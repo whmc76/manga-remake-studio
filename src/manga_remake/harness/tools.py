@@ -838,6 +838,36 @@ def build_manga_tools(
             handler=_repair_panels_gpu,
         )
     )
+    async def _plan_whole_book(page_range: str = "", force: bool = False) -> ToolResult:
+        indices = parse_page_range(page_range, len(m.pages)) if page_range.strip() else None
+        summary = await pipeline.plan_whole_book(
+            page_indices=indices,
+            cancel_event=cancel_event,
+            force=force,
+        )
+        return ToolResult(
+            ok=True,
+            summary=(
+                f"Whole-book director plan ready: {summary['planned']}/{summary['total']} planned, "
+                f"{len(summary['gate_blocked'])} gate-blocked."
+            ),
+            data=summary,
+        )
+
+    reg.register(
+        ToolSpec(
+            name="plan_whole_book",
+            description="Generate the one-shot batched Director Plan across the whole book (or a 1-based page_range): Map -> Reduce -> batched multi-page plans -> Pre-Render Gate.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "page_range": {"type": "string", "description": "Optional 1-based range like '1-8' or empty for all pages."},
+                    "force": {"type": "boolean"},
+                },
+            },
+            handler=_plan_whole_book,
+        )
+    )
     reg.register(
         ToolSpec(
             name="finish_task",

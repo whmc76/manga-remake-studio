@@ -359,7 +359,10 @@ def test_v1_to_v2_manifest_migration_and_legacy_config(tmp_path: Path) -> None:
     assert loaded.steps == 6
 
 
-def test_api_endpoints_retypeset_and_cbz_export(tmp_path: Path) -> None:
+def test_api_endpoints_retypeset_and_cbz_export(tmp_path: Path, monkeypatch) -> None:
+    from manga_remake import server as _server
+
+    monkeypatch.setattr(_server, "save_config", lambda _cfg: None)
     manga = tmp_path / "book"
     out_root = tmp_path / "out"
     _make_sample_image(manga / "000.png", size=(600, 900), mode="RGBA", color=(20, 30, 40, 255))

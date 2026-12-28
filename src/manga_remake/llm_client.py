@@ -77,12 +77,215 @@ class PagePlan(BaseModel):
     chapter_id: str = ""
     scene_id: str = ""
     dialogue_read: list[str] = Field(default_factory=list)
+    bubble_boxes: list[list[float]] = Field(default_factory=list)
     panel_breakdown: list[PanelDetail] = Field(default_factory=list)
     color_decisions: dict[str, str] = Field(default_factory=dict)
     scene_summary: str = ""
     characters_present: list[str] = Field(default_factory=list)
     edit_prompt: str
     negative_prompt: str = ""
+
+
+def _coerce_transition(raw_t: Any) -> str:
+    t_val = str(raw_t or "start").strip().lower().replace("-", "_").replace(" ", "_")
+    if t_val in _VALID_TRANSITIONS:
+        return t_val
+    if "hard" in t_val or ("scene" in t_val and "cut" in t_val):
+        return "hard_scene_cut"
+    if "time" in t_val or "skip" in t_val:
+        return "time_skip"
+    if "angle" in t_val or "same" in t_val:
+        return "same_scene_angle_cut"
+    if "cont" in t_val or "action" in t_val:
+        return "continuous_action"
+    return "start"
+
+
+def _normalize_bubble_boxes(raw_boxes: Any) -> list[list[float]]:
+    out: list[list[float]] = []
+    if not isinstance(raw_boxes, list):
+        return out
+    for item in raw_boxes:
+        if not isinstance(item, (list, tuple)) or len(item) != 4:
+            continue
+        try:
+            x1, y1, x2, y2 = (float(v) for v in item)
+        except (TypeError, ValueError):
+            continue
+        if max(abs(x1), abs(y1), abs(x2), abs(y2)) > 1.5:
+            x1, y1, x2, y2 = x1 / 1000.0, y1 / 1000.0, x2 / 1000.0, y2 / 1000.0
+        x1 = max(0.0, min(1.0, x1))
+        y1 = max(0.0, min(1.0, y1))
+        x2 = max(0.0, min(1.0, x2))
+        y2 = max(0.0, min(1.0, y2))
+        if x2 > x1 + 0.01 and y2 > y1 + 0.01:
+            out.append([round(x1, 4), round(y1, 4), round(x2, 4), round(y2, 4)])
+    return out
+
+
+def _parse_panel_actors(raw_actors: Any) -> list[PanelActor]:
+    actors: list[PanelActor] = []
+    for a in raw_actors or []:
+        if not isinstance(a, dict):
+            continue
+        res = str(a.get("resolution") or "unknown").strip().lower()
+        if res not in ("confirmed", "provisional", "unknown"):
+            res = "unknown"
+        actors.append(
+            PanelActor(
+                char_id=(str(a.get("char_id")).strip() or None) if a.get("char_id") else None,
+                resolution=res,  # type: ignore[arg-type]
+                evidence_ids=[str(e).strip() for e in (a.get("evidence_ids") or []) if str(e).strip()],
+            )
+        )
+    return actors
+
+
+def _parse_page_plan_dict(
+    raw: dict[str, Any],
+    *,
+    style: StylePreset,
+    text_mode: TextMode,
+    context_slice: ContextSlice,
+    detected_panels: list[Any] | None = None,
+    require_exact_panel_match: bool = False,
+) -> PagePlan | None:
+    edit_prompt = str(raw.get("edit_prompt", "")).strip()
+    if not edit_prompt:
+        if require_exact_panel_match:
+            return None
+        raise ValueError("VLM response did not include a non-empty edit_prompt.")
+
+    role = _coerce_role(raw.get("page_role") or context_slice.page_role)
+    raw_panels = [p for p in (raw.get("panel_breakdown") or []) if isinstance(p, dict)]
+    panel_breakdown: list[PanelDetail] = []
+    if detected_panels and raw_panels:
+        expected_by_idx = {int(dp.panel_index): dp for dp in detected_panels}
+        by_idx: dict[int, dict[str, Any]] = {}
+        for i, p in enumerate(raw_panels):
+            default_idx = int(detected_panels[i].panel_index) if i < len(detected_panels) else i + 1
+            p_idx = _coerce_int(p.get("panel_index"), default_idx)
+            if p_idx in expected_by_idx and p_idx not in by_idx:
+                by_idx[p_idx] = p
+        for dp in detected_panels:
+            p = by_idx.get(int(dp.panel_index))
+            if p is None:
+                continue
+            panel_breakdown.append(
+                PanelDetail(
+                    panel_index=int(dp.panel_index),
+                    scene_id=(str(p.get("scene_id")).strip() or None) if p.get("scene_id") else None,
+                    actors=_parse_panel_actors(p.get("actors")),
+                    location=str(p.get("location", "")).strip(),
+                    indoor_or_outdoor=_coerce_env(p.get("indoor_or_outdoor")),  # type: ignore[arg-type]
+                    ground_material=str(p.get("ground_material", "")).strip(),
+                    lighting=str(p.get("lighting", "")).strip(),
+                    characters_and_outfits=[
+                        str(x).strip() for x in (p.get("characters_and_outfits") or []) if str(x).strip()
+                    ],
+                    characters_in_panel=[
+                        str(x).strip() for x in (p.get("characters_in_panel") or []) if str(x).strip()
+                    ],
+                    subject_gender=_coerce_subject_gender(p.get("subject_gender")),  # type: ignore[arg-type]
+                    action=str(p.get("action", "")).strip(),
+                    scene_group=str(p.get("scene_group", "")).strip(),
+                    transition_from_prev=_coerce_transition(p.get("transition_from_prev")),  # type: ignore[arg-type]
+                    continuity_note=str(p.get("continuity_note", "")).strip(),
+                    edit_prompt=str(p.get("edit_prompt", "")).strip(),
+                    bbox=list(dp.bbox),
+                )
+            )
+    else:
+        for i, p in enumerate(raw_panels):
+            panel_breakdown.append(
+                PanelDetail(
+                    panel_index=_coerce_int(p.get("panel_index"), i + 1),
+                    scene_id=(str(p.get("scene_id")).strip() or None) if p.get("scene_id") else None,
+                    actors=_parse_panel_actors(p.get("actors")),
+                    location=str(p.get("location", "")).strip(),
+                    indoor_or_outdoor=_coerce_env(p.get("indoor_or_outdoor")),  # type: ignore[arg-type]
+                    ground_material=str(p.get("ground_material", "")).strip(),
+                    lighting=str(p.get("lighting", "")).strip(),
+                    characters_and_outfits=[
+                        str(x).strip() for x in (p.get("characters_and_outfits") or []) if str(x).strip()
+                    ],
+                    characters_in_panel=[
+                        str(x).strip() for x in (p.get("characters_in_panel") or []) if str(x).strip()
+                    ],
+                    subject_gender=_coerce_subject_gender(p.get("subject_gender")),  # type: ignore[arg-type]
+                    action=str(p.get("action", "")).strip(),
+                    scene_group=str(p.get("scene_group", "")).strip(),
+                    transition_from_prev=_coerce_transition(p.get("transition_from_prev")),  # type: ignore[arg-type]
+                    continuity_note=str(p.get("continuity_note", "")).strip(),
+                    edit_prompt=str(p.get("edit_prompt", "")).strip(),
+                    bbox=[],
+                )
+            )
+
+    if require_exact_panel_match and detected_panels and len(detected_panels) >= 2:
+        expected_indices = [int(dp.panel_index) for dp in detected_panels]
+        actual_indices = [int(p.panel_index) for p in panel_breakdown]
+        if actual_indices != expected_indices or any(not (p.edit_prompt or "").strip() for p in panel_breakdown):
+            return None
+
+    has_teen_char = any(
+        ch.life_stage == "high_school_student"
+        or any(tok in f"{ch.age_and_life_stage} {ch.affiliation_or_role}".lower() for tok in _TEEN_STAGE_MARKERS)
+        for ch in context_slice.characters
+    )
+    all_male_panels = bool(panel_breakdown) and all(p.subject_gender == "male" for p in panel_breakdown)
+    anti_aging_neg = (
+        ", middle-aged woman, mature older face, aged skin, harsh aging wrinkles, 30s woman"
+        if (has_teen_char and not all_male_panels)
+        else ""
+    )
+    sfx_neg = (
+        ", tattoo, red tattoo, body paint, skin markings, printed logo, fabric emblem, underwear emblem, "
+        "kana, japanese text, chinese text, sound effects, sfx, speech bubble, graphic overlay, motion lines, scissors"
+        if text_mode != TextMode.PRESERVE_ORIGINAL_BUBBLES
+        else ""
+    )
+    quality_neg = (
+        "mutated hands, extra fingers, fused limbs, waxy plastic skin, blurry faces, "
+        f"altered body proportions, flattened silhouette, slimmed down physique{anti_aging_neg}{sfx_neg}"
+    )
+    neg_raw = ",".join(
+        p.strip()
+        for p in (style.negative_prompt, quality_neg, str(raw.get("negative_prompt", "")))
+        if p.strip()
+    )
+    neg_clean = sanitize_negative_prompt(neg_raw, panel_breakdown, page_role=role)
+
+    color_decisions = {
+        str(k).strip(): str(v).strip()
+        for k, v in (raw.get("color_decisions") or {}).items()
+        if str(k).strip() and str(v).strip()
+    }
+    chapter_id = str(raw.get("chapter_id") or "").strip() or (
+        context_slice.chapter.chapter_id if context_slice.chapter else ""
+    )
+    scene_id = str(raw.get("scene_id") or "").strip() or (
+        context_slice.scenes[0].scene_id if context_slice.scenes else ""
+    )
+
+    return PagePlan(
+        page_role=role,
+        page_type=role,
+        chapter_id=chapter_id,
+        scene_id=scene_id,
+        dialogue_read=[
+            str(x).strip() for x in (raw.get("dialogue_read") or []) if str(x).strip()
+        ],
+        bubble_boxes=_normalize_bubble_boxes(raw.get("bubble_boxes")),
+        panel_breakdown=panel_breakdown,
+        color_decisions=color_decisions,
+        scene_summary=str(raw.get("scene_summary", "")).strip(),
+        characters_present=[
+            str(c).strip() for c in (raw.get("characters_present") or []) if str(c).strip()
+        ],
+        edit_prompt=edit_prompt,
+        negative_prompt=neg_clean,
+    )
 
 
 def _coerce_role(raw: Any) -> PageRole:
@@ -1032,6 +1235,9 @@ class LocalVLMClient:
             "of the person(s) ACTUALLY drawn (never draw an off-screen person mentioned in dialogue!), "
             "(4) exact drawn body silhouette/proportions without slimming or flattening, and (5) keep key foreground props "
             "(airborne volleyball, spectators behind railing, foreground skirt edge) while removing speech bubbles/text/speed lines. "
+            "SFX & ONOMATOPOEIA ERASURE RULE: Whenever floating Japanese/Chinese hand-drawn sound effects (e.g. する, ぴく, パチン, "
+            "diamond SFX boxes, tremble marks) overlap bare skin, clothing, or hands, explicitly instruct clean erasure into bare "
+            "unmarked skin, plain solid fabric, or empty hands — NEVER describe SFX ink strokes as tattoos, red marks, fabric emblems, or held tools like scissors! "
             "Your negative_prompt MUST NEVER contradict what is visible on the page. "
             "Respond strictly with a single valid JSON object."
         )
@@ -1082,7 +1288,8 @@ class LocalVLMClient:
             "For each panel FIRST decide `scene_group`, `transition_from_prev` (`start | continuous_action | same_scene_angle_cut | time_skip | hard_scene_cut`), "
             "and `continuity_note` from story logic; THEN write a CONCISE 60-115 word 1:1 `edit_prompt` starting with 'Faithfully re-render <image1> 1:1 as ...' "
             "— enforce exact character age (e.g. 16-17yo high school girl, NOT adult/middle-aged!), plot-grounded outdoor/indoor lighting (net mesh vs tile wall!), "
-            "do NOT turn serious expressions into smiles, do NOT omit foreground arms/props/spectators, and do NOT change the drawn garment cut!\n"
+            "do NOT turn serious expressions into smiles, do NOT omit foreground arms/props/spectators, and do NOT change the drawn garment cut! "
+            "Explicitly erase any floating SFX calligraphy/diamond boxes/tremble marks back into clean unmarked skin, plain fabric, or empty hands (never tattoos, logos, or scissors).\n"
             "5. `color_decisions`: locked PURE color mapping dict inheriting from BookMemory's `Official Color Palette` "
             "(NEVER leave garments as 'grey' when an official color page gives the true color, and omit garment cut names!)\n"
             "6. `edit_prompt`: concise 1:1 full-page fallback prompt (80-160 words) describing each panel accurately.\n"
@@ -1093,6 +1300,7 @@ class LocalVLMClient:
             '  "chapter_id": "",\n'
             '  "scene_id": "",\n'
             '  "dialogue_read": [],\n'
+            '  "bubble_boxes": [[0.10, 0.05, 0.22, 0.18]],\n'
             '  "panel_breakdown": [\n'
             "    {\n"
             '      "panel_index": 1,\n'
@@ -1138,169 +1346,173 @@ class LocalVLMClient:
             max_tokens=4096,
         )
 
-        edit_prompt = str(raw.get("edit_prompt", "")).strip()
-        if not edit_prompt:
-            raise ValueError("VLM response did not include a non-empty edit_prompt.")
-
-        role = _coerce_role(raw.get("page_role") or context_slice.page_role)
-        def _coerce_transition(raw_t: Any) -> str:
-            t_val = str(raw_t or "start").strip().lower().replace("-", "_").replace(" ", "_")
-            if t_val in _VALID_TRANSITIONS:
-                return t_val
-            if "hard" in t_val or "scene" in t_val and "cut" in t_val:
-                return "hard_scene_cut"
-            if "time" in t_val or "skip" in t_val:
-                return "time_skip"
-            if "angle" in t_val or "same" in t_val:
-                return "same_scene_angle_cut"
-            if "cont" in t_val or "action" in t_val:
-                return "continuous_action"
-            return "start"
-
-        raw_panels = [p for p in (raw.get("panel_breakdown") or []) if isinstance(p, dict)]
-        panel_breakdown: list[PanelDetail] = []
-        if detected_panels and raw_panels:
-            expected_by_idx = {int(dp.panel_index): dp for dp in detected_panels}
-            by_idx: dict[int, dict[str, Any]] = {}
-            for i, p in enumerate(raw_panels):
-                p_idx = _coerce_int(p.get("panel_index"), int(detected_panels[i].panel_index) if i < len(detected_panels) else i + 1)
-                if p_idx in expected_by_idx and p_idx not in by_idx:
-                    by_idx[p_idx] = p
-            # Preserve exact detected panel order; attach bbox strictly by matching panel_index.
-            for dp in detected_panels:
-                p = by_idx.get(int(dp.panel_index))
-                if p is None:
-                    continue
-                actors = [
-                    PanelActor(
-                        char_id=(str(a.get("char_id")).strip() or None) if a.get("char_id") else None,
-                        resolution=(
-                            str(a.get("resolution") or "unknown").strip().lower()
-                            if str(a.get("resolution") or "unknown").strip().lower() in ("confirmed", "provisional", "unknown")
-                            else "unknown"
-                        ),  # type: ignore[arg-type]
-                        evidence_ids=[str(e).strip() for e in (a.get("evidence_ids") or []) if str(e).strip()],
-                    )
-                    for a in (p.get("actors") or [])
-                    if isinstance(a, dict)
-                ]
-                panel_breakdown.append(
-                    PanelDetail(
-                        panel_index=int(dp.panel_index),
-                        scene_id=(str(p.get("scene_id")).strip() or None) if p.get("scene_id") else None,
-                        actors=actors,
-                        location=str(p.get("location", "")).strip(),
-                        indoor_or_outdoor=_coerce_env(p.get("indoor_or_outdoor")),  # type: ignore[arg-type]
-                        ground_material=str(p.get("ground_material", "")).strip(),
-                        lighting=str(p.get("lighting", "")).strip(),
-                        characters_and_outfits=[
-                            str(x).strip() for x in (p.get("characters_and_outfits") or []) if str(x).strip()
-                        ],
-                        characters_in_panel=[
-                            str(x).strip() for x in (p.get("characters_in_panel") or []) if str(x).strip()
-                        ],
-                        subject_gender=_coerce_subject_gender(p.get("subject_gender")),  # type: ignore[arg-type]
-                        action=str(p.get("action", "")).strip(),
-                        scene_group=str(p.get("scene_group", "")).strip(),
-                        transition_from_prev=_coerce_transition(p.get("transition_from_prev")),  # type: ignore[arg-type]
-                        continuity_note=str(p.get("continuity_note", "")).strip(),
-                        edit_prompt=str(p.get("edit_prompt", "")).strip(),
-                        bbox=list(dp.bbox),
-                    )
-                )
-        else:
-            for i, p in enumerate(raw_panels):
-                actors = [
-                    PanelActor(
-                        char_id=(str(a.get("char_id")).strip() or None) if a.get("char_id") else None,
-                        resolution=(
-                            str(a.get("resolution") or "unknown").strip().lower()
-                            if str(a.get("resolution") or "unknown").strip().lower() in ("confirmed", "provisional", "unknown")
-                            else "unknown"
-                        ),  # type: ignore[arg-type]
-                        evidence_ids=[str(e).strip() for e in (a.get("evidence_ids") or []) if str(e).strip()],
-                    )
-                    for a in (p.get("actors") or [])
-                    if isinstance(a, dict)
-                ]
-                panel_breakdown.append(
-                    PanelDetail(
-                        panel_index=_coerce_int(p.get("panel_index"), i + 1),
-                        scene_id=(str(p.get("scene_id")).strip() or None) if p.get("scene_id") else None,
-                        actors=actors,
-                        location=str(p.get("location", "")).strip(),
-                        indoor_or_outdoor=_coerce_env(p.get("indoor_or_outdoor")),  # type: ignore[arg-type]
-                        ground_material=str(p.get("ground_material", "")).strip(),
-                        lighting=str(p.get("lighting", "")).strip(),
-                        characters_and_outfits=[
-                            str(x).strip() for x in (p.get("characters_and_outfits") or []) if str(x).strip()
-                        ],
-                        characters_in_panel=[
-                            str(x).strip() for x in (p.get("characters_in_panel") or []) if str(x).strip()
-                        ],
-                        subject_gender=_coerce_subject_gender(p.get("subject_gender")),  # type: ignore[arg-type]
-                        action=str(p.get("action", "")).strip(),
-                        scene_group=str(p.get("scene_group", "")).strip(),
-                        transition_from_prev=_coerce_transition(p.get("transition_from_prev")),  # type: ignore[arg-type]
-                        continuity_note=str(p.get("continuity_note", "")).strip(),
-                        edit_prompt=str(p.get("edit_prompt", "")).strip(),
-                        bbox=[],
-                    )
-                )
-
-        has_teen_char = any(
-            ch.life_stage == "high_school_student"
-            or any(tok in f"{ch.age_and_life_stage} {ch.affiliation_or_role}".lower() for tok in _TEEN_STAGE_MARKERS)
-            for ch in context_slice.characters
+        plan = _parse_page_plan_dict(
+            raw,
+            style=style,
+            text_mode=text_mode,
+            context_slice=context_slice,
+            detected_panels=detected_panels,
+            require_exact_panel_match=False,
         )
-        # Only add female anti-aging negatives when the page doesn't consist solely of adult/male panels.
-        all_male_panels = bool(panel_breakdown) and all(p.subject_gender == "male" for p in panel_breakdown)
-        anti_aging_neg = (
-            ", middle-aged woman, mature older face, aged skin, harsh aging wrinkles, 30s woman"
-            if (has_teen_char and not all_male_panels)
+        assert plan is not None
+        return plan
+
+    async def plan_pages_batch(
+        self,
+        batch_items: list[dict[str, Any]],
+        *,
+        total_pages: int,
+        style: StylePreset,
+        text_mode: TextMode,
+        custom_style: str = "",
+        has_style_ref: bool = False,
+        target_language: str = "",
+        extra_guidance: str = "",
+        max_side: int | None = None,
+    ) -> dict[int, PagePlan]:
+        """Plan 2-4 full manga pages in a single VLM call using shared compact BookMemory context."""
+        if not batch_items:
+            return {}
+        target_style = custom_style.strip() if style.id == "custom" else style.style_directive
+        if not target_style:
+            raise ValueError("Custom style prompt cannot be empty when using the 'custom' preset.")
+        if style.id != "custom" and custom_style.strip():
+            target_style = f"{target_style} Additional style direction: {custom_style.strip()}"
+
+        text_rule = text_mode_prompt_instruction(text_mode)
+        img_side = max_side or min(self.max_image_side, 1024)
+
+        # Deduplicate BookMemory context lines across pages in this batch to stay compact.
+        shared_ctx_lines: list[str] = []
+        seen_ctx: set[str] = set()
+        for item in batch_items:
+            sl: ContextSlice = item["context_slice"]
+            for ln in sl.to_prompt_text(target_language).splitlines():
+                key = ln.strip()
+                if key and key not in seen_ctx:
+                    seen_ctx.add(key)
+                    shared_ctx_lines.append(ln)
+        shared_ctx = "\n".join(shared_ctx_lines[:120])
+
+        page_specs: list[str] = []
+        user_content: list[dict[str, Any]] = []
+        by_page_idx: dict[int, dict[str, Any]] = {}
+        for item in batch_items:
+            idx = int(item["page_index"])
+            by_page_idx[idx] = item
+            dps = item.get("detected_panels") or []
+            if dps:
+                p_lines = ", ".join(f"P{dp.panel_index}:{dp.norm_bbox}" for dp in dps)
+                page_specs.append(f"- page_index={idx} (#{idx + 1}/{total_pages}): {len(dps)} panels [{p_lines}]")
+            else:
+                page_specs.append(f"- page_index={idx} (#{idx + 1}/{total_pages}): full-page (0-1 panel)")
+
+        ref_note = (
+            "Scene reference anchors (<image2>) may be attached at render time ONLY for matching framing; "
+            "each panel edit_prompt MUST preserve 100% of its own <image1> framing/pose/composition."
+            if has_style_ref
             else ""
         )
-        quality_neg = (
-            "mutated hands, extra fingers, fused limbs, waxy plastic skin, blurry faces, "
-            f"altered body proportions, flattened silhouette, slimmed down physique{anti_aging_neg}"
-        )
-        neg_raw = ",".join(
-            p.strip()
-            for p in (style.negative_prompt, quality_neg, str(raw.get("negative_prompt", "")))
-            if p.strip()
-        )
-        neg_clean = sanitize_negative_prompt(neg_raw, panel_breakdown, page_role=role)
-
-        color_decisions = {
-            str(k).strip(): str(v).strip()
-            for k, v in (raw.get("color_decisions") or {}).items()
-            if str(k).strip() and str(v).strip()
-        }
-
-        chapter_id = str(raw.get("chapter_id") or "").strip() or (
-            context_slice.chapter.chapter_id if context_slice.chapter else ""
-        )
-        scene_id = str(raw.get("scene_id") or "").strip() or (
-            context_slice.scenes[0].scene_id if context_slice.scenes else ""
+        system_prompt = (
+            "You are a precision film-translation director generating 1:1 PIXEL-LOCKED remake plans for a BATCH "
+            "of consecutive manga pages in ONE call. Keep continuity across pages in the batch! "
+            "CRITICAL: For every page that lists N panels [P1:[...], ...], `panel_breakdown` MUST have EXACTLY N "
+            "entries with matching `panel_index` (1..N) and non-empty `edit_prompt` starting with "
+            "'Faithfully re-render <image1> 1:1 as ...'. "
+            "Infer outdoor/indoor lighting from plot & common sense (beach volleyball = sunlit outdoor sand + translucent net mesh, NOT indoor tile walls). "
+            "Verify every panel's biological gender & high-school age independently (shadowed-eye flat-chest fan/blackmailer = MALE, NOT female!). "
+            "Explicitly erase floating SFX calligraphy/diamond boxes into clean bare skin, plain fabric, or empty hands (never scissors/tattoos/emblems). "
+            "Include normalized `bubble_boxes` [[x1,y1,x2,y2], ...] (0..1) giving rough speech-bubble locations only (do NOT invent OCR text!). "
+            "Keep each panel `edit_prompt` concise (40-75 words) so the whole batch JSON fits cleanly. "
+            "Respond strictly with ONE valid JSON object."
         )
 
-        return PagePlan(
-            page_role=role,
-            page_type=role,
-            chapter_id=chapter_id,
-            scene_id=scene_id,
-            dialogue_read=[
-                str(x).strip() for x in (raw.get("dialogue_read") or []) if str(x).strip()
+        header = (
+            f"Batch of {len(batch_items)} manga pages (0-based page_index):\n"
+            + "\n".join(page_specs)
+            + f"\n\nTarget style: {target_style}\n"
+            + f"{f'Casting hint: {style.casting_hint}\n' if style.casting_hint else ''}"
+            + f"{f'Lighting hint: {style.lighting_hint}\n' if style.lighting_hint else ''}"
+            + f"Text / Bubble rule: {text_rule}\n"
+            + f"{ref_note}\n"
+            + (f"Extra guidance: {extra_guidance.strip()}\n" if extra_guidance.strip() else "")
+            + (f"\nShared BookMemory Context:\n{shared_ctx}\n" if shared_ctx else "")
+            + "\nReturn JSON with exact top-level key `pages`:\n"
+            "{\n"
+            '  "pages": [\n'
+            "    {\n"
+            '      "page_index": 2,\n'
+            '      "page_role": "story",\n'
+            '      "chapter_id": "",\n'
+            '      "scene_id": "",\n'
+            '      "dialogue_read": [],\n'
+            '      "bubble_boxes": [[0.10, 0.05, 0.22, 0.18]],\n'
+            '      "panel_breakdown": [\n'
+            "        {\n"
+            '          "panel_index": 1,\n'
+            '          "scene_id": "",\n'
+            '          "actors": [{"char_id": "", "resolution": "confirmed | provisional | unknown"}],\n'
+            '          "location": "",\n'
+            '          "indoor_or_outdoor": "outdoor | indoor | mixed | unknown",\n'
+            '          "ground_material": "",\n'
+            '          "lighting": "",\n'
+            '          "characters_and_outfits": [],\n'
+            '          "characters_in_panel": [],\n'
+            '          "subject_gender": "female | male | mixed | none | unknown",\n'
+            '          "action": "",\n'
+            '          "scene_group": "",\n'
+            '          "transition_from_prev": "start | continuous_action | same_scene_angle_cut | time_skip | hard_scene_cut",\n'
+            '          "continuity_note": "",\n'
+            '          "edit_prompt": "Faithfully re-render <image1> 1:1 as ..."\n'
+            "        }\n"
+            "      ],\n"
+            '      "color_decisions": {},\n'
+            '      "scene_summary": "concise Chinese summary",\n'
+            '      "characters_present": [],\n'
+            '      "edit_prompt": "concise full-page fallback prompt",\n'
+            '      "negative_prompt": ""\n'
+            "    }\n"
+            "  ]\n"
+            "}"
+        )
+        user_content.append({"type": "text", "text": header})
+        for item in batch_items:
+            idx = int(item["page_index"])
+            p_path = Path(item["page_path"])
+            uri = encode_image_for_vlm(p_path, max_side=img_side, quality=84)
+            user_content.append(
+                {"type": "text", "text": f"[Full Page Image for page_index={idx}, file={p_path.name}]"}
+            )
+            user_content.append({"type": "image_url", "image_url": {"url": uri}})
+
+        raw = await self.chat_json(
+            [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
             ],
-            panel_breakdown=panel_breakdown,
-            color_decisions=color_decisions,
-            scene_summary=str(raw.get("scene_summary", "")).strip(),
-            characters_present=[
-                str(c).strip() for c in (raw.get("characters_present") or []) if str(c).strip()
-            ],
-            edit_prompt=edit_prompt,
-            negative_prompt=neg_clean,
+            max_tokens=8192,
+            temperature=0.2,
         )
+
+        out: dict[int, PagePlan] = {}
+        for item_raw in raw.get("pages") or []:
+            if not isinstance(item_raw, dict) or item_raw.get("page_index") is None:
+                continue
+            p_idx = _coerce_int(item_raw.get("page_index"), -999)
+            meta = by_page_idx.get(p_idx)
+            if meta is None or p_idx in out:
+                continue
+            plan = _parse_page_plan_dict(
+                item_raw,
+                style=style,
+                text_mode=text_mode,
+                context_slice=meta["context_slice"],
+                detected_panels=meta.get("detected_panels") or None,
+                require_exact_panel_match=True,
+            )
+            if plan is not None:
+                out[p_idx] = plan
+        return out
 
     async def critique_panel(
         self,

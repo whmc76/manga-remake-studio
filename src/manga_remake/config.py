@@ -132,6 +132,10 @@ class AppConfig(BaseModel):
         default_factory=lambda: str(default_output_root()),
         description="Directory where remade project outputs and manifests are saved.",
     )
+    last_project_path: str = Field(
+        default="",
+        description="Last opened manga source path for auto-restore on startup.",
+    )
 
     def public_dict(self) -> dict:
         """Return config dict with secret API keys masked."""

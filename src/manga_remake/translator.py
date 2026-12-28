@@ -49,7 +49,7 @@ def detect_language_from_texts(texts: list[str], fallback: str = "") -> str:
 
     if hangul >= 2 and hangul >= kana:
         return "ko"
-    if kana >= 2:
+    if kana >= 2 and (han == 0 or kana >= han * 0.25):
         return "ja"
     if han >= 2:
         trad_hits = sum(1 for ch in joined if ch in _TRAD_CHARS)
@@ -74,6 +74,27 @@ def languages_match(source_lang: str, target_lang: str) -> bool:
     if not src:
         return False
     return src == tgt
+
+
+def is_zh_variant_pair(source_lang: str, target_lang: str) -> bool:
+    """Return True when source and target are Simplified/Traditional Chinese variants."""
+    src = _normalize_lang_code(source_lang)
+    tgt = _normalize_lang_code(target_lang)
+    return {src, tgt} == {"zh-CN", "zh-TW"}
+
+
+def detect_language_hint_from_name(name: str) -> str:
+    """Infer coarse source language from common manga release tags when dialogue isn't scanned yet."""
+    low = str(name or "").lower()
+    if any(tok in low for tok in ("繁體", "繁体", "chinese trad", "zh-tw", "big5")):
+        return "zh-TW"
+    if any(tok in low for tok in ("中国翻訳", "中国翻译", "漢化", "汉化", "中文", "简体", "簡體", "zh-cn")):
+        return "zh-CN"
+    if any(tok in low for tok in ("english", "[eng]")):
+        return "en"
+    if any(tok in low for tok in ("korean", "[kr]", "한국어")):
+        return "ko"
+    return ""
 
 
 class BubbleItem(BaseModel):
@@ -212,7 +233,8 @@ async def extract_and_translate_bubbles(
     lang_label = LANGUAGE_NAMES.get(target_language, target_language)
     context_text = context_slice.to_prompt_text(target_language)
     same_lang = languages_match(detected_source_language, target_language)
-    need_translation = bool(target_language and target_language != "keep_original" and not same_lang)
+    skip_translation = same_lang or is_zh_variant_pair(detected_source_language, target_language)
+    need_translation = bool(target_language and target_language != "keep_original" and not skip_translation)
 
     system_prompt = (
         "You are a precision manga letterer, OCR specialist, and literary translator. "
@@ -220,8 +242,7 @@ async def extract_and_translate_bubbles(
         "in standard Japanese manga reading order (top-to-bottom, right-to-left). "
         "CRITICAL COORDINATE FORMAT: Output `bbox_1000: [x1, y1, x2, y2]` on a 0..1000 integer scale "
         "matching the outer boundary of each speech bubble/narration box (NOT just a single line of text!). "
-        "Exclude pure decorative background art or logos. For hand-drawn sound effects (SFX), only include "
-        "if clearly readable and mark `bubble_type: \"sfx\"`. "
+        "Exclude pure decorative background art, logos, and floating hand-drawn SFX onomatopoeia (do NOT emit SFX bubbles). "
         "Respond strictly with a single valid JSON object."
     )
 
@@ -230,7 +251,11 @@ async def extract_and_translate_bubbles(
         f"character gender/pronouns, and speech style from the context slice below. "
         f"Store the result in `translations.{target_language}`."
         if need_translation
-        else "Keep the original dialogue verbatim (no translation required; omit `translated_text`)."
+        else (
+            "STRICT VERBATIM OCR ONLY (NO TRANSLATION): Transcribe every Chinese/source speech bubble "
+            "character-for-character EXACTLY as printed on the page. Do NOT paraphrase, rewrite, or invent "
+            "dialogue! Copy `source_text` verbatim without adding `translated_text`."
+        )
     )
 
     user_prompt = (
@@ -242,12 +267,12 @@ async def extract_and_translate_bubbles(
         "    {\n"
         '      "id": "b1",\n'
         '      "bbox_1000": [780, 560, 880, 740],\n'
-        '      "bubble_type": "speech | thought | narration | sfx",\n'
+        '      "bubble_type": "speech | thought | narration",\n'
         '      "orientation": "vertical | horizontal",\n'
         '      "speaker": "character name or narrator",\n'
-        '      "source_text": "exact transcribed text from this bubble (single clean string, no artificial linebreaks)",\n'
-        f'      "translated_text": "natural translation in {lang_label if need_translation else "same language"}"\n'
-        "    }\n"
+        '      "source_text": "exact transcribed text from this bubble (single clean string, no artificial linebreaks)"'
+        + (f',\n      "translated_text": "natural translation in {lang_label}"\n' if need_translation else "\n")
+        + "    }\n"
         "  ]\n"
         "}"
     )
@@ -270,7 +295,7 @@ async def extract_and_translate_bubbles(
     )
     items = raw.get("bubbles") or []
     bubbles = clean_bubbles(items, target_language=target_language)
-    if same_lang and target_language and target_language != "keep_original":
+    if skip_translation and target_language and target_language != "keep_original":
         for b in bubbles:
             if b.source_text.strip() and not b.translations.get(target_language):
                 b.translations[target_language] = b.source_text.strip()
@@ -292,7 +317,9 @@ async def translate_existing_bubbles(
         return []
     if not target_language or target_language == "keep_original":
         return [b.model_copy(deep=True) for b in bubbles]
-    if languages_match(detected_source_language, target_language):
+    if languages_match(detected_source_language, target_language) or is_zh_variant_pair(
+        detected_source_language, target_language
+    ):
         copied: list[BubbleItem] = []
         for b in bubbles:
             cb = b.model_copy(deep=True)

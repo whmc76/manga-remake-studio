@@ -19,10 +19,12 @@ from .comfy_client import ComfyUIClient
 from .config import AppConfig
 from .director import (
     GateReport,
+    _panel_is_closeup,
     compile_panel_prompt,
     compute_panel_input_hash,
     extract_gender_tag as _extract_gender_tag,
     infer_backend_capabilities,
+    is_scene_anchor_compatible,
     resolve_panel_character_anchor_key,
     validate_director_plan,
 )
@@ -46,11 +48,13 @@ from .styles import TextMode, get_style, migrate_bubble_policy_to_text_mode
 from .translator import (
     BubbleItem,
     detect_language_from_texts,
+    detect_language_hint_from_name,
     extract_and_translate_bubbles,
+    is_zh_variant_pair,
     languages_match,
     translate_existing_bubbles,
 )
-from .typesetter import render_typeset_page
+from .typesetter import composite_original_bubbles_from_source, render_typeset_page
 from .workflows import (
     auto_select_models,
     build_custom_workflow,
@@ -149,6 +153,8 @@ class PageRecord(BaseModel):
     color_decisions: dict[str, str] = Field(default_factory=dict)
     characters_present: list[str] = Field(default_factory=list)
     bubbles: list[BubbleItem] = Field(default_factory=list)
+    bubble_boxes: list[list[float]] = Field(default_factory=list)
+    bubbles_user_edited: bool = False
     edit_prompt: str = ""
     negative_prompt: str = ""
     clean_output_path: str = ""
@@ -683,12 +689,30 @@ class MangaPipeline:
                     total=total_chunks,
                     message=f"全片理解 Map 扫描批次 {c_idx + 1}/{total_chunks}（页 {batch[0] + 1}-{batch[-1] + 1}）...",
                 )
-                notes, prev_state = await self.vlm.scan_pages_chunk(
-                    chunk_pages=chunk_pages,
-                    total_pages=total_pages,
-                    prev_chunk_state=prev_state,
-                    max_side=self.config.understand_max_side,
-                )
+                try:
+                    notes, prev_state = await self.vlm.scan_pages_chunk(
+                        chunk_pages=chunk_pages,
+                        total_pages=total_pages,
+                        prev_chunk_state=prev_state,
+                        max_side=self.config.understand_max_side,
+                    )
+                except ValueError as batch_exc:
+                    if len(chunk_pages) <= 1:
+                        raise
+                    self._emit_status(
+                        type="warning",
+                        stage="understand",
+                        message=f"批次 {[i + 1 for i in batch]} 返回页码异常，自动逐页重试：{batch_exc}",
+                    )
+                    notes = []
+                    for single_item in chunk_pages:
+                        single_notes, prev_state = await self.vlm.scan_pages_chunk(
+                            chunk_pages=[single_item],
+                            total_pages=total_pages,
+                            prev_chunk_state=prev_state,
+                            max_side=self.config.understand_max_side,
+                        )
+                        notes.extend(single_notes)
                 self.manifest.book_memory.upsert_page_notes(notes)
                 for n in notes:
                     pg = self.manifest.pages[n.page_index]
@@ -765,6 +789,117 @@ class MangaPipeline:
         )
         return memory
 
+    def _is_same_language_for_page(self, page: PageRecord, lang: str) -> tuple[bool, str]:
+        note = self.manifest.book_memory.note_for_page(page.index)
+        sample_texts: list[str] = []
+        if page.bubbles:
+            sample_texts.extend(b.source_text for b in page.bubbles if b.bubble_type != "sfx")
+        if page.dialogue_read:
+            sample_texts.extend(page.dialogue_read)
+        if note and note.dialogue_snippets:
+            sample_texts.extend(note.dialogue_snippets)
+        detected_src = detect_language_from_texts(
+            sample_texts,
+            fallback=(
+                self.manifest.book_memory.source_language
+                or detect_language_hint_from_name(self.manifest.name)
+            ),
+        )
+        same_lang = languages_match(detected_src, lang) or is_zh_variant_pair(detected_src, lang)
+        return same_lang, detected_src
+
+    def _apply_page_plan(self, page: PageRecord, plan: Any, elapsed_s: float) -> None:
+        page.elapsed_vlm_s = round(elapsed_s, 2)
+        page.page_role = plan.page_role
+        page.page_type = plan.page_role
+        page.chapter_id = plan.chapter_id
+        page.scene_id = plan.scene_id
+        page.dialogue_read = plan.dialogue_read
+        page.bubble_boxes = list(getattr(plan, "bubble_boxes", []) or [])
+        page.panel_breakdown = plan.panel_breakdown
+        page.color_decisions = plan.color_decisions
+        page.scene_summary = plan.scene_summary
+        page.characters_present = plan.characters_present
+        page.edit_prompt = plan.edit_prompt
+        page.negative_prompt = plan.negative_prompt
+        page.status = (
+            "done"
+            if page.active_output_for(
+                self.manifest.target_language, self.manifest.text_mode
+            )
+            else "analyzed"
+        )
+
+    async def plan_whole_book(
+        self,
+        page_indices: list[int] | None = None,
+        cancel_event: asyncio.Event | None = None,
+        force: bool = False,
+        extra_guidance: str = "",
+        batch_size: int = 2,
+    ) -> dict[str, Any]:
+        """One-shot Map -> Reduce -> batched multi-page Director planning -> Pre-Render Gate summary."""
+        targets = (
+            self._validate_indices(page_indices)
+            if page_indices
+            else list(range(len(self.manifest.pages)))
+        )
+        existing_scanned = set(self.manifest.book_memory.scanned_pages)
+        missing_scan = [i for i in targets if i not in existing_scanned]
+        if force or missing_scan or not self.manifest.book_memory.chapters:
+            self._emit_status(
+                type="stage",
+                stage="plan_book",
+                current=0,
+                total=len(targets),
+                message=f"全片导演方案：正在理解 {len(targets)} 页上下文与彩页配色...",
+            )
+            await self.understand_book(targets, cancel_event=cancel_event, force=force)
+
+        self._emit_status(
+            type="stage",
+            stage="plan_book",
+            current=0,
+            total=len(targets),
+            message=f"全片导演方案：正在按每批 {max(1, batch_size)} 页批量生成 {len(targets)} 页分镜方案...",
+        )
+        await self.analyze_pages(
+            targets,
+            cancel_event=cancel_event,
+            auto_understand=False,
+            force=force,
+            extra_guidance=extra_guidance,
+            batch_size=batch_size,
+        )
+
+        gate_blocked: list[dict[str, Any]] = []
+        planned_count = 0
+        for idx in targets:
+            pg = self.manifest.pages[idx]
+            if not pg.edit_prompt.strip():
+                continue
+            planned_count += 1
+            if pg.page_role not in NON_STORY_ROLES:
+                report = self.validate_page_plan(idx)
+                if not report.passed:
+                    gate_blocked.append({"page_index": idx, "filename": pg.filename, "summary": report.summary_text()})
+
+        self._emit_status(
+            type="stage",
+            stage="plan_book",
+            current=planned_count,
+            total=len(targets),
+            message=(
+                f"全片导演方案已完成：{planned_count}/{len(targets)} 页就绪"
+                + (f"，{len(gate_blocked)} 页门禁待检查" if gate_blocked else "，全部通过门禁！")
+            ),
+        )
+        return {
+            "total": len(targets),
+            "planned": planned_count,
+            "gate_blocked": gate_blocked,
+        }
+
     async def analyze_pages(
         self,
         page_indices: list[int],
@@ -773,6 +908,7 @@ class MangaPipeline:
         context_indices: list[int] | None = None,
         force: bool = False,
         extra_guidance: str = "",
+        batch_size: int = 2,
     ) -> None:
         indices = self._validate_indices(page_indices)
         style = get_style(self.manifest.style_preset)
@@ -781,9 +917,8 @@ class MangaPipeline:
             ctx_targets = context_indices if context_indices else indices
             await self.understand_book(ctx_targets, cancel_event=cancel_event, force=False)
 
+        to_plan: list[int] = []
         for pos, idx in enumerate(indices, start=1):
-            if cancel_event and cancel_event.is_set():
-                raise asyncio.CancelledError("Analysis cancelled.")
             page = self.manifest.pages[idx]
             if page.edit_prompt and not force:
                 self._emit_status(
@@ -794,8 +929,19 @@ class MangaPipeline:
                     total=len(indices),
                     message=f"跳过已规划页面 {page.filename}",
                 )
-                continue
+            else:
+                to_plan.append(idx)
 
+        if not to_plan:
+            return
+
+        effective_batch = max(1, int(batch_size))
+        has_ref = bool(self.manifest.reference_image_path or self.manifest.use_scene_anchor_ref)
+        pos_map = {idx: pos for pos, idx in enumerate(indices, start=1)}
+
+        async def _plan_single_page(idx: int) -> None:
+            pos = pos_map[idx]
+            page = self.manifest.pages[idx]
             page.status = "analyzing"
             page.error = ""
             self.manifest.save()
@@ -808,20 +954,15 @@ class MangaPipeline:
                 total=len(indices),
                 message=f"分镜规划第 {pos}/{len(indices)} 页：{page.filename}",
             )
-
             t0 = time.monotonic()
             try:
                 src_path = Path(page.source_path)
                 if not page.sha256:
                     page.sha256 = _sha256_file(src_path)
-
                 ctx_slice = self.manifest.book_memory.build_context_slice(
                     idx,
                     self.manifest.pages,
                     window=self.config.context_window,
-                )
-                has_ref = bool(
-                    self.manifest.reference_image_path or self.manifest.use_scene_anchor_ref
                 )
                 detected_panels = (
                     detect_manga_panels(src_path)
@@ -862,25 +1003,7 @@ class MangaPipeline:
                         )
                     else:
                         raise
-                page.elapsed_vlm_s = round(time.monotonic() - t0, 2)
-                page.page_role = plan.page_role
-                page.page_type = plan.page_role
-                page.chapter_id = plan.chapter_id
-                page.scene_id = plan.scene_id
-                page.dialogue_read = plan.dialogue_read
-                page.panel_breakdown = plan.panel_breakdown
-                page.color_decisions = plan.color_decisions
-                page.scene_summary = plan.scene_summary
-                page.characters_present = plan.characters_present
-                page.edit_prompt = plan.edit_prompt
-                page.negative_prompt = plan.negative_prompt
-                page.status = (
-                    "done"
-                    if page.active_output_for(
-                        self.manifest.target_language, self.manifest.text_mode
-                    )
-                    else "analyzed"
-                )
+                self._apply_page_plan(page, plan, time.monotonic() - t0)
                 self.manifest.save()
                 self._emit_status(
                     type="page_update",
@@ -918,6 +1041,133 @@ class MangaPipeline:
                     error=page.error,
                     message=f"分镜规划失败 {page.filename}: {exc}",
                 )
+
+        for start in range(0, len(to_plan), effective_batch):
+            if cancel_event and cancel_event.is_set():
+                raise asyncio.CancelledError("Analysis cancelled.")
+            chunk = to_plan[start : start + effective_batch]
+            if len(chunk) == 1:
+                await _plan_single_page(chunk[0])
+                continue
+
+            batch_items: list[dict[str, Any]] = []
+            for idx in chunk:
+                pg = self.manifest.pages[idx]
+                src_path = Path(pg.source_path)
+                if not pg.sha256:
+                    pg.sha256 = _sha256_file(src_path)
+                pg.status = "analyzing"
+                pg.error = ""
+                ctx_slice = self.manifest.book_memory.build_context_slice(
+                    idx,
+                    self.manifest.pages,
+                    window=self.config.context_window,
+                )
+                dps = (
+                    detect_manga_panels(src_path)
+                    if (self.config.panel_by_panel and pg.page_role not in NON_STORY_ROLES)
+                    else []
+                )
+                batch_items.append(
+                    {
+                        "page_index": idx,
+                        "page_path": src_path,
+                        "context_slice": ctx_slice,
+                        "detected_panels": dps if len(dps) >= 2 else None,
+                    }
+                )
+            self.manifest.save()
+            self._emit_status(
+                type="stage",
+                stage="analyze",
+                current=pos_map[chunk[0]],
+                total=len(indices),
+                message=f"批量规划分镜（页 {[i + 1 for i in chunk]}）...",
+            )
+
+            t_batch = time.monotonic()
+            plans_by_idx: dict[int, Any] = {}
+            active_vlm = self._active_vlm_for()
+            try:
+                plans_by_idx = await active_vlm.plan_pages_batch(
+                    batch_items,
+                    total_pages=len(self.manifest.pages),
+                    style=style,
+                    text_mode=self.manifest.text_mode,
+                    custom_style=self.manifest.custom_style,
+                    has_style_ref=has_ref,
+                    target_language=self.manifest.target_language,
+                    extra_guidance=extra_guidance,
+                )
+            except asyncio.CancelledError:
+                for idx in chunk:
+                    self.manifest.pages[idx].status = "pending"
+                self.manifest.save()
+                raise
+            except Exception as exc:
+                if active_vlm is not self.vlm and is_cloud_refusal_error(exc):
+                    self.manifest.book_memory.content_rating = "mature_ecchi"
+                    self.manifest.save()
+                    try:
+                        plans_by_idx = await self.vlm.plan_pages_batch(
+                            batch_items,
+                            total_pages=len(self.manifest.pages),
+                            style=style,
+                            text_mode=self.manifest.text_mode,
+                            custom_style=self.manifest.custom_style,
+                            has_style_ref=has_ref,
+                            target_language=self.manifest.target_language,
+                            extra_guidance=extra_guidance,
+                        )
+                    except Exception as inner_exc:
+                        self._emit_status(
+                            type="warning",
+                            stage="analyze",
+                            message=f"批量规划降级为逐页规划：{inner_exc}",
+                        )
+                        plans_by_idx = {}
+                else:
+                    self._emit_status(
+                        type="warning",
+                        stage="analyze",
+                        message=f"批量规划回退逐页规划（页 {[i + 1 for i in chunk]}）：{exc}",
+                    )
+                    plans_by_idx = {}
+
+            batch_elapsed = time.monotonic() - t_batch
+            per_page_elapsed = batch_elapsed / max(1, len(chunk))
+            missing: list[int] = []
+            for idx in chunk:
+                plan = plans_by_idx.get(idx)
+                if plan is None:
+                    missing.append(idx)
+                    continue
+                page = self.manifest.pages[idx]
+                self._apply_page_plan(page, plan, per_page_elapsed)
+                self.manifest.save()
+                self._emit_status(
+                    type="page_update",
+                    stage="analyze",
+                    index=idx,
+                    status=page.status,
+                    current=pos_map[idx],
+                    total=len(indices),
+                    page_role=page.page_role,
+                    scene_id=page.scene_id,
+                    scene_summary=page.scene_summary,
+                    panel_breakdown=[p.model_dump() for p in page.panel_breakdown],
+                    dialogue_read=page.dialogue_read,
+                    color_decisions=page.color_decisions,
+                    edit_prompt=page.edit_prompt,
+                    negative_prompt=page.negative_prompt,
+                    elapsed_vlm_s=page.elapsed_vlm_s,
+                    message=f"批量完成分镜规划：{page.filename} [{page.scene_id or page.page_role}] (~{page.elapsed_vlm_s}s/页)",
+                )
+
+            for m_idx in missing:
+                if cancel_event and cancel_event.is_set():
+                    raise asyncio.CancelledError("Analysis cancelled.")
+                await _plan_single_page(m_idx)
 
     async def translate_pages(
         self,
@@ -969,24 +1219,13 @@ class MangaPipeline:
                 )
                 continue
 
-            note = self.manifest.book_memory.note_for_page(idx)
-            sample_texts: list[str] = []
-            if has_bubbles:
-                sample_texts.extend(b.source_text for b in page.bubbles)
-            if page.dialogue_read:
-                sample_texts.extend(page.dialogue_read)
-            if note and note.dialogue_snippets:
-                sample_texts.extend(note.dialogue_snippets)
-            detected_src = detect_language_from_texts(
-                sample_texts,
-                fallback=self.manifest.book_memory.source_language,
-            )
-            same_lang = languages_match(detected_src, lang)
+            skip_translation, detected_src = self._is_same_language_for_page(page, lang)
 
-            if has_bubbles and same_lang and not force:
-                for b in page.bubbles:
-                    if b.source_text.strip():
-                        b.translations[lang] = b.source_text.strip()
+            if skip_translation and not force:
+                if has_bubbles:
+                    for b in page.bubbles:
+                        if b.source_text.strip():
+                            b.translations[lang] = b.source_text.strip()
                 page.elapsed_translate_s = 0.0
                 self.manifest.save()
                 if (
@@ -1001,7 +1240,7 @@ class MangaPipeline:
                     index=idx,
                     current=pos,
                     total=len(indices),
-                    message=f"检测到源语言与目标语言一致（{detected_src}），零 LLM 调用直接复用：{page.filename}",
+                    message=f"检测到同语言（{detected_src} -> {lang}），跳过翻译与 OCR（0 次 LLM 调用），直接无损保留原气泡：{page.filename}",
                 )
                 continue
 
@@ -1010,8 +1249,8 @@ class MangaPipeline:
             page.error = ""
             self.manifest.save()
             status_msg = (
-                f"检测到源语言与目标语言一致（{detected_src}），跳过翻译仅定位气泡框：{page.filename}"
-                if same_lang
+                f"检测到源语言与目标语言一致（{detected_src} -> {lang}），跳过翻译仅原样定位气泡框：{page.filename}"
+                if skip_translation
                 else f"翻译气泡第 {pos}/{len(indices)} 页：{page.filename} ({detected_src or 'auto'} -> {lang})"
             )
             self._emit_status(
@@ -1111,13 +1350,43 @@ class MangaPipeline:
         out_file = Path(self.manifest.output_dir) / "pages_final" / safe_lang / f"{page_index:04d}_{stem}.png"
 
         t0 = time.monotonic()
-        render_typeset_page(
-            base_image_path=base_path,
-            bubbles=page.bubbles,
-            target_language=lang,
-            output_path=out_file,
-            custom_font_path=self.config.font_path,
+        src_path = Path(page.source_path)
+        panel_bboxes: list[list[int]] = []
+        if src_path.exists():
+            try:
+                panel_bboxes = [list(dp.bbox) for dp in detect_manga_panels(src_path)]
+            except Exception:
+                panel_bboxes = []
+
+        same_lang, _detected_src = self._is_same_language_for_page(page, lang)
+        use_original_overlay = (
+            same_lang
+            and not page.bubbles_user_edited
+            and src_path.exists()
+            and base_path.resolve() != src_path.resolve()
         )
+        pasted_count = 0
+        if use_original_overlay:
+            seed_boxes = page.bubble_boxes or [
+                list(b.bbox) for b in page.bubbles if b.render and b.bubble_type != "sfx"
+            ]
+            _out, pasted_count = composite_original_bubbles_from_source(
+                source_path=src_path,
+                base_image_path=base_path,
+                output_path=out_file,
+                seed_boxes=seed_boxes or None,
+            )
+
+        if not use_original_overlay or (pasted_count == 0 and page.bubbles):
+            render_typeset_page(
+                base_image_path=base_path,
+                bubbles=page.bubbles,
+                target_language=lang,
+                output_path=out_file,
+                custom_font_path=self.config.font_path,
+                source_image_path=src_path if src_path.exists() else None,
+                panel_bboxes=panel_bboxes or None,
+            )
         page.elapsed_typeset_s = round(time.monotonic() - t0, 3)
         page.final_outputs[lang] = str(out_file)
         if lang == self.manifest.target_language:
@@ -1445,6 +1714,8 @@ class MangaPipeline:
                         rendered_pairs: list[tuple[DetectedPanel, bytes]] = []
                         panel_anchors: dict[str, str] = {}
                         panel_anchor_actors: dict[str, list[str]] = {}
+                        panel_anchor_meta: dict[str, PanelDetail | None] = {}
+                        panel_anchor_bbox: dict[str, list[int]] = {}
                         src_sha = page.sha256 or _sha256_file(src_path)
                         page.sha256 = src_sha
                         for p_i, dp in enumerate(detected_panels):
@@ -1515,15 +1786,27 @@ class MangaPipeline:
                                     if (
                                         scene_key
                                         and scene_key in panel_anchors
-                                        and _scene_anchor_safe(panel_anchor_actors.get(scene_key, []))
+                                        and is_scene_anchor_compatible(
+                                            panel_anchor_bbox.get(scene_key),
+                                            list(dp.bbox),
+                                            panel_anchor_meta.get(scene_key),
+                                            p_meta,
+                                            panel_anchor_actors.get(scene_key, []),
+                                            cur_actor_ids,
+                                        )
                                     ):
                                         scene_ref_up = panel_anchors[scene_key]
                                         anchor_hash_inputs.append(f"pscene:{scene_key}")
                                     elif (
                                         global_scene_key
                                         and global_scene_key in self.manifest.verified_scene_anchors
-                                        and _scene_anchor_safe(
-                                            self.manifest.scene_anchor_actors.get(global_scene_key, [])
+                                        and is_scene_anchor_compatible(
+                                            None,
+                                            list(dp.bbox),
+                                            None,
+                                            p_meta,
+                                            self.manifest.scene_anchor_actors.get(global_scene_key, []),
+                                            cur_actor_ids,
                                         )
                                     ):
                                         s_slug = re.sub(r"[^\w]+", "_", global_scene_key).strip("_")
@@ -1569,6 +1852,7 @@ class MangaPipeline:
                                 has_char_anchor=bool(extra_refs),
                                 same_role_as_image2=same_role,
                                 backend=backend_caps,
+                                erase_sfx=(text_mode != TextMode.PRESERVE_ORIGINAL_BUBBLES),
                             )
 
                             self._emit_status(
@@ -1626,14 +1910,16 @@ class MangaPipeline:
                                 audit_status="pending",
                             )
 
-                            # Track within-page scene continuity safely (with visible actor list).
-                            if scene_key and scene_key not in panel_anchors:
+                            # Track within-page scene continuity safely (non-closeup shots only).
+                            if scene_key and scene_key not in panel_anchors and not _panel_is_closeup(p_meta):
                                 panel_anchors[scene_key] = await self.comfy.upload_image(
                                     comfy_url,
                                     p_bytes,
                                     f"panchor_{self.manifest.project_id}_{idx:04d}_p{dp.panel_index}.png",
                                 )
                                 panel_anchor_actors[scene_key] = list(cur_actor_ids)
+                                panel_anchor_meta[scene_key] = p_meta
+                                panel_anchor_bbox[scene_key] = list(dp.bbox)
                             # Save candidate anchors ONLY (never auto-promote unaudited renders into verified_*_anchors!).
                             if page.page_role not in NON_STORY_ROLES and global_scene_key:
                                 if global_scene_key not in self.manifest.scene_anchors:
@@ -1680,10 +1966,17 @@ class MangaPipeline:
                                     f"anchor_{self.manifest.project_id}_{anchor_page.scene_id}.png",
                                 )
 
+                        full_prompt = compile_panel_prompt(
+                            page.edit_prompt,
+                            memory=self.manifest.book_memory,
+                            has_scene_anchor=bool(active_ref and not uploaded_ref_name),
+                            backend=backend_caps,
+                            erase_sfx=(text_mode != TextMode.PRESERVE_ORIGINAL_BUBBLES),
+                        )
                         img_bytes, _meta = await self.comfy.execute_workflow(
                             comfy_url,
                             _build_wf(
-                                page.edit_prompt,
+                                full_prompt,
                                 page.negative_prompt,
                                 uploaded_page,
                                 active_ref,
@@ -2023,6 +2316,7 @@ class MangaPipeline:
                     has_char_anchor=False,
                     same_role_as_image2="char" if active_ref else "",
                     backend=backend_caps,
+                    erase_sfx=(self.manifest.text_mode != TextMode.PRESERVE_ORIGINAL_BUBBLES),
                 )
                 p_crop = crop_panel(src_path, dp)
                 up_panel = await self.comfy.upload_image(
@@ -2162,7 +2456,7 @@ class MangaPipeline:
                 page_indices,
                 target_language=self.manifest.target_language,
                 cancel_event=cancel_event,
-                force=force,
+                force=False,
                 auto_retypeset=False,
             )
         await self.render_pages(page_indices, cancel_event=cancel_event, force=force)

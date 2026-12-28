@@ -34,6 +34,7 @@ _PHASE_ALLOWED_TOOLS: dict[DirectorPhase, frozenset[str]] = {
             "update_character_profile",
             "inspect_page_image",
             "inspect_panel_crop",
+            "plan_whole_book",
             "plan_page",
             "update_page_prompt",
             "update_panel_plan",
@@ -413,6 +414,79 @@ def validate_director_plan(
     return GateReport(passed=passed, issues=issues, disabled_anchors=disabled_anchors)
 
 
+_CLOSEUP_MARKERS = (
+    "extreme close-up",
+    "extreme closeup",
+    "close-up",
+    "closeup",
+    "macro",
+    "insert shot",
+    "detail shot",
+    "tight shot",
+    "zoomed in",
+)
+
+
+def _panel_is_closeup(meta: PanelDetail | None) -> bool:
+    if meta is None:
+        return False
+    blob = f"{meta.action or ''} {meta.edit_prompt or ''}".lower()
+    return any(tok in blob for tok in _CLOSEUP_MARKERS)
+
+
+def _valid_pixel_bbox(bbox: list[int] | tuple[int, int, int, int] | None) -> tuple[int, int] | None:
+    if not bbox or len(bbox) != 4:
+        return None
+    w = int(bbox[2]) - int(bbox[0])
+    h = int(bbox[3]) - int(bbox[1])
+    if w <= 0 or h <= 0:
+        return None
+    return w, h
+
+
+def is_scene_anchor_compatible(
+    anchor_bbox: list[int] | tuple[int, int, int, int] | None,
+    cur_bbox: list[int] | tuple[int, int, int, int] | None,
+    anchor_meta: PanelDetail | None,
+    cur_meta: PanelDetail | None,
+    anchor_actors: list[str] | None = None,
+    cur_actors: list[str] | None = None,
+) -> bool:
+    """Block <image2> scene-anchor injection when actor set, framing, aspect ratio, or scale differs."""
+    if anchor_actors:
+        if not cur_actors:
+            return False
+        if not (set(anchor_actors) <= set(cur_actors)):
+            return False
+
+    if _panel_is_closeup(cur_meta) or _panel_is_closeup(anchor_meta):
+        return False
+
+    size_a = _valid_pixel_bbox(anchor_bbox)
+    size_b = _valid_pixel_bbox(cur_bbox)
+    if size_a is not None and size_b is not None:
+        wa, ha = size_a
+        wb, hb = size_b
+        ar_a = wa / max(1, ha)
+        ar_b = wb / max(1, hb)
+        if max(ar_a / max(1e-6, ar_b), ar_b / max(1e-6, ar_a)) > 1.45:
+            return False
+        area_a = wa * ha
+        area_b = wb * hb
+        if max(area_a / max(1, area_b), area_b / max(1, area_a)) > 2.2:
+            return False
+
+    return True
+
+
+_SFX_ERASURE_DIRECTIVE = (
+    "SFX & OVERLAY ERASURE: Completely erase all floating Japanese/Chinese sound-effect calligraphy "
+    "(kana/kanji SFX), diamond SFX boxes, speech bubbles, speed/tremble lines, and page numbers from <image1> — "
+    "restore clean unmarked bare skin, plain solid fabric, empty hands, and empty natural background underneath. "
+    "NEVER turn SFX ink strokes into real objects (scissors, tools), skin tattoos, body paint, or printed logos/emblems."
+)
+
+
 def compile_panel_prompt(
     base_prompt: str,
     *,
@@ -422,10 +496,14 @@ def compile_panel_prompt(
     has_char_anchor: bool = False,
     same_role_as_image2: str = "",
     backend: BackendCapabilities | None = None,
+    erase_sfx: bool = False,
 ) -> str:
     """Compile final per-panel prompt with actor-scoped positive identity/age locks and safe ref bindings."""
     caps = backend or BackendCapabilities()
     notes: list[str] = []
+
+    if erase_sfx:
+        notes.append(_SFX_ERASURE_DIRECTIVE)
 
     if panel is not None:
         actor_profs = _panel_actor_profiles(panel, memory) if memory is not None else []
@@ -470,10 +548,10 @@ def compile_panel_prompt(
         )
     elif has_scene_anchor or same_role_as_image2 == "scene":
         notes.append(
-            "SCENE CONTINUITY ANCHOR: Match <image2> for EXACT consistent outdoor/indoor daylight exposure, "
-            "brightness, color temperature, color grading, garment palette, and environment materials "
-            "(do NOT darken an outdoor daylight scene into a dim indoor room!), while strictly preserving "
-            "the exact layout, pose, and framing of <image1>."
+            "SCENE CONTINUITY ANCHOR: Use <image2> ONLY as a color/lighting/exposure palette swatch "
+            "(consistent outdoor/indoor light, brightness, color temperature, and garment colors) — "
+            "NEVER copy <image2>'s camera framing, subject pose, or composition! "
+            "100% of framing, crop, anatomy, and pose MUST come strictly from <image1>."
         )
 
     if not notes:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from pathlib import Path
 from typing import Any, Literal
@@ -641,6 +642,23 @@ def sanitize_negative_prompt(
     """Deduplicate negative prompt tokens and remove tokens contradicting visible panels."""
     has_outdoor = any(p.indoor_or_outdoor in ("outdoor", "mixed") for p in panel_breakdown)
     has_indoor = any(p.indoor_or_outdoor in ("indoor", "mixed") for p in panel_breakdown)
+    panel_blob = " ".join(
+        f"{p.action} {' '.join(p.characters_and_outfits)}"
+        for p in panel_breakdown
+    ).lower()
+    positive_blob = re.sub(
+        r"\b(?:no|not|never|without|erase|erasing|remove|removing|free of)\b[^,.;\n]{0,40}",
+        " ",
+        panel_blob,
+    )
+
+    # Keep SFX-artifact bans unless a panel legitimately depicts that object/marking.
+    conditional_guards = {
+        "tattoo": ("tattoo", "inked skin"),
+        "scissors": ("scissor", "shear"),
+        "logo": ("logo", "brand print", "jersey number", "bib"),
+        "emblem": ("emblem", "crest", "badge", "patch"),
+    }
 
     seen: set[str] = set()
     kept: list[str] = []
@@ -654,6 +672,11 @@ def sanitize_negative_prompt(
         if has_outdoor and any(s in low for s in _OUTDOOR_CONFLICT_SUBSTRS):
             continue
         if has_indoor and any(s in low for s in _INDOOR_CONFLICT_SUBSTRS):
+            continue
+        if any(
+            guard_key in low and any(w in positive_blob for w in allowed_words)
+            for guard_key, allowed_words in conditional_guards.items()
+        ):
             continue
         seen.add(low)
         kept.append(tok)

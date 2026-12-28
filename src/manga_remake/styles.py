@@ -255,12 +255,13 @@ def text_mode_prompt_instruction(mode: TextMode) -> str:
     """Return rendering instructions for ComfyUI based on the selected TextMode."""
     if mode in (TextMode.TRANSLATE_RETYPESET, TextMode.CLEAN_TEXTLESS):
         return (
-            "Remove ALL speech bubbles, thought bubbles, narration boxes, dialogue captions, "
-            "floating page numbers, and stylized sound-effect text completely. Seamlessly reconstruct "
-            "the hidden background, hair, skin, clothing, and scenery behind every removed bubble so "
-            "the output is a spotless textless artwork with NO leftover white ovals, box outlines, or "
-            "garbled letters. Keep all manga panel borders, white gutters, framing, camera angles, "
-            "poses, and character composition strictly intact."
+            "SFX & OVERLAY ERASURE: Completely erase and seamlessly inpaint ALL speech bubbles, thought bubbles, "
+            "narration boxes, dialogue captions, floating page numbers, floating Japanese/Chinese hand-drawn "
+            "sound-effect calligraphy (kana/kanji SFX such as する/ぴく/パチン), diamond/burst SFX boxes, "
+            "speed/tremble lines, and sweat-emphasis marks. Restore ONLY clean bare unmarked skin, plain solid "
+            "fabric, empty hands, or natural background underneath — NEVER reinterpret SFX strokes as physical "
+            "objects (scissors, tools, debris), skin tattoos, body paint, bruises, scars, or printed logos/emblems. "
+            "Keep all manga panel borders, white gutters, framing, camera angles, poses, and character composition strictly intact."
         )
     return (
         "Preserve all manga panel borders, gutters, speech bubbles, narration boxes, and dialogue text "

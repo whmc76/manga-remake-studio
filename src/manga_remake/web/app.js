@@ -317,6 +317,7 @@ function renderProject() {
   const hasProj = Boolean(p && p.pages && p.pages.length);
 
   for (const id of [
+    "btn-plan-book",
     "btn-auto",
     "btn-analyze",
     "btn-render",
@@ -920,6 +921,12 @@ function wireEvents() {
     renderProject();
   });
 
+  $("btn-plan-book").addEventListener("click", () => {
+    if (!state.project) return;
+    const indices = state.selected.size > 1 ? Array.from(state.selected).sort((a, b) => a - b) : [];
+    triggerJob("/api/jobs/plan-book", { page_indices: indices, force: false });
+  });
+
   $("btn-run-agent").addEventListener("click", () => {
     state.harnessLines = [];
     const goal =
@@ -954,13 +961,19 @@ function wireEvents() {
   $("btn-render").addEventListener("click", () =>
     triggerJob("/api/jobs/render", { page_indices: getSelectedIndices(), force: false })
   );
-  $("btn-rerender-current").addEventListener("click", () =>
-    triggerJob("/api/jobs/auto", {
-      page_indices: [state.activeIndex],
-      auto_understand: true,
-      force: true,
-    })
-  );
+  $("btn-rerender-current").addEventListener("click", () => {
+    if (!state.project) return;
+    const pg = state.project.pages[state.activeIndex];
+    if (pg && pg.edit_prompt && pg.edit_prompt.trim()) {
+      triggerJob("/api/jobs/render", { page_indices: [state.activeIndex], force: true });
+    } else {
+      triggerJob("/api/jobs/auto", {
+        page_indices: [state.activeIndex],
+        auto_understand: true,
+        force: true,
+      });
+    }
+  });
 
   $("btn-retypeset-current").addEventListener("click", async () => {
     if (!state.project) return;
