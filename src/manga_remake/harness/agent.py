@@ -11,6 +11,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from ..director import DirectorRunState
 from ..llm_client import encode_image_for_vlm
 from ..pipeline import MangaPipeline
 from .context import ContextManager
@@ -32,12 +33,12 @@ class HarnessRunSummary(BaseModel):
 
 _DIRECTOR_SYSTEM_PROMPT = """You are the autonomous **Manga Remake Director** running inside Manga Remake Studio's lightweight multi-turn tool-calling harness.
 
-Operating Discipline (Strict 3-Phase GPU Handoff Protocol):
-1. **Phase 1 — VLM Strategy Batch**: Complete ALL `scan_book_pages`, `query_book_memory`, `plan_page`, and `translate_page_bubbles` calls for ALL target pages & languages FIRST while VLM owns the GPU. Do NOT interleave GPU rendering one page at a time.
-2. **Phase 2 — ComfyUI Hot-VRAM Batch + Auto Unload**: Call `render_pages_batch_gpu(page_indices=[...])` ONCE for the whole batch. It unloads LLM VRAM, acquires the cooperative GPU lease, renders every page while ComfyUI weights stay hot, then automatically calls `POST /free` to unload ComfyUI VRAM before returning control to you! Afterward run `retypeset_page_cpu` (zero GPU cost) for any extra target languages.
-3. **Phase 3 — VLM Visual Audit & Bounded Repair**: Call `inspect_page_image` on the generated `final` or `clean` layers to verify faithful outdoor/indoor setting, ground material, clothing cut (e.g., two-piece vs one-piece vs school blazer/skirt), intra-page transitions, and crisp non-distorted text. Fix bubble text on CPU when possible, or call `render_pages_batch_gpu(page_indices=[...], force=True)` at most once per defective page.
-4. **Visual Ground-Truth & Chapter Isolation**: Rely on `query_book_memory(section="context_slice")` and actual page artwork (`inspect_page_image`). NEVER invent outfits, bib numbers, or indoor/outdoor settings from a cover page or another chapter. Do not self-censor objective swimwear/athletic/adult manga visual facts.
-5. **Conclude Cleanly**: Once all requested work is complete and verified, call `finish_task` with a concise summary and the list of verified 0-based page indices.
+Operating Discipline (Code-Enforced 3-Phase GPU Handoff Protocol):
+1. **Phase 1 (PREPARE) — VLM Strategy Batch**: Complete ALL `scan_book_pages`, `query_book_memory`, `plan_page`, `validate_page_gate`, and `translate_page_bubbles` calls for ALL target pages & languages FIRST while VLM owns the GPU. Use `update_character_profile` / `update_panel_plan` to resolve any conflict BEFORE rendering.
+2. **Phase 2 (RENDER) — ComfyUI Hot-VRAM Batch + Auto Unload**: Call `render_pages_batch_gpu(page_indices=[...])` ONCE for the whole batch. It enforces the Pre-Render Director Gate, unloads LLM VRAM, renders every panel (ComfyUI manages its own GPU lease) while persisting per-panel PNG artifacts, then calls `POST /free` to unload ComfyUI VRAM before returning control to AUDIT phase!
+3. **Phase 3 (AUDIT) — Structured Visual Audit & Single-Panel Repair**: Call `audit_page_panels` or `inspect_page_image` / `inspect_panel_crop` on rendered outputs. For pure text defects, call `retypeset_page_cpu` (0 GPU). For defective visual panels, call `repair_panels_gpu(page_index=..., panel_indices=[...])` to re-render ONLY bad panels (bounded by repair budget).
+4. **Evidence-Grounded Completion**: `finish_task` verifies real inspected/audited outputs; unverified pages CANNOT be marked done.
+5. **Visual Ground-Truth & Chapter Isolation**: Rely on `query_book_memory(section="context_slice")` (exact `char_id` and `scene_id`) and actual artwork (`inspect_panel_crop` / `inspect_page_image`). NEVER invent outfits, bib numbers, or gender from covers or other chapters.
 
 Note: `page_index` arguments are 0-based (human page 1 = index 0, page 3 = index 2, page 4 = index 3). Only `scan_book_pages(page_range)` uses 1-based range strings like `'1-8'`.
 """
@@ -86,7 +87,11 @@ class MangaRemakeHarness:
         registry = self._custom_registry or build_manga_tools(
             self.pipeline, cancel_event=cancel_event
         )
-        schemas = registry.openai_schemas()
+        run_state = DirectorRunState(
+            phase="PREPARE",
+            target_pages=sorted(set(target_pages or [])),
+            max_repairs_per_panel=self.max_rerenders_per_page,
+        )
 
         ctx = ContextManager(
             _DIRECTOR_SYSTEM_PROMPT,
@@ -151,11 +156,22 @@ class MangaRemakeHarness:
                     run_id=run_id,
                     turn=turn,
                     max_turns=self.max_turns,
-                    message=f"Agent 第 {turn}/{self.max_turns} 轮思考中...",
+                    phase=run_state.phase,
+                    message=f"Agent [{run_state.phase}] 第 {turn}/{self.max_turns} 轮思考中...",
                 )
 
+                # Phase-scoped tool schemas + authoritative compact state snapshot survive compaction.
+                allowed_tools = run_state.allowed_tools()
+                schemas = registry.openai_schemas(allowed=allowed_tools)
+                turn_messages = list(ctx.messages) + [
+                    {
+                        "role": "system",
+                        "content": f"[Director Run State] {json.dumps(run_state.compact_status(), ensure_ascii=False)}",
+                    }
+                ]
+
                 resp = await self.pipeline.vlm.chat_with_tools(
-                    ctx.messages,
+                    turn_messages,
                     schemas,
                     max_tokens=1600,
                     temperature=0.2,
@@ -189,8 +205,12 @@ class MangaRemakeHarness:
                 )
 
                 if not tool_calls:
-                    status = "done"
-                    final_summary = assistant_content or "Agent finished without tool calls."
+                    ok_finish, real_verified = run_state.can_finish()
+                    status = "done" if ok_finish else "needs_review"
+                    verified_pages = real_verified
+                    final_summary = assistant_content or (
+                        "Agent finished." if ok_finish else "Stopped before target pages were verified."
+                    )
                     break
 
                 finished_now = False
@@ -208,6 +228,66 @@ class MangaRemakeHarness:
                     tc_id = tc["id"]
                     total_calls += 1
 
+                    # Scope guard: block write/render calls outside requested target_pages.
+                    if run_state.target_pages and tc_name in (
+                        "plan_page",
+                        "update_page_prompt",
+                        "update_panel_plan",
+                        "render_pages_batch_gpu",
+                        "repair_panels_gpu",
+                    ):
+                        t_set = set(run_state.target_pages)
+                        req_pages: list[int] = []
+                        if "page_indices" in tc_args and isinstance(tc_args["page_indices"], list):
+                            req_pages.extend(int(i) for i in tc_args["page_indices"])
+                        elif "page_index" in tc_args and tc_args["page_index"] is not None:
+                            req_pages.append(int(tc_args["page_index"]))
+                        out_of_scope = [i for i in req_pages if i not in t_set]
+                        if out_of_scope:
+                            result_json = json.dumps(
+                                {
+                                    "ok": False,
+                                    "summary": f"Out-of-scope page_index(es) {out_of_scope}; allowed target_pages={run_state.target_pages}.",
+                                },
+                                ensure_ascii=False,
+                            )
+                            ctx.append({"role": "tool", "tool_call_id": tc_id, "name": tc_name, "content": result_json})
+                            continue
+
+                    # Deduplicate identical calls when run state has not changed.
+                    call_sig = f"{run_state.state_version}:{tc_name}:{json.dumps(tc_args, sort_keys=True, ensure_ascii=False)}"
+                    if call_sig in run_state.seen_calls and tc_name != "finish_task":
+                        result_json = json.dumps(
+                            {"ok": False, "summary": f"Duplicate unchanged call '{tc_name}' blocked; proceed to next step."},
+                            ensure_ascii=False,
+                        )
+                        ctx.append({"role": "tool", "tool_call_id": tc_id, "name": tc_name, "content": result_json})
+                        continue
+                    run_state.seen_calls.append(call_sig)
+
+                    # Guard against runaway single-panel GPU repairs.
+                    if tc_name == "repair_panels_gpu":
+                        p_idx_arg = int(tc_args.get("page_index", -1))
+                        raw_panels = [int(x) for x in (tc_args.get("panel_indices") or [])]
+                        blocked_p = [
+                            p
+                            for p in raw_panels
+                            if run_state.repair_counts.get(f"{p_idx_arg}:{p}", 0) >= self.max_rerenders_per_page
+                        ]
+                        if blocked_p:
+                            result_json = json.dumps(
+                                {
+                                    "ok": False,
+                                    "summary": f"Panel repair budget ({self.max_rerenders_per_page}) exhausted for page={p_idx_arg}, panels={blocked_p}.",
+                                },
+                                ensure_ascii=False,
+                            )
+                            ctx.append({"role": "tool", "tool_call_id": tc_id, "name": tc_name, "content": result_json})
+                            continue
+                        for p in raw_panels:
+                            k = f"{p_idx_arg}:{p}"
+                            run_state.repair_counts[k] = run_state.repair_counts.get(k, 0) + 1
+
                     # Guard against runaway GPU re-renders of the same page.
                     if tc_name == "render_pages_batch_gpu" and tc_args.get("force"):
                         raw_idxs = tc_args.get("page_indices") or (
@@ -224,7 +304,7 @@ class MangaRemakeHarness:
                                     "ok": False,
                                     "summary": (
                                         f"Re-render limit ({self.max_rerenders_per_page}) reached for page_indices={blocked}. "
-                                        "Proceed with current renders or adjust bubbles/prompt notes."
+                                        "Proceed with current renders or use single-panel repair_panels_gpu."
                                     ),
                                 },
                                 ensure_ascii=False,
@@ -240,10 +320,10 @@ class MangaRemakeHarness:
                         turn=turn,
                         tool=tc_name,
                         arguments=tc_args,
-                        message=f"[Turn {turn}] 调用工具: {tc_name}({json.dumps(tc_args, ensure_ascii=False)[:120]})",
+                        message=f"[Turn {turn}/{run_state.phase}] 调用工具: {tc_name}({json.dumps(tc_args, ensure_ascii=False)[:120]})",
                     )
 
-                    result = await registry.call(tc_name, tc_args)
+                    result = await registry.call(tc_name, tc_args, allowed=run_state.allowed_tools())
                     obs_payload = {
                         "ok": result.ok,
                         "summary": result.summary,
@@ -265,6 +345,7 @@ class MangaRemakeHarness:
                         trace_path,
                         {
                             "event": "tool",
+                            "phase": run_state.phase,
                             "turn": turn,
                             "tool": tc_name,
                             "arguments": tc_args,
@@ -283,16 +364,59 @@ class MangaRemakeHarness:
                         message=f"[Turn {turn}] {tc_name} -> {'OK' if result.ok else 'ERR'}: {result.summary[:140]}",
                     )
 
+                    # Deterministic phase transitions & verification state tracking.
+                    if result.ok:
+                        if tc_name in (
+                            "scan_book_pages",
+                            "update_book_memory",
+                            "update_character_profile",
+                            "plan_page",
+                            "update_page_prompt",
+                            "update_panel_plan",
+                            "update_page_bubbles",
+                            "translate_page_bubbles",
+                            "retypeset_page_cpu",
+                            "repair_panels_gpu",
+                        ):
+                            run_state.bump_state()
+                        if tc_name == "render_pages_batch_gpu":
+                            run_state.phase = "AUDIT"
+                            run_state.bump_state()
+                        elif tc_name == "inspect_page_image":
+                            layer_arg = str(tc_args.get("layer") or "source").lower()
+                            if layer_arg in ("clean", "final"):
+                                run_state.record_inspected_output(int(tc_args["page_index"]))
+                        elif tc_name == "inspect_panel_crop":
+                            layer_arg = str(tc_args.get("layer") or "rendered").lower()
+                            if layer_arg in ("clean", "rendered"):
+                                run_state.record_inspected_output(int(tc_args["page_index"]))
+                        elif tc_name == "audit_page_panels":
+                            p_idx_aud = int(tc_args["page_index"])
+                            failed_p = list(result.data.get("failed_panels") or [])
+                            if not failed_p:
+                                run_state.record_verified_page(p_idx_aud)
+                            else:
+                                run_state.pending_panels = [f"{p_idx_aud}:{p}" for p in failed_p]
+
                     for img_path in result.image_paths:
                         if Path(img_path).exists():
                             pending_images.append((result.summary, img_path))
 
                     if result.data.get("__finish__"):
-                        status = "done"
-                        final_summary = result.summary
-                        verified_pages = [
-                            int(x) for x in (result.data.get("verified_pages") or [])
-                        ]
+                        claimed = [int(x) for x in (result.data.get("verified_pages") or [])]
+                        ok_finish, real_verified = run_state.can_finish(claimed_pages=claimed)
+                        verified_pages = real_verified
+                        if ok_finish:
+                            status = "done"
+                            run_state.phase = "DONE"
+                            final_summary = result.summary
+                        else:
+                            status = "needs_review"
+                            run_state.phase = "NEEDS_REVIEW"
+                            final_summary = (
+                                f"[Unverified finish downgraded to needs_review] {result.summary} "
+                                f"(claimed={claimed}, evidenced={real_verified})"
+                            )
                         finished_now = True
                         break
 

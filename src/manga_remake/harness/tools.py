@@ -54,17 +54,44 @@ class ToolRegistry:
     def names(self) -> list[str]:
         return list(self._tools.keys())
 
-    def openai_schemas(self) -> list[dict[str, Any]]:
-        return [spec.openai_schema() for spec in self._tools.values()]
+    def openai_schemas(self, allowed: set[str] | None = None) -> list[dict[str, Any]]:
+        return [
+            spec.openai_schema()
+            for name, spec in self._tools.items()
+            if allowed is None or name in allowed
+        ]
 
-    async def call(self, name: str, arguments: dict[str, Any] | None = None) -> ToolResult:
+    async def call(
+        self,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        allowed: set[str] | None = None,
+    ) -> ToolResult:
+        if allowed is not None and name not in allowed:
+            return ToolResult(
+                ok=False,
+                summary=f"Tool '{name}' is not allowed in the current director phase. Allowed: {', '.join(sorted(allowed))}",
+            )
         spec = self._tools.get(name)
         if spec is None:
             return ToolResult(
                 ok=False,
                 summary=f"Unknown tool '{name}'. Available: {', '.join(self.names())}",
             )
+        if arguments is not None and not isinstance(arguments, dict):
+            return ToolResult(
+                ok=False,
+                summary=f"Tool '{name}' arguments must be a JSON object.",
+            )
         kwargs = arguments if isinstance(arguments, dict) else {}
+        required_keys = list((spec.parameters or {}).get("required") or [])
+        missing = [k for k in required_keys if k not in kwargs or kwargs[k] is None]
+        if missing:
+            return ToolResult(
+                ok=False,
+                summary=f"Tool '{name}' missing required argument(s): {', '.join(missing)}",
+            )
         try:
             res = spec.handler(**kwargs)
             if inspect.isawaitable(res):
@@ -447,6 +474,98 @@ def build_manga_tools(
             data={"__finish__": True, "verified_pages": list(verified_pages or [])},
         )
 
+    def _inspect_panel_crop(
+        page_index: int,
+        panel_index: int,
+        layer: str = "rendered",
+    ) -> ToolResult:
+        idx = _check_idx(page_index)
+        p_idx = int(panel_index)
+        pg = m.pages[idx]
+        layer_key = layer.strip().lower()
+        if layer_key == "source":
+            from ..panels import crop_panel, detect_manga_panels
+
+            layout = detect_manga_panels(Path(pg.source_path))
+            dp = next((d for d in layout if d.panel_index == p_idx), None)
+            if dp is None:
+                return ToolResult(ok=False, summary=f"Panel {p_idx} not found on page {idx}.")
+            crop_dir = Path(m.output_dir) / "panels" / "_inspect"
+            crop_dir.mkdir(parents=True, exist_ok=True)
+            out_crop = crop_dir / f"src_{idx:04d}_p{p_idx:02d}.png"
+            out_crop.write_bytes(crop_panel(Path(pg.source_path), dp))
+            chosen = str(out_crop)
+        else:
+            art = pg.panel_artifacts.get(p_idx)
+            chosen = art.image_path if (art and art.image_path and Path(art.image_path).exists()) else ""
+            if not chosen:
+                return ToolResult(ok=False, summary=f"No rendered artifact for page {idx} panel {p_idx}.")
+        return ToolResult(
+            ok=True,
+            summary=f"Loaded {layer_key} crop for page_index={idx}, panel_index={p_idx}.",
+            data={"page_index": idx, "panel_index": p_idx, "layer": layer_key, "path": chosen},
+            image_paths=[chosen],
+        )
+
+    def _update_character_profile(
+        char_id: str,
+        patch: dict[str, Any],
+        reason: str = "",
+    ) -> ToolResult:
+        prof = pipeline.update_character_override(char_id, patch, reason=reason, locked=True)
+        return ToolResult(
+            ok=True,
+            summary=f"Updated & locked character override for '{prof.char_id}' ({prof.canonical_name}).",
+            data={"char_id": prof.char_id, "profile": prof.model_dump()},
+        )
+
+    def _update_panel_plan(
+        page_index: int,
+        panel_index: int,
+        patch: dict[str, Any],
+    ) -> ToolResult:
+        idx = _check_idx(page_index)
+        updated = pipeline.update_panel_plan(idx, int(panel_index), patch)
+        return ToolResult(
+            ok=True,
+            summary=f"Updated panel plan page_index={idx}, panel_index={panel_index}.",
+            data={"page_index": idx, "panel": updated.model_dump()},
+        )
+
+    def _validate_page_gate(page_index: int) -> ToolResult:
+        idx = _check_idx(page_index)
+        report = pipeline.validate_page_plan(idx)
+        return ToolResult(
+            ok=report.passed,
+            summary=report.summary_text(),
+            data=report.model_dump(),
+        )
+
+    async def _audit_page_panels(
+        page_index: int,
+        panel_indices: list[int] | None = None,
+    ) -> ToolResult:
+        idx = _check_idx(page_index)
+        audits = await pipeline.audit_page_panels(idx, panel_indices=panel_indices)
+        failed = [a.panel_index for a in audits if a.verdict == "fail"]
+        return ToolResult(
+            ok=len(failed) == 0,
+            summary=f"Audited {len(audits)} panel(s) on page {idx}; failed={failed}.",
+            data={"page_index": idx, "failed_panels": failed, "audits": [a.model_dump() for a in audits]},
+        )
+
+    async def _repair_panels_gpu(
+        page_index: int,
+        panel_indices: list[int],
+    ) -> ToolResult:
+        idx = _check_idx(page_index)
+        out_path = await pipeline.repair_panels(idx, panel_indices, cancel_event=cancel_event)
+        return ToolResult(
+            ok=True,
+            summary=f"Repaired panel(s) {panel_indices} on page {idx} and re-composited untouched panels -> {out_path.name}.",
+            data={"page_index": idx, "repaired_panels": panel_indices, "output_path": str(out_path)},
+        )
+
     reg.register(
         ToolSpec(
             name="get_project_overview",
@@ -625,6 +744,98 @@ def build_manga_tools(
                 "required": ["page_index", "target_language"],
             },
             handler=_retypeset_page_cpu,
+        )
+    )
+    reg.register(
+        ToolSpec(
+            name="inspect_panel_crop",
+            description="Inspect a single panel crop (source or rendered artifact) on the next turn.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "page_index": {"type": "integer"},
+                    "panel_index": {"type": "integer"},
+                    "layer": {"type": "string", "enum": ["source", "rendered", "clean"], "default": "rendered"},
+                },
+                "required": ["page_index", "panel_index"],
+            },
+            handler=_inspect_panel_crop,
+        )
+    )
+    reg.register(
+        ToolSpec(
+            name="update_character_profile",
+            description="Apply a locked director override to a BookMemory character profile (survives Reduce re-runs and invalidates stale anchors).",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "char_id": {"type": "string"},
+                    "patch": {"type": "object"},
+                    "reason": {"type": "string"},
+                },
+                "required": ["char_id", "patch"],
+            },
+            handler=_update_character_profile,
+        )
+    )
+    reg.register(
+        ToolSpec(
+            name="update_panel_plan",
+            description="Surgically patch one panel's plan (scene_id, actors, subject_gender, edit_prompt, etc.).",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "page_index": {"type": "integer"},
+                    "panel_index": {"type": "integer"},
+                    "patch": {"type": "object"},
+                },
+                "required": ["page_index", "panel_index", "patch"],
+            },
+            handler=_update_panel_plan,
+        )
+    )
+    reg.register(
+        ToolSpec(
+            name="validate_page_gate",
+            description="Run the deterministic Pre-Render Director Gate on one page (zero GPU/LLM cost).",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "page_index": {"type": "integer"},
+                },
+                "required": ["page_index"],
+            },
+            handler=_validate_page_gate,
+        )
+    )
+    reg.register(
+        ToolSpec(
+            name="audit_page_panels",
+            description="Run structured VLM visual audit comparing source crops vs rendered panel artifacts and promote passed anchors.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "page_index": {"type": "integer"},
+                    "panel_indices": {"type": "array", "items": {"type": "integer"}},
+                },
+                "required": ["page_index"],
+            },
+            handler=_audit_page_panels,
+        )
+    )
+    reg.register(
+        ToolSpec(
+            name="repair_panels_gpu",
+            description="Re-render ONLY the specified defective panel_indices on one page and re-composite untouched panels on CPU.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "page_index": {"type": "integer"},
+                    "panel_indices": {"type": "array", "items": {"type": "integer"}},
+                },
+                "required": ["page_index", "panel_indices"],
+            },
+            handler=_repair_panels_gpu,
         )
     )
     reg.register(

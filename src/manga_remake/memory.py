@@ -24,6 +24,54 @@ NON_STORY_ROLES: frozenset[str] = frozenset(
 )
 
 EnvironmentKind = Literal["outdoor", "indoor", "mixed", "unknown"]
+TransitionKind = Literal[
+    "start",
+    "continuous_action",
+    "same_scene_angle_cut",
+    "time_skip",
+    "hard_scene_cut",
+]
+SubjectGender = Literal["female", "male", "mixed", "none", "unknown"]
+AttributeStatus = Literal["confirmed", "provisional", "unknown", "conflict"]
+LifeStage = Literal[
+    "child",
+    "high_school_student",
+    "young_adult",
+    "adult",
+    "middle_aged",
+    "elderly",
+    "unknown",
+]
+DefectCode = Literal[
+    "WRONG_CHARACTER",
+    "AGE_STAGE_DRIFT",
+    "WRONG_ENVIRONMENT",
+    "WARDROBE_DRIFT",
+    "POSE_OR_PROP_LOSS",
+    "TEXT_OVERFLOW",
+    "TRANSLATION_ERROR",
+    "LAYOUT_ERROR",
+    "UNCERTAIN",
+]
+
+ALLOWED_CHARACTER_OVERRIDE_FIELDS: frozenset[str] = frozenset(
+    {
+        "canonical_name",
+        "aliases",
+        "chapter_ids",
+        "gender_and_pronouns",
+        "gender_status",
+        "life_stage",
+        "age_and_life_stage",
+        "age_min",
+        "age_max",
+        "affiliation_or_role",
+        "speech_style",
+        "appearance",
+        "canonical_palette",
+        "wardrobe_by_scene",
+    }
+)
 
 
 def detect_color_page(
@@ -46,16 +94,95 @@ def detect_color_page(
     return (ratio > ratio_threshold), round(ratio, 4)
 
 
+class Evidence(BaseModel):
+    """Source-grounded observation or dialogue quote supporting a memory claim."""
+
+    evidence_id: str
+    page_index: int
+    panel_index: int | None = None
+    source: Literal["visual", "dialogue", "manual"] = "visual"
+    observation: str = ""
+    quote: str = ""
+
+
+class PersonObservation(BaseModel):
+    """Map-stage raw visual observation of a visible figure (no premature identity lock)."""
+
+    observation_id: str
+    panel_index: int | None = None
+    visible_traits: list[str] = Field(default_factory=list)
+    clothing: list[str] = Field(default_factory=list)
+    action: str = ""
+    identity_hint: str = ""
+    gender_hint: Literal["male", "female", "unknown"] = "unknown"
+    evidence_ids: list[str] = Field(default_factory=list)
+
+
+class CharacterOverride(BaseModel):
+    """Explicit locked human/director override preserved across Reduce re-runs."""
+
+    char_id: str
+    fields: dict[str, Any] = Field(default_factory=dict)
+    reason: str = ""
+    locked: bool = True
+
+
+class PanelActor(BaseModel):
+    """ID-grounded cast reference inside one panel."""
+
+    char_id: str | None = None
+    resolution: Literal["confirmed", "provisional", "unknown"] = "unknown"
+    evidence_ids: list[str] = Field(default_factory=list)
+
+
+class PanelArtifact(BaseModel):
+    """Persisted per-panel render output and cache/audit metadata."""
+
+    panel_index: int
+    image_path: str = ""
+    image_sha256: str = ""
+    input_hash: str = ""
+    seed: int = 0
+    audit_status: Literal["pending", "passed", "failed", "needs_review"] = "pending"
+    repair_count: int = 0
+
+
+class PanelDefect(BaseModel):
+    """Structured defect emitted by post-render visual audit."""
+
+    code: DefectCode = "UNCERTAIN"
+    severity: Literal["minor", "major", "critical"] = "major"
+    observation: str = ""
+    evidence_ids: list[str] = Field(default_factory=list)
+
+
+class PanelAudit(BaseModel):
+    """Structured post-render visual critique result for a single panel."""
+
+    panel_index: int
+    verdict: Literal["pass", "fail", "uncertain"] = "uncertain"
+    defects: list[PanelDefect] = Field(default_factory=list)
+    summary: str = ""
+    audited_at: float = Field(default_factory=time.time)
+
+
 class PanelDetail(BaseModel):
     """Ground-truth visual breakdown of a single panel on a manga page."""
 
     panel_index: int = 1
+    scene_id: str | None = None
+    actors: list[PanelActor] = Field(default_factory=list)
     location: str = ""
     indoor_or_outdoor: EnvironmentKind = "unknown"
     ground_material: str = ""
     lighting: str = ""
     characters_and_outfits: list[str] = Field(default_factory=list)
+    characters_in_panel: list[str] = Field(default_factory=list)
+    subject_gender: SubjectGender = "unknown"
     action: str = ""
+    scene_group: str = ""
+    transition_from_prev: TransitionKind = "start"
+    continuity_note: str = ""
     bbox: list[int] = Field(default_factory=list)
     edit_prompt: str = ""
 
@@ -74,6 +201,8 @@ class PageScanNote(BaseModel):
     beat_summary: str = ""
     is_color_page: bool = False
     color_palette_observations: list[str] = Field(default_factory=list)
+    person_observations: list[PersonObservation] = Field(default_factory=list)
+    evidence: list[Evidence] = Field(default_factory=list)
 
 
 class ChapterRecord(BaseModel):
@@ -96,6 +225,13 @@ class CharacterProfile(BaseModel):
     aliases: list[str] = Field(default_factory=list)
     chapter_ids: list[str] = Field(default_factory=list)
     gender_and_pronouns: str = ""
+    gender_status: AttributeStatus = "unknown"
+    life_stage: LifeStage = "unknown"
+    age_and_life_stage: str = ""
+    age_min: int | None = None
+    age_max: int | None = None
+    affiliation_or_role: str = ""
+    evidence_quotes: list[str] = Field(default_factory=list)
     speech_style: str = ""
     appearance: str = ""  # Physical traits only (hair, face, build), never a fixed outfit.
     canonical_palette: dict[str, str] = Field(default_factory=dict)  # Official colors extracted from color pages.
@@ -112,8 +248,10 @@ class SceneRecord(BaseModel):
     location: str = ""
     indoor_or_outdoor: EnvironmentKind = "unknown"
     ground_and_props: str = ""
+    background_objects: list[str] = Field(default_factory=list)
     lighting_and_atmosphere: str = ""
     wardrobe_rules: str = ""
+    evidence_ids: list[str] = Field(default_factory=list)
     summary: str = ""
 
 
@@ -166,11 +304,19 @@ class ContextSlice(BaseModel):
                     lines.append(f"  Wardrobe Rules: {sc.wardrobe_rules}")
 
         if self.characters:
-            lines.append("Chapter Characters (isolated — do NOT borrow from other chapters):")
+            lines.append("Chapter Characters (isolated — use exact [char_id] in panel actors[]):")
             for ch in self.characters:
                 alias_str = f" (aliases: {', '.join(ch.aliases)})" if ch.aliases else ""
-                gender_str = f" [{ch.gender_and_pronouns}]" if ch.gender_and_pronouns else ""
-                lines.append(f"- {ch.canonical_name}{alias_str}{gender_str}: {ch.appearance}")
+                gender_str = f" [{ch.gender_and_pronouns}; status={ch.gender_status}]" if ch.gender_and_pronouns else f" [gender_status={ch.gender_status}]"
+                lines.append(f"- [char_id={ch.char_id}] {ch.canonical_name}{alias_str}{gender_str}: {ch.appearance}")
+                if ch.life_stage != "unknown":
+                    lines.append(f"  LifeStage: {ch.life_stage}")
+                if ch.age_and_life_stage:
+                    lines.append(f"  Age/Stage (STRICT): {ch.age_and_life_stage}")
+                if ch.affiliation_or_role:
+                    lines.append(f"  Affiliation/Role: {ch.affiliation_or_role}")
+                if ch.evidence_quotes:
+                    lines.append(f"  Evidence: {' / '.join(ch.evidence_quotes[:4])}")
                 if ch.speech_style:
                     lines.append(f"  Speech style: {ch.speech_style}")
                 if ch.canonical_palette:
@@ -247,8 +393,48 @@ class BookMemory(BaseModel):
     characters: list[CharacterProfile] = Field(default_factory=list)
     scenes: list[SceneRecord] = Field(default_factory=list)
     glossary: list[GlossaryEntry] = Field(default_factory=list)
+    character_overrides: list[CharacterOverride] = Field(default_factory=list)
     manual_notes: str = ""
     updated_at: float = Field(default_factory=time.time)
+
+    def character_by_id(self, char_id: str) -> CharacterProfile | None:
+        cid = (char_id or "").strip()
+        if not cid:
+            return None
+        for ch in self.characters:
+            if ch.char_id == cid:
+                return ch
+        return None
+
+    def scene_by_id(self, scene_id: str) -> SceneRecord | None:
+        sid = (scene_id or "").strip()
+        if not sid:
+            return None
+        for sc in self.scenes:
+            if sc.scene_id == sid:
+                return sc
+        return None
+
+    def apply_overrides(self) -> list[str]:
+        """Re-apply locked CharacterOverrides after Reduce; report any unresolved char_ids."""
+        unresolved: list[str] = []
+        for ov in self.character_overrides:
+            if not ov.locked:
+                continue
+            profile = self.character_by_id(ov.char_id)
+            if profile is None:
+                unresolved.append(ov.char_id)
+                continue
+            for key, value in ov.fields.items():
+                if key not in ALLOWED_CHARACTER_OVERRIDE_FIELDS:
+                    continue
+                if isinstance(value, dict) and isinstance(getattr(profile, key, None), dict):
+                    merged = dict(getattr(profile, key))
+                    merged.update(value)
+                    setattr(profile, key, merged)
+                else:
+                    setattr(profile, key, value)
+        return unresolved
 
     def note_for_page(self, page_index: int) -> PageScanNote | None:
         for n in self.page_notes:
@@ -471,4 +657,47 @@ def sanitize_negative_prompt(
             continue
         seen.add(low)
         kept.append(tok)
+    return ", ".join(kept)
+
+
+_MALE_PANEL_ANTI_FEM_TOKENS = (
+    "woman",
+    "girl",
+    "female face",
+    "feminine features",
+    "breasts",
+    "cleavage",
+    "feminine makeup",
+    "lipstick",
+)
+
+
+def apply_panel_gender_negatives(base_neg: str, panel: PanelDetail | None) -> str:
+    """Enforce anti-feminization negatives on solo-male panels and fix female anti-aging tokens."""
+    if panel is None or panel.subject_gender != "male":
+        return base_neg
+
+    replacements = {
+        "middle-aged woman": "middle-aged man",
+        "30s woman": "older man",
+    }
+    seen: set[str] = set()
+    kept: list[str] = []
+    for raw_tok in base_neg.split(","):
+        tok = raw_tok.strip()
+        if not tok:
+            continue
+        low = tok.lower()
+        if low in replacements:
+            tok = replacements[low]
+            low = tok.lower()
+        if low in seen:
+            continue
+        seen.add(low)
+        kept.append(tok)
+
+    for tok in _MALE_PANEL_ANTI_FEM_TOKENS:
+        if tok not in seen:
+            seen.add(tok)
+            kept.append(tok)
     return ", ".join(kept)

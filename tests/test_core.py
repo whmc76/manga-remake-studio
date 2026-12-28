@@ -121,8 +121,18 @@ def test_auto_select_models_and_fail_fast() -> None:
     with pytest.raises(ValueError, match="not installed"):
         auto_select_models(obj_info, AppConfig(unet_name="does_not_exist.safetensors"))
 
-    # Prefer heretic/uncensored CLIP when both standard and heretic exist.
+    # Prefer heretic/uncensored CLIP and NoctQ UNET when both standard and uncensored exist.
     obj_info_multi = dict(obj_info)
+    obj_info_multi["UNETLoader"] = {
+        "input": {
+            "required": {
+                "unet_name": [[
+                    "qwen-image-2.1-step90000-INT8-ConvRot-comfy.safetensors",
+                    "NoctQ_V4_int8_convrot.safetensors",
+                ]]
+            }
+        }
+    }
     obj_info_multi["CLIPLoader"] = {
         "input": {
             "required": {
@@ -133,7 +143,9 @@ def test_auto_select_models_and_fail_fast() -> None:
             }
         }
     }
-    assert auto_select_models(obj_info_multi, AppConfig()).clip_name == "qwen3vl_8b_int8_convrot_heretic.safetensors"
+    resolved_multi = auto_select_models(obj_info_multi, AppConfig())
+    assert resolved_multi.unet_name == "NoctQ_V4_int8_convrot.safetensors"
+    assert resolved_multi.clip_name == "qwen3vl_8b_int8_convrot_heretic.safetensors"
 
 
 def test_build_qwen21_workflow_and_custom_placeholders(tmp_path: Path) -> None:
@@ -333,7 +345,7 @@ def test_v1_to_v2_manifest_migration_and_legacy_config(tmp_path: Path) -> None:
         ],
     }
     m = ProjectManifest.model_validate(v1_data)
-    assert m.schema_version == 2
+    assert m.schema_version == 3
     assert m.text_mode == TextMode.CLEAN_TEXTLESS
     assert m.book_memory.manual_notes == "Keep hair short."
     assert m.use_scene_anchor_ref is True
@@ -499,3 +511,270 @@ async def test_understand_book_auto_includes_color_pages(tmp_path: Path) -> None
     assert scanned_indices == [0, 1, 2, 3]
     color_flags = {int(item[0]): bool(item[3]) for chunk in captured_chunks for item in chunk}
     assert color_flags == {0: True, 1: True, 2: False, 3: False}
+
+
+@pytest.mark.asyncio
+async def test_plan_page_edit_attaches_numbered_panel_crops(tmp_path: Path) -> None:
+    from manga_remake.llm_client import LocalVLMClient
+    from manga_remake.memory import ContextSlice
+    from manga_remake.panels import DetectedPanel
+    from manga_remake.styles import get_style
+
+    page_path = tmp_path / "002.jpg"
+    _make_sample_image(page_path, size=(400, 600), mode="RGB", color=(200, 200, 200))
+    panels = [
+        DetectedPanel(panel_index=1, bbox=[0, 0, 400, 280], norm_bbox=[0.0, 0.0, 1.0, 0.467]),
+        DetectedPanel(panel_index=2, bbox=[0, 300, 400, 600], norm_bbox=[0.0, 0.5, 1.0, 1.0]),
+    ]
+    vlm = LocalVLMClient()
+    captured_msgs: list = []
+
+    async def fake_chat(messages, max_tokens=1600, temperature=None):
+        captured_msgs.append(messages)
+        return {
+            "page_role": "story",
+            "scene_id": "s1",
+            "edit_prompt": "Faithfully re-render <image1> 1:1.",
+            "panel_breakdown": [
+                {"panel_index": 1, "indoor_or_outdoor": "outdoor", "edit_prompt": "Faithfully re-render <image1> 1:1."},
+                {"panel_index": 2, "indoor_or_outdoor": "indoor", "edit_prompt": "Faithfully re-render <image1> 1:1."},
+            ],
+        }
+
+    with patch.object(vlm, "chat_json", side_effect=fake_chat):
+        plan = await vlm.plan_page_edit(
+            page_path=page_path,
+            page_index=2,
+            total_pages=10,
+            style=get_style("cinematic_live_action"),
+            text_mode=TextMode.TRANSLATE_RETYPESET,
+            context_slice=ContextSlice(page_index=2),
+            detected_panels=panels,
+        )
+
+    assert len(plan.panel_breakdown) == 2
+    user_parts = captured_msgs[0][1]["content"]
+    img_parts = [p for p in user_parts if p.get("type") == "image_url"]
+    assert len(img_parts) == 3  # 1 full page + 2 numbered panel crops
+    labels = [p.get("text", "") for p in user_parts if p.get("type") == "text"]
+    assert any("Panel 1 Crop" in t for t in labels)
+    assert any("Panel 2 Crop" in t for t in labels)
+
+
+def test_build_flux3_klein_workflow_and_model_select() -> None:
+    from manga_remake.workflows import build_flux3_klein_workflow
+
+    obj_info = {
+        "UNETLoader": {
+            "input": {
+                "required": {
+                    "unet_name": [["other.safetensors", "flux3-image-klein-int8-convrot.safetensors"]]
+                }
+            }
+        },
+        "CLIPLoader": {"input": {"required": {"clip_name": [["qwen3vl_4b_fp8_scaled.safetensors"]]}}},
+        "VAELoader": {"input": {"required": {"vae_name": [["flux2-vae.safetensors"]]}}},
+        "LoraLoaderModelOnly": {
+            "input": {"required": {"lora_name": [[r"Flux3\flux-3-image-klein-consistency.safetensors"]]}}
+        },
+    }
+    models = auto_select_models(obj_info, AppConfig(workflow_preset="flux3_klein"))
+    assert models.unet_name == "flux3-image-klein-int8-convrot.safetensors"
+    assert models.clip_name == "qwen3vl_4b_fp8_scaled.safetensors"
+    assert models.vae_name == "flux2-vae.safetensors"
+    assert models.lora_name == r"Flux3\flux-3-image-klein-consistency.safetensors"
+
+    wf = build_flux3_klein_workflow(
+        models=models,
+        prompt="Faithfully re-render <image1> 1:1",
+        page_image_name="p1.png",
+        ref_image_name="scene.png",
+        extra_ref_image_names=["char.png"],
+        seed=7,
+        steps=16,
+        cfg=1.0,
+        resolution=1024,
+    )
+    assert wf["4"]["inputs"]["type"] == "flux3"
+    assert wf["9"]["class_type"] == "ReferenceMultiLatent"
+    assert wf["9"]["inputs"]["resolution"] == "resize"
+    assert wf["9"]["inputs"]["resolution.megapixels"] == 1.0
+    assert wf["9"]["inputs"]["images.image0"] == ["6", 0]
+    assert wf["9"]["inputs"]["images.image1"] == ["12", 0]
+    assert wf["9"]["inputs"]["images.image2"] == ["20", 0]
+    assert wf["10"]["inputs"]["latent_image"] == ["9", 2]
+
+
+@pytest.mark.asyncio
+async def test_character_age_deduction_and_panel_continuity_transition(tmp_path: Path) -> None:
+    from manga_remake.llm_client import LocalVLMClient
+    from manga_remake.memory import ContextSlice
+    from manga_remake.styles import get_style
+
+    page_path = tmp_path / "003.jpg"
+    _make_sample_image(page_path, size=(400, 600), mode="RGB", color=(180, 180, 180))
+    akira = CharacterProfile(
+        char_id="akira",
+        canonical_name="加濑晶 / Akira Kase",
+        chapter_ids=["ch1"],
+        age_and_life_stage="16-17yo Japanese high school 2nd-year student (youthful teenage face)",
+        affiliation_or_role="Nishizawa High School beach volleyball player",
+        evidence_quotes=["西澤高的加瀨晶", "升上二年級的時候"],
+    )
+    sl = ContextSlice(page_index=3, characters=[akira])
+    prompt_txt = sl.to_prompt_text("zh-CN")
+    assert "Age/Stage (STRICT): 16-17yo Japanese high school" in prompt_txt
+    assert "Nishizawa High School beach volleyball player" in prompt_txt
+    assert "西澤高的加瀨晶" in prompt_txt
+
+    vlm = LocalVLMClient()
+    with patch.object(vlm, "chat_json", new_callable=AsyncMock) as mock_chat:
+        mock_chat.return_value = {
+            "page_role": "story",
+            "scene_id": "ch1_s1",
+            "edit_prompt": "Faithfully re-render <image1> 1:1.",
+            "negative_prompt": "anime",
+            "panel_breakdown": [
+                {
+                    "panel_index": 1,
+                    "indoor_or_outdoor": "outdoor",
+                    "scene_group": "outdoor_beach_court",
+                    "transition_from_prev": "start",
+                    "continuity_note": "Outdoor beach match closeup.",
+                    "edit_prompt": "Faithfully re-render <image1> 1:1.",
+                },
+                {
+                    "panel_index": 2,
+                    "indoor_or_outdoor": "indoor",
+                    "scene_group": "indoor_clubroom",
+                    "transition_from_prev": "hard_scene_cut",
+                    "continuity_note": "Hard cut from outdoor court to indoor clubroom.",
+                    "edit_prompt": "Faithfully re-render <image1> 1:1.",
+                },
+            ],
+        }
+        plan = await vlm.plan_page_edit(
+            page_path=page_path,
+            page_index=3,
+            total_pages=10,
+            style=get_style("cinematic_live_action"),
+            text_mode=TextMode.TRANSLATE_RETYPESET,
+            context_slice=sl,
+        )
+
+    assert "middle-aged woman" in plan.negative_prompt
+    assert plan.panel_breakdown[0].scene_group == "outdoor_beach_court"
+    assert plan.panel_breakdown[1].scene_group == "indoor_clubroom"
+    assert plan.panel_breakdown[1].transition_from_prev == "hard_scene_cut"
+
+
+def test_panel_character_anchor_isolation_and_gender_guard() -> None:
+    from manga_remake.memory import PanelActor, PanelDetail, apply_panel_gender_negatives
+    from manga_remake.pipeline import resolve_panel_character_anchor_key
+
+    bm = BookMemory(
+        characters=[
+            CharacterProfile(
+                char_id="akira_kase",
+                canonical_name="加濑晶 / Akira Kase",
+                aliases=["加瀬晶"],
+                chapter_ids=["ch1"],
+                gender_and_pronouns="female (she/her)",
+            ),
+            CharacterProfile(
+                char_id="male_photo",
+                canonical_name="摄影师男主 / Male Photographer",
+                chapter_ids=["ch1"],
+                gender_and_pronouns="male (he/him)",
+            ),
+        ]
+    )
+
+    # Solo confirmed male actor resolves strictly by char_id, never inheriting female anchor.
+    male_panel = PanelDetail(
+        panel_index=2,
+        actors=[PanelActor(char_id="male_photo", resolution="confirmed")],
+        characters_in_panel=["摄影师男主 / Male Photographer"],
+        subject_gender="male",
+        characters_and_outfits=["male student in sweatshirt"],
+    )
+    assert resolve_panel_character_anchor_key("ch1", male_panel, bm) == "ch1:male_photo"
+
+    # Fuzzy substring name without actors[] is now safely rejected (zero fuzzy matching!).
+    fuzzy_panel = PanelDetail(
+        panel_index=2,
+        characters_in_panel=["Male Photographer"],
+        subject_gender="male",
+    )
+    assert resolve_panel_character_anchor_key("ch1", fuzzy_panel, bm) == ""
+
+    # Gender mismatch between BookMemory profile and panel subject_gender returns "".
+    mismatch_panel = PanelDetail(
+        panel_index=2,
+        actors=[PanelActor(char_id="akira_kase", resolution="confirmed")],
+        subject_gender="male",
+    )
+    assert resolve_panel_character_anchor_key("ch1", mismatch_panel, bm) == ""
+
+    # Empty panel or scenery-only panel never falls back to page.characters_present[0].
+    empty_panel = PanelDetail(panel_index=3, characters_in_panel=[], subject_gender="none")
+    assert resolve_panel_character_anchor_key("ch1", empty_panel, bm) == ""
+    assert resolve_panel_character_anchor_key("ch1", None, bm) == ""
+
+    # Exact legacy alias match inside same chapter still resolves cleanly.
+    akira_panel = PanelDetail(
+        panel_index=4,
+        characters_in_panel=["加瀬晶"],
+        subject_gender="female",
+    )
+    assert resolve_panel_character_anchor_key("ch1", akira_panel, bm) == "ch1:akira_kase"
+
+    # apply_panel_gender_negatives enforces anti-feminization on male panels only.
+    male_neg = apply_panel_gender_negatives("blurry, middle-aged woman, 30s woman", male_panel)
+    assert "middle-aged man" in male_neg
+    assert "older man" in male_neg
+    assert "middle-aged woman" not in male_neg
+    assert "woman" in male_neg.split(", ")
+    assert "girl" in male_neg.split(", ")
+    assert "female face" in male_neg
+    assert "breasts" in male_neg
+
+    fem_neg = apply_panel_gender_negatives("blurry, middle-aged woman", akira_panel)
+    assert fem_neg == "blurry, middle-aged woman"
+
+
+@pytest.mark.asyncio
+async def test_plan_page_edit_parses_cast_and_subject_gender(tmp_path: Path) -> None:
+    from manga_remake.llm_client import LocalVLMClient
+    from manga_remake.memory import ContextSlice
+    from manga_remake.styles import get_style
+
+    page_path = tmp_path / "003_cast.jpg"
+    _make_sample_image(page_path, size=(400, 600), mode="RGB", color=(180, 180, 180))
+    vlm = LocalVLMClient()
+    with patch.object(vlm, "chat_json", new_callable=AsyncMock) as mock_chat:
+        mock_chat.return_value = {
+            "page_role": "story",
+            "scene_id": "ch1_s2",
+            "edit_prompt": "Faithfully re-render <image1> 1:1.",
+            "panel_breakdown": [
+                {
+                    "panel_index": 2,
+                    "indoor_or_outdoor": "indoor",
+                    "characters_in_panel": ["Male Photographer"],
+                    "subject_gender": "male",
+                    "edit_prompt": "Faithfully re-render <image1> 1:1.",
+                }
+            ],
+        }
+        plan = await vlm.plan_page_edit(
+            page_path=page_path,
+            page_index=3,
+            total_pages=10,
+            style=get_style("cinematic_live_action"),
+            text_mode=TextMode.TRANSLATE_RETYPESET,
+            context_slice=ContextSlice(page_index=3),
+        )
+
+    assert plan.panel_breakdown[0].characters_in_panel == ["Male Photographer"]
+    assert plan.panel_breakdown[0].subject_gender == "male"

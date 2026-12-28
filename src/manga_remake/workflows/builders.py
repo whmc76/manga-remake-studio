@@ -62,26 +62,42 @@ def auto_select_models(object_info: dict[str, Any], config: AppConfig) -> Resolv
     loras = _extract_combo_options(object_info, "LoraLoaderModelOnly", "lora_name")
 
     is_qwen21 = config.workflow_preset in ("qwen_image_21_lightning", "qwen_image_21_hq")
+    is_flux3_klein = config.workflow_preset == "flux3_klein"
 
     if config.unet_name:
         unet = _validate_exact(config.unet_name, unets, "UNET")
     else:
-        patterns = (
-            ("qwen-image-2.1", "qwen_image_2.1", "qwen2.1", "qwen_image_edit")
-            if is_qwen21
-            else ("qwen_image_edit_2511", "qwen_image_edit_2509", "qwen_image_edit", "qwen-image-2.1")
-        )
+        if is_flux3_klein:
+            patterns = (
+                "flux3-image-klein-int8-convrot",
+                "flux3_image_klein_sd_int8_convrot",
+                "flux3-image-klein",
+                "flux-3-image-klein",
+                "klein",
+            )
+        elif is_qwen21:
+            patterns = ("noctq", "noct-q", "qwen-image-2.1", "qwen_image_2.1", "qwen2.1", "qwen_image_edit")
+        else:
+            patterns = ("qwen_image_edit_2511", "qwen_image_edit_2509", "qwen_image_edit", "qwen-image-2.1")
         unet = _pick_first_matching(unets, patterns)
         if not unet:
+            label = "FLUX 3 Klein" if is_flux3_klein else "Qwen"
             raise ValueError(
-                f"No compatible Qwen diffusion model found in ComfyUI UNETLoader ({len(unets)} models scanned)."
+                f"No compatible {label} diffusion model found in ComfyUI UNETLoader ({len(unets)} models scanned)."
             )
 
     if config.clip_name:
         clip = _validate_exact(config.clip_name, clips, "CLIP / text_encoder")
     else:
-        patterns = (
-            (
+        if is_flux3_klein:
+            patterns = (
+                "qwen3vl_4b_int8_convrot",
+                "qwen3vl_4b_fp8_scaled",
+                "qwen3vl_4b",
+                "qwen3_vl_4b",
+            )
+        elif is_qwen21:
+            patterns = (
                 "qwen3vl_8b_int8_convrot_heretic",
                 "heretic",
                 "abliterated",
@@ -91,9 +107,8 @@ def auto_select_models(object_info: dict[str, Any], config: AppConfig) -> Resolv
                 "qwen_2.5_vl_7b",
                 "qwen2.5_vl",
             )
-            if is_qwen21
-            else ("qwen_2.5_vl_7b", "heretic", "qwen3vl_8b", "qwen2.5_vl")
-        )
+        else:
+            patterns = ("qwen_2.5_vl_7b", "heretic", "qwen3vl_8b", "qwen2.5_vl")
         clip = _pick_first_matching(clips, patterns)
         if not clip:
             raise ValueError(
@@ -103,15 +118,17 @@ def auto_select_models(object_info: dict[str, Any], config: AppConfig) -> Resolv
     if config.vae_name:
         vae = _validate_exact(config.vae_name, vaes, "VAE")
     else:
-        patterns = (
-            ("qwen_image_2.1_vae", "qwen_image_vae")
-            if is_qwen21
-            else ("qwen_image_vae", "qwen_image_2.1_vae")
-        )
+        if is_flux3_klein:
+            patterns = ("flux2-vae", "flux2_vae", "flux-2-vae")
+        elif is_qwen21:
+            patterns = ("qwen_image_2.1_vae", "qwen_image_vae")
+        else:
+            patterns = ("qwen_image_vae", "qwen_image_2.1_vae")
         vae = _pick_first_matching(vaes, patterns)
         if not vae:
+            label = "FLUX 2" if is_flux3_klein else "Qwen Image"
             raise ValueError(
-                f"No compatible Qwen Image VAE found in ComfyUI VAELoader ({len(vaes)} VAEs scanned)."
+                f"No compatible {label} VAE found in ComfyUI VAELoader ({len(vaes)} VAEs scanned)."
             )
 
     lora = ""
@@ -122,6 +139,14 @@ def auto_select_models(object_info: dict[str, Any], config: AppConfig) -> Resolv
             lora = _pick_first_matching(
                 loras,
                 ("qwen_image_21_lightning", "qwen-image-2.1-lightning", "qwen_image_2.1_lightning"),
+            )
+    elif is_flux3_klein:
+        if config.lora_name:
+            lora = _validate_exact(config.lora_name, loras, "LoRA")
+        else:
+            lora = _pick_first_matching(
+                loras,
+                ("flux-3-image-klein-consistency", "flux3_klein_consistency", "klein-consistency"),
             )
     elif config.lora_name:
         lora = _validate_exact(config.lora_name, loras, "LoRA")
@@ -275,6 +300,161 @@ def build_qwen21_workflow(
         "class_type": "SaveImage",
         "inputs": {
             "images": ["10", 0],
+            "filename_prefix": filename_prefix,
+        },
+    }
+    return graph
+
+
+def build_flux3_klein_workflow(
+    *,
+    models: ResolvedModels,
+    prompt: str,
+    negative_prompt: str = "",
+    page_image_name: str,
+    ref_image_name: str | None = None,
+    extra_ref_image_names: list[str] | None = None,
+    seed: int = 42,
+    steps: int = 16,
+    cfg: float = 1.0,
+    sampler_name: str = "euler",
+    scheduler: str = "simple",
+    resolution: int = 1024,
+    lora_strength: float = 1.0,
+    filename_prefix: str = "manga_remake",
+) -> dict[str, Any]:
+    """Build the official ComfyUI v0.48+ API graph for FLUX 3 Image Klein multi-image edit."""
+    shift = 2.77259  # log(16) matching official flux3_klein_int8_mi2i.json
+    megapixels = round(max(0.25, (float(resolution) / 1024.0) ** 2), 2)
+
+    graph: dict[str, Any] = {
+        "1": {
+            "class_type": "UNETLoader",
+            "inputs": {
+                "unet_name": models.unet_name,
+                "weight_dtype": "default",
+            },
+        },
+        "4": {
+            "class_type": "CLIPLoader",
+            "inputs": {
+                "clip_name": models.clip_name,
+                "type": "flux3",
+                "device": "default",
+            },
+        },
+        "5": {
+            "class_type": "VAELoader",
+            "inputs": {
+                "vae_name": models.vae_name,
+            },
+        },
+        "6": {
+            "class_type": "LoadImage",
+            "inputs": {
+                "image": page_image_name,
+            },
+        },
+    }
+
+    model_ref: list[Any] = ["1", 0]
+    if models.lora_name and lora_strength > 0:
+        graph["2"] = {
+            "class_type": "LoraLoaderModelOnly",
+            "inputs": {
+                "model": model_ref,
+                "lora_name": models.lora_name,
+                "strength_model": float(lora_strength),
+            },
+        }
+        model_ref = ["2", 0]
+
+    graph["3"] = {
+        "class_type": "ModelSamplingFlux",
+        "inputs": {
+            "model": model_ref,
+            "max_shift": shift,
+            "base_shift": shift,
+            "width": int(resolution),
+            "height": int(resolution),
+        },
+    }
+    graph["7"] = {
+        "class_type": "CLIPTextEncode",
+        "inputs": {
+            "clip": ["4", 0],
+            "text": prompt,
+        },
+    }
+    graph["8"] = {
+        "class_type": "CLIPTextEncode",
+        "inputs": {
+            "clip": ["4", 0],
+            "text": negative_prompt if cfg > 1.0 else "",
+        },
+    }
+
+    ref_inputs: dict[str, Any] = {
+        "positive": ["7", 0],
+        "negative": ["8", 0],
+        "vae": ["5", 0],
+        "resolution": "resize",
+        "resolution.megapixels": megapixels,
+        "images.image0": ["6", 0],
+    }
+
+    slot = 1
+    if ref_image_name:
+        graph["12"] = {
+            "class_type": "LoadImage",
+            "inputs": {"image": ref_image_name},
+        }
+        ref_inputs[f"images.image{slot}"] = ["12", 0]
+        slot += 1
+
+    extra_node_idx = 20
+    for extra_name in (extra_ref_image_names or []):
+        if not extra_name or slot >= 10:
+            continue
+        node_id = str(extra_node_idx)
+        extra_node_idx += 1
+        graph[node_id] = {
+            "class_type": "LoadImage",
+            "inputs": {"image": extra_name},
+        }
+        ref_inputs[f"images.image{slot}"] = [node_id, 0]
+        slot += 1
+
+    graph["9"] = {
+        "class_type": "ReferenceMultiLatent",
+        "inputs": ref_inputs,
+    }
+    graph["10"] = {
+        "class_type": "KSampler",
+        "inputs": {
+            "model": ["3", 0],
+            "positive": ["9", 0],
+            "negative": ["9", 1],
+            "latent_image": ["9", 2],
+            "seed": int(seed),
+            "steps": int(steps),
+            "cfg": float(cfg),
+            "sampler_name": sampler_name,
+            "scheduler": scheduler,
+            "denoise": 1.0,
+        },
+    }
+    graph["11"] = {
+        "class_type": "VAEDecode",
+        "inputs": {
+            "samples": ["10", 0],
+            "vae": ["5", 0],
+        },
+    }
+    graph["13"] = {
+        "class_type": "SaveImage",
+        "inputs": {
+            "images": ["11", 0],
             "filename_prefix": filename_prefix,
         },
     }

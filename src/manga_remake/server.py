@@ -67,6 +67,21 @@ class RetypesetRequest(BaseModel):
     target_language: str | None = None
 
 
+class CharacterOverrideRequest(BaseModel):
+    fields: dict[str, Any] = Field(default_factory=dict)
+    reason: str = ""
+    locked: bool = True
+
+
+class UpdatePanelPlanRequest(BaseModel):
+    patch: dict[str, Any] = Field(default_factory=dict)
+
+
+class RepairPanelsRequest(BaseModel):
+    page_index: int
+    panel_indices: list[int] = Field(default_factory=list)
+
+
 class JobRequest(BaseModel):
     page_indices: list[int] = Field(default_factory=list)
     context_indices: list[int] = Field(default_factory=list)
@@ -226,12 +241,37 @@ def create_app(initial_config: AppConfig | None = None) -> FastAPI:
 
         async def _runner() -> None:
             try:
-                await coro_factory(state.cancel_event)
-                state.emit({"type": "job_done", "kind": kind, "message": "任务已完成", "error": ""})
+                res = await coro_factory(state.cancel_event)
+                m_cur = state.manifest
+                final_status = "done"
+                final_msg = "任务已完成"
+                final_err = ""
+                if res is not None and hasattr(res, "status"):
+                    r_stat = str(getattr(res, "status"))
+                    if r_stat in ("needs_review", "partial", "cancelled", "error"):
+                        final_status = r_stat
+                        final_msg = str(getattr(res, "final_summary", "") or f"任务状态：{r_stat}")
+                elif m_cur is not None and kind in ("render", "analyze", "auto", "translate"):
+                    err_pages = [p.filename for p in m_cur.pages if p.status == "error"]
+                    done_pages = [p.filename for p in m_cur.pages if p.status == "done"]
+                    if err_pages and done_pages:
+                        final_status = "partial"
+                        final_msg = f"部分完成：{len(err_pages)} 页出错（{', '.join(err_pages[:3])}）"
+                    elif err_pages and not done_pages:
+                        final_status = "error"
+                        final_msg = f"任务存在错误：{', '.join(err_pages[:3])}"
+                        final_err = final_msg
+                state.emit({
+                    "type": "job_done",
+                    "kind": kind,
+                    "status": final_status,
+                    "message": final_msg,
+                    "error": final_err,
+                })
             except asyncio.CancelledError:
-                state.emit({"type": "job_done", "kind": kind, "message": "任务已取消", "error": ""})
+                state.emit({"type": "job_done", "kind": kind, "status": "cancelled", "message": "任务已取消", "error": ""})
             except Exception as exc:
-                state.emit({"type": "job_done", "kind": kind, "message": f"任务失败: {exc}", "error": str(exc)})
+                state.emit({"type": "job_done", "kind": kind, "status": "error", "message": f"任务失败: {exc}", "error": str(exc)})
 
         state.job_task = asyncio.create_task(_runner())
         return {"ok": True, "kind": kind}
@@ -438,6 +478,97 @@ def create_app(initial_config: AppConfig | None = None) -> FastAPI:
             "elapsed_typeset_s": m.pages[index].elapsed_typeset_s,
             "target_language": lang,
         }
+
+    @app.patch("/api/project/characters/{char_id}")
+    async def api_override_character(
+        char_id: str,
+        req: CharacterOverrideRequest,
+    ) -> dict[str, Any]:
+        m = _require_manifest()
+        _ensure_not_running()
+        pipe = MangaPipeline(state.config, m, emit=state.emit)
+        try:
+            prof = pipe.update_character_override(
+                char_id,
+                req.fields,
+                reason=req.reason,
+                locked=req.locked,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"character": prof.model_dump(), "project": _serialize_manifest(m)}
+
+    @app.patch("/api/project/pages/{index}/panels/{panel_index}")
+    async def api_patch_panel(
+        index: int,
+        panel_index: int,
+        req: UpdatePanelPlanRequest,
+    ) -> dict[str, Any]:
+        m = _require_manifest()
+        _ensure_not_running()
+        pipe = MangaPipeline(state.config, m, emit=state.emit)
+        try:
+            panel = pipe.update_panel_plan(index, panel_index, req.patch)
+        except IndexError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"panel": panel.model_dump(), "page": _serialize_page(m.pages[index], m)}
+
+    @app.get("/api/project/pages/{index}/panels/{panel_index}/image")
+    async def api_panel_image(
+        index: int,
+        panel_index: int,
+        layer: str = Query("rendered"),
+    ):
+        m = _require_manifest()
+        if not (0 <= index < len(m.pages)):
+            raise HTTPException(status_code=404, detail="Page index out of range.")
+        page = m.pages[index]
+        if layer == "source":
+            from .panels import crop_panel, detect_manga_panels
+
+            layout = detect_manga_panels(Path(page.source_path))
+            dp = next((d for d in layout if d.panel_index == panel_index), None)
+            if dp is None:
+                raise HTTPException(status_code=404, detail="Panel not found.")
+            crop_dir = Path(m.output_dir) / "panels" / "_inspect"
+            crop_dir.mkdir(parents=True, exist_ok=True)
+            out_crop = crop_dir / f"src_{index:04d}_p{panel_index:02d}.png"
+            out_crop.write_bytes(crop_panel(Path(page.source_path), dp))
+            return FileResponse(out_crop, media_type="image/png")
+        art = page.panel_artifacts.get(panel_index)
+        if art is None or not art.image_path or not Path(art.image_path).exists():
+            raise HTTPException(status_code=404, detail="Rendered panel artifact not found.")
+        return FileResponse(Path(art.image_path), media_type="image/png")
+
+    @app.get("/api/project/pages/{index}/audit")
+    async def api_page_audit(index: int) -> dict[str, Any]:
+        m = _require_manifest()
+        if not (0 <= index < len(m.pages)):
+            raise HTTPException(status_code=404, detail="Page index out of range.")
+        pipe = MangaPipeline(state.config, m, emit=state.emit)
+        gate = pipe.validate_page_plan(index)
+        page = m.pages[index]
+        return {
+            "page_index": index,
+            "gate": gate.model_dump(),
+            "audits": {str(k): v.model_dump() for k, v in page.panel_audits.items()},
+            "artifacts": {str(k): v.model_dump() for k, v in page.panel_artifacts.items()},
+        }
+
+    @app.post("/api/jobs/repair")
+    async def api_job_repair(req: RepairPanelsRequest) -> dict[str, Any]:
+        m = _require_manifest()
+        pipe = MangaPipeline(state.config, m, emit=state.emit)
+        return await _run_job(
+            "repair",
+            lambda cancel: pipe.repair_panels(
+                page_index=req.page_index,
+                panel_indices=req.panel_indices,
+                cancel_event=cancel,
+            ),
+        )
 
     @app.post("/api/jobs/understand")
     async def api_job_understand(req: JobRequest) -> dict[str, Any]:

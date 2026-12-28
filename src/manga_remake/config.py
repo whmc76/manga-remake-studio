@@ -30,6 +30,7 @@ DEFAULT_COMFY_PROBE_URLS = (
 WorkflowPreset = Literal[
     "qwen_image_21_lightning",
     "qwen_image_21_hq",
+    "flux3_klein",
     "qwen_image_edit_plus",
     "custom",
 ]
@@ -102,7 +103,7 @@ class AppConfig(BaseModel):
 
     resolution: int = Field(default=1024, ge=256, le=2048)
     steps: int = Field(default=20, ge=1, le=80)
-    cfg: float = Field(default=2.8, ge=0.0, le=20.0)
+    cfg: float = Field(default=2.0, ge=0.0, le=20.0)
     panel_by_panel: bool = Field(
         default=True,
         description="Split multi-panel manga pages and render each panel at full resolution before recompositing.",

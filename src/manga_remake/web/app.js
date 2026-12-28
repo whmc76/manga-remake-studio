@@ -219,7 +219,7 @@ async function loadConfig() {
   $("cfg-lora").value = c.lora_name || "";
   $("cfg-res").value = c.resolution || 1024;
   $("cfg-steps").value = c.steps || 20;
-  $("cfg-cfg").value = Number.isFinite(Number(c.cfg)) ? c.cfg : 2.8;
+  $("cfg-cfg").value = Number.isFinite(Number(c.cfg)) ? c.cfg : 2.0;
   $("cfg-panel-by-panel").checked = c.panel_by_panel !== false;
   $("cfg-routing-mode").value = c.routing_mode || "auto";
   $("cfg-cloud-llm-url").value = c.cloud_llm_base_url || "";
@@ -298,8 +298,9 @@ function renderBookMemory(bm) {
     `角色 (${(bm.characters || []).length})`,
     (bm.characters || []).map((c) => {
       const wCount = Object.keys(c.wardrobe_by_scene || {}).length;
+      const age = c.age_and_life_stage ? ` · ${c.age_and_life_stage}` : "";
       const pal = Object.entries(c.canonical_palette || {}).map(([k, v]) => `${k}=${v}`).join(", ");
-      return `${c.canonical_name} [${(c.chapter_ids || []).join(",")}] · ${wCount} 套场景服装${pal ? ` · 官方配色: ${pal}` : ""}`;
+      return `${c.canonical_name} [${(c.chapter_ids || []).join(",")}]${age} · ${wCount} 套场景服装${pal ? ` · 官方配色: ${pal}` : ""}`;
     })
   );
   addBlock(
@@ -524,7 +525,9 @@ function selectActivePage(index) {
   for (const panel of pg.panel_breakdown || []) {
     const div = document.createElement("div");
     div.className = "panel-card";
-    div.textContent = `格 ${panel.panel_index} [${panel.indoor_or_outdoor}] ${panel.location} · ${(panel.characters_and_outfits || []).join("; ")}`;
+    const grp = panel.scene_group ? ` · ${panel.scene_group}` : "";
+    const tr = panel.transition_from_prev && panel.transition_from_prev !== "start" ? ` · ${panel.transition_from_prev}` : "";
+    div.textContent = `格 ${panel.panel_index} [${panel.indoor_or_outdoor}${grp}${tr}] ${panel.location} · ${(panel.characters_and_outfits || []).join("; ")}`;
     pb.appendChild(div);
   }
 
@@ -1037,7 +1040,7 @@ function wireEvents() {
           lora_name: $("cfg-lora").value.trim(),
           resolution: parseInt($("cfg-res").value, 10) || 1024,
           steps: parseInt($("cfg-steps").value, 10) || 20,
-          cfg: Number.isFinite(parseFloat($("cfg-cfg").value)) ? parseFloat($("cfg-cfg").value) : 2.8,
+          cfg: Number.isFinite(parseFloat($("cfg-cfg").value)) ? parseFloat($("cfg-cfg").value) : 2.0,
           panel_by_panel: $("cfg-panel-by-panel").checked,
           routing_mode: $("cfg-routing-mode").value,
           cloud_llm_base_url: $("cfg-cloud-llm-url").value.trim(),

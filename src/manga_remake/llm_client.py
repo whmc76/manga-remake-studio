@@ -15,14 +15,21 @@ from pydantic import BaseModel, Field
 
 from .config import DEFAULT_LLM_PROBE_URLS, normalize_llm_base_url
 from .memory import (
+    AttributeStatus,
     BookMemory,
     ChapterRecord,
     CharacterProfile,
     ContextSlice,
+    Evidence,
     GlossaryEntry,
+    LifeStage,
     PageRole,
     PageScanNote,
+    PanelActor,
+    PanelAudit,
+    PanelDefect,
     PanelDetail,
+    PersonObservation,
     SceneRecord,
     sanitize_negative_prompt,
 )
@@ -32,6 +39,36 @@ _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 _VALID_ROLES = {"cover", "frontispiece", "chapter_title", "story", "credits", "extra", "blank"}
 _VALID_ENV = {"outdoor", "indoor", "mixed", "unknown"}
+_VALID_TRANSITIONS = {
+    "start",
+    "continuous_action",
+    "same_scene_angle_cut",
+    "time_skip",
+    "hard_scene_cut",
+}
+_VALID_SUBJECT_GENDERS = {"female", "male", "mixed", "none", "unknown"}
+_VALID_ATTR_STATUS = {"confirmed", "provisional", "unknown", "conflict"}
+_VALID_LIFE_STAGES = {
+    "child",
+    "high_school_student",
+    "young_adult",
+    "adult",
+    "middle_aged",
+    "elderly",
+    "unknown",
+}
+_VALID_DEFECT_CODES = {
+    "WRONG_CHARACTER",
+    "AGE_STAGE_DRIFT",
+    "WRONG_ENVIRONMENT",
+    "WARDROBE_DRIFT",
+    "POSE_OR_PROP_LOSS",
+    "TEXT_OVERFLOW",
+    "TRANSLATION_ERROR",
+    "LAYOUT_ERROR",
+    "UNCERTAIN",
+}
+_TEEN_STAGE_MARKERS = ("high school", "high-school", "teen", "schoolgirl", "schoolboy", "高中", "16", "17", "15", "jk")
 
 
 class PagePlan(BaseModel):
@@ -80,11 +117,78 @@ def _coerce_env(raw: Any) -> str:
     return "unknown"
 
 
+def _coerce_subject_gender(raw: Any) -> str:
+    val = str(raw or "unknown").strip().lower()
+    if val in _VALID_SUBJECT_GENDERS:
+        return val
+    if "mixed" in val or "both" in val or ("male" in val and "female" in val):
+        return "mixed"
+    if "female" in val or "woman" in val or "girl" in val:
+        return "female"
+    if "male" in val or "man" in val or "boy" in val:
+        return "male"
+    if "none" in val or "empty" in val or "object" in val or "scenery" in val:
+        return "none"
+    return "unknown"
+
+
+def _coerce_attr_status(raw: Any) -> AttributeStatus:
+    val = str(raw or "unknown").strip().lower()
+    if val in _VALID_ATTR_STATUS:
+        return val  # type: ignore[return-value]
+    return "unknown"
+
+
+def _coerce_life_stage(raw: Any) -> LifeStage:
+    val = str(raw or "unknown").strip().lower().replace("-", "_").replace(" ", "_")
+    if val in _VALID_LIFE_STAGES:
+        return val  # type: ignore[return-value]
+    if "high" in val or "teen" in val or "student" in val or "jk" in val:
+        return "high_school_student"
+    if "middle" in val:
+        return "middle_aged"
+    if "young" in val:
+        return "young_adult"
+    if "child" in val or "kid" in val:
+        return "child"
+    if "elder" in val or "old" in val:
+        return "elderly"
+    if "adult" in val:
+        return "adult"
+    return "unknown"
+
+
 def _coerce_int(raw: Any, default: int = 0) -> int:
     try:
         return int(raw)
     except (TypeError, ValueError):
         return default
+
+
+def encode_bytes_for_vlm(img_bytes: bytes, max_side: int = 640, quality: int = 86) -> str:
+    """Encode raw image bytes (e.g. a cropped panel PNG) into a resized JPEG data URI."""
+    with Image.open(io.BytesIO(img_bytes)) as img:
+        if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+            rgba = img.convert("RGBA")
+            bg = Image.new("RGB", rgba.size, (255, 255, 255))
+            bg.paste(rgba, mask=rgba.split()[3])
+            rgb = bg
+        else:
+            rgb = img.convert("RGB")
+
+        w, h = rgb.size
+        longest = max(w, h)
+        if longest > max_side:
+            scale = max_side / float(longest)
+            rgb = rgb.resize(
+                (max(1, round(w * scale)), max(1, round(h * scale))),
+                Image.Resampling.LANCZOS,
+            )
+
+        buf = io.BytesIO()
+        rgb.save(buf, format="JPEG", quality=quality, optimize=True)
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        return f"data:image/jpeg;base64,{b64}"
 
 
 def encode_image_for_vlm(path: Path, max_side: int = 1024, quality: int = 88) -> str:
@@ -425,17 +529,22 @@ class LocalVLMClient:
 
         expected_indices = [idx for idx, _, _, _ in normalized_chunk]
         system_prompt = (
-            "You are a forensic manga editor performing an objective, artistic-adaptation inventory of a book or anthology. "
-            "Do not omit or sanitize visible athletic uniforms, swimwear, or mature artistic details; describe facts neutrally. "
-            "Read ALL visible dialogue accurately (Chinese, Japanese, English, Korean) and inspect ONLY what is "
-            "ACTUALLY drawn on each page. "
+            "You are a forensic manga editor performing an objective, evidence-only inventory of a book or anthology. "
+            "Record ONLY visible facts and verbatim dialogue; separate visible people from people merely mentioned in dialogue. "
             "CRITICAL: Full-color covers, anthology covers showing characters from multiple unrelated stories, "
             "table-of-contents pages, and pinup frontispieces MUST be classified as 'cover' or 'frontispiece' — "
             "NEVER as 'story'. Do NOT merge cover outfits or bib numbers onto story pages! "
+            "STRICT GENDER NEUTRALITY & MANGA VISUAL GRAMMAR: NEVER infer identity or gender from short hair, slender art, "
+            "clothing, occupation, or posture alone! In monochrome Japanese manga, male characters (students, photographers, "
+            "otaku, fans) are often drawn slender with eyes shadowed/hidden under bangs, minimalist/no eyelashes, completely flat chest, "
+            "and loose crewneck sweatshirt + trousers. Do NOT invent a bust or call a flat-chested character 'female'! "
+            "If visual + dialogue evidence is insufficient, return gender_hint='unknown' rather than guessing 'female'! "
+            "ENVIRONMENT EVIDENCE RULE: Do NOT misread sports net mesh or wire fencing against bright sky as enclosed indoor tile walls; "
+            "distinguish confirmed indoor/outdoor cues objectively. "
             "HOWEVER, on OFFICIAL COLOR PAGES (marked [OFFICIAL COLOR PAGE]), you MUST extract EVERY visible "
-            "character's EXACT official color palette (hair color, eye color, skin tone, primary & trim colors of "
-            "each distinct garment/swimsuit/uniform) into `color_palette_observations` — labeling which story/character "
-            "each observation belongs to so anthology stories stay strictly separated! "
+            "character's EXACT official color palette (PURE COLORS & TRIM ONLY — e.g. 'vivid orange with pale gray trim', "
+            "NEVER garment cut names like 'halter singlet' or 'long tank'!) into `color_palette_observations` — "
+            "labeling which story/character each observation belongs to so anthology stories stay strictly separated! "
             "Respond strictly with a single valid JSON object."
         )
 
@@ -463,10 +572,12 @@ class LocalVLMClient:
                     "4. `scene_hint`: concise scene tag (if top & bottom panels switch locations, name both like 'beach_volleyball -> office').\n"
                     "5. `is_scene_transition`: true if location/time/outfit changes mid-page OR from the previous page.\n"
                     "6. `dialogue_snippets`: verbatim key dialogue lines read character-by-character from speech bubbles in the original script (do NOT translate or guess phonetically; max 10 items).\n"
-                    "7. `visible_outfits`: exact clothing CUT, gender, hair length/style (e.g. 'female, short cropped black hair'), and details visibly drawn (e.g. 'two-piece midriff-baring beach volleyball sports top and bikini-cut athletic briefs', 'high school blazer with ribbon and pleated skirt', 'red track singlet #115'). Also note objectively drawn body build/proportions when prominent (bust/chest volume, waist-to-hip ratio, hip/thigh fullness, shoulder width, muscle tone — never euphemize to 'average build').\n"
-                    "8. `visible_environment`: exact location, indoor vs outdoor, ground/floor material — examine ground texture carefully (e.g. splashing sand/outdoor dirt vs flat wooden floorboards, open sky/stadium bleachers vs enclosed indoor ceiling) and describe ONLY what is actually visible.\n"
+                    "7. `visible_outfits`: exact clothing CUT, hairstyle, and objective visible anatomy ONLY. Only note bust/curves on figures where female bust anatomy is UNAMBIGUOUSLY drawn; for flat-chested characters explicitly write 'flat chest' and NEVER invent a bust! Leave gender as 'unknown' if ambiguous.\n"
+                    "8. `visible_environment`: exact location, indoor vs outdoor ('outdoor | indoor | mixed | unknown'), and ground/background materials based on visual + plot cues (e.g. transparent volleyball net mesh/wire fencing against bright sky is NOT an enclosed indoor tile wall; record ambiguity if unclear).\n"
                     "9. `beat_summary`: concise 1-2 sentence plot/action summary.\n"
-                    "10. `color_palette_observations`: REQUIRED on [OFFICIAL COLOR PAGE] pages (empty list on monochrome pages). List exact official colors per story/character, e.g. 'Cracked Crystal / Akira Kase: hair=jet black short crop, eyes=dark brown, skin=sun-kissed tan, beach volleyball top=<exact primary color + trim>, briefs=<exact color>, blazer=<exact color>, ribbon=<exact color>'. NEVER merge colors across two different stories!\n\n"
+                    "10. `color_palette_observations`: REQUIRED on [OFFICIAL COLOR PAGE] pages (empty list on monochrome pages). List exact official colors per story/character, e.g. 'Cracked Crystal / Akira Kase: hair=jet black short crop, eyes=dark brown, skin=sun-kissed tan, beach volleyball top=<exact primary color + trim>, briefs=<exact color>, blazer=<exact color>, ribbon=<exact color>'. NEVER merge colors across two different stories!\n"
+                    "11. `person_observations`: structured list of actually visible people (one entry per distinct visible figure on this page, NOT people merely mentioned in dialogue): `observation_id`, `visible_traits`, `clothing`, `action`, `identity_hint`, `gender_hint` ('male' | 'female' | 'unknown').\n"
+                    "12. `evidence`: short objective visual/dialogue quotes backing key observations (`evidence_id`, `source`: 'visual'|'dialogue', `observation`, `quote`).\n\n"
                     "Return JSON with exactly these keys:\n"
                     "{\n"
                     '  "pages": [\n'
@@ -480,7 +591,13 @@ class LocalVLMClient:
                     '      "visible_outfits": [],\n'
                     '      "visible_environment": "",\n'
                     '      "beat_summary": "",\n'
-                    '      "color_palette_observations": []\n'
+                    '      "color_palette_observations": [],\n'
+                    '      "person_observations": [\n'
+                    '        {"observation_id": "p0_a", "visible_traits": [], "clothing": [], "action": "", "identity_hint": "", "gender_hint": "unknown"}\n'
+                    "      ],\n"
+                    '      "evidence": [\n'
+                    '        {"evidence_id": "ev_p0_1", "source": "visual", "observation": "", "quote": ""}\n'
+                    '      ]\n'
                     "    }\n"
                     "  ],\n"
                     '  "chunk_state_summary": "concise <=120 word rolling state: active chapter, current scene, characters seen, and exact boundary facts for the next chunk"\n'
@@ -516,17 +633,50 @@ class LocalVLMClient:
             if not isinstance(item, dict):
                 continue
             r_idx = item.get("page_index")
-            mapped_idx: int | None = None
-            if r_idx is not None:
-                cand = _coerce_int(r_idx, -999)
-                if cand in expected_set:
-                    mapped_idx = cand
-                elif (cand - 1) in expected_set:
-                    mapped_idx = cand - 1
-            if mapped_idx is None and pos < len(expected_indices):
-                mapped_idx = expected_indices[pos]
-            if mapped_idx is None:
-                continue
+            if r_idx is None:
+                raise ValueError(f"scan_pages_chunk response missing page_index at item {pos}.")
+            cand = _coerce_int(r_idx, -999)
+            if cand in expected_set:
+                mapped_idx = cand
+            else:
+                raise ValueError(
+                    f"scan_pages_chunk returned unexpected page_index={cand}; expected {sorted(expected_set)}."
+                )
+            if mapped_idx in notes_by_idx:
+                raise ValueError(
+                    f"scan_pages_chunk returned duplicate page_index={mapped_idx}."
+                )
+
+            raw_pobs = [
+                PersonObservation(
+                    observation_id=str(po.get("observation_id") or f"p{mapped_idx}_{i}").strip(),
+                    panel_index=_coerce_int(po.get("panel_index"), 0) or None,
+                    visible_traits=[str(t).strip() for t in (po.get("visible_traits") or []) if str(t).strip()],
+                    clothing=[str(c).strip() for c in (po.get("clothing") or []) if str(c).strip()],
+                    action=str(po.get("action", "")).strip(),
+                    identity_hint=str(po.get("identity_hint", "")).strip(),
+                    gender_hint=_coerce_subject_gender(po.get("gender_hint")) if _coerce_subject_gender(po.get("gender_hint")) in ("male", "female", "unknown") else "unknown",  # type: ignore[arg-type]
+                    evidence_ids=[str(e).strip() for e in (po.get("evidence_ids") or []) if str(e).strip()],
+                )
+                for i, po in enumerate(item.get("person_observations") or [])
+                if isinstance(po, dict)
+            ]
+            raw_evs = [
+                Evidence(
+                    evidence_id=str(ev.get("evidence_id") or f"ev_{mapped_idx}_{i}").strip(),
+                    page_index=mapped_idx,
+                    panel_index=_coerce_int(ev.get("panel_index"), 0) or None,
+                    source=(
+                        str(ev.get("source") or "visual").strip().lower()
+                        if str(ev.get("source") or "visual").strip().lower() in ("visual", "dialogue", "manual")
+                        else "visual"
+                    ),  # type: ignore[arg-type]
+                    observation=str(ev.get("observation", "")).strip(),
+                    quote=str(ev.get("quote", "")).strip(),
+                )
+                for i, ev in enumerate(item.get("evidence") or [])
+                if isinstance(ev, dict)
+            ]
 
             notes_by_idx[mapped_idx] = PageScanNote(
                 page_index=mapped_idx,
@@ -552,21 +702,16 @@ class LocalVLMClient:
                     for x in (item.get("color_palette_observations") or [])
                     if str(x).strip()
                 ][:12],
+                person_observations=raw_pobs,
+                evidence=raw_evs,
             )
 
-        # Guarantee every page in the chunk has a note entry.
-        notes = [
-            notes_by_idx.get(
-                idx,
-                PageScanNote(
-                    page_index=idx,
-                    page_role="story",
-                    beat_summary="",
-                    is_color_page=color_flag_by_idx.get(idx, False),
-                ),
+        missing = [idx for idx in expected_indices if idx not in notes_by_idx]
+        if missing:
+            raise ValueError(
+                f"scan_pages_chunk omitted requested page_index(es): {missing} (received {sorted(notes_by_idx)})."
             )
-            for idx in expected_indices
-        ]
+        notes = [notes_by_idx[idx] for idx in expected_indices]
         summary = str(raw.get("chunk_state_summary", "")).strip() or prev_chunk_state
         return notes, summary
 
@@ -593,9 +738,11 @@ class LocalVLMClient:
             "3. Assign every character ONLY the `chapter_ids` where they ACTUALLY appear in story pages — "
             "NEVER mix a cover-only character from story B into story A!\n"
             "4. Keep physical `appearance` strictly separate from `wardrobe_by_scene` (keyed by `scene_id`) and `canonical_palette` (official colors). Record exact drawn physique/body proportions objectively in `appearance` (bust/chest volume, waist-to-hip ratio, hip/thigh fullness, shoulder width, muscular definition, posture) — NEVER euphemize distinctive curves or musculature to 'average build'.\n"
-            "4b. Aggregate ALL `color_palette_observations` from official color pages (`is_color_page=true`) into each matching character's `canonical_palette` dict (keys like `hair`, `eyes`, `skin`, `beach_top`, `beach_bottoms`, `blazer`, `ribbon`). Match strictly by story/character — NEVER borrow a color from another story in an anthology, and NEVER invent monochrome 'grey' if an official color page reveals the real color!\n"
-            "5. If a single page contains an intra-page scene transition (e.g. outdoor beach volleyball top -> "
-            "indoor office school uniform bottom), create TWO SceneRecords whose page ranges both include that page.\n"
+            "4b. Aggregate ALL `color_palette_observations` from official color pages (`is_color_page=true`) into each matching character's `canonical_palette` dict (keys like `hair`, `eyes`, `skin`, `beach_top`, `beach_bottoms`, `blazer`, `ribbon`). Record PURE COLORS & TRIM ONLY (e.g. 'vivid orange with pale gray neckband and hem trim') — NEVER write garment cut names like 'halter singlet', 'long tank', or 'one-piece' into `canonical_palette` because individual story panels may have different cuts (e.g. midriff-baring crop)! Match strictly by story/character — NEVER borrow a color from another story in an anthology, and NEVER invent monochrome 'grey' if an official color page reveals the real color!\n"
+            "4c. ENTITY RESOLUTION & AGE DEDUCTION RULE: Carefully parse school/org names vs personal names from dialogue (e.g. '西澤高的加瀨晶' means school='西澤高 / Nishizawa High' + student='加瀨晶 / Akira Kase' — NEVER fuse them into '西澤晶' or split her into two characters!). Deduce EVERY character's `age_and_life_stage`, `affiliation_or_role`, and `evidence_quotes` strictly from dialogue/uniform/grade clues (e.g. '升上二年级', '同学', school blazer -> '16-17yo Japanese high school 2nd-year student (youthful teenage face, NOT adult/middle-aged)'). NEVER label a high-school student as 'early 20s' or 'adult woman'!\n"
+            "4d. CROSS-PAGE GENDER & CAST AUDIT: Cross-check characters appearing across consecutive pages of the same indoor/dialogue scene using `person_observations`, `visible_traits`, clothing, and dialogue role. In monochrome Japanese manga, a slender short-haired character with shadowed/hidden eyes under bangs, flat chest, no eyelashes, boxy crewneck sweatshirt/trousers, or acting as a fan/photographer/blackmailer demanding 'fan service' is typically MALE — mark `gender_status='confirmed' | 'provisional' | 'unknown' | 'conflict'` honestly! Unify recurring characters as ONE profile instead of inventing a duplicate phantom character from a single-page misread!\n"
+            "4e. STRUCTURED LIFE STAGE: Populate `life_stage` ('child | high_school_student | young_adult | adult | middle_aged | elderly | unknown') plus optional `age_min`/`age_max` ONLY when backed by evidence.\n"
+            "5. PLOT-DRIVEN PHYSICAL WORLD REASONING RULE: Infer every scene's indoor/outdoor lighting and background materials from the STORY PREMISE and physical common sense (e.g. beach volleyball is ALWAYS an outdoor sunlit white-sand sport; square/diamond grids behind players are translucent volleyball net mesh or wire fencing against bright sky — NEVER dark indoor bathroom/pool tile walls!). If a single page contains an intra-page scene transition (e.g. outdoor beach volleyball top -> indoor office school uniform bottom), create TWO SceneRecords whose page ranges both include that page.\n"
             "6. Build a clean multilingual `glossary` (proper nouns, school names, character names, coaches, sports/terms) "
             f"with translations for: {', '.join(langs)}.\n"
             "CONCISE JSON RULE: Keep every summary/description concise (<= 25 words), include at most 12 core glossary entries, "
@@ -644,6 +791,13 @@ class LocalVLMClient:
             '      "aliases": ["加瀬晶", "加瀨同學"],\n'
             '      "chapter_ids": ["ch1"],\n'
             '      "gender_and_pronouns": "female (she/her)",\n'
+            '      "gender_status": "confirmed | provisional | unknown | conflict",\n'
+            '      "life_stage": "high_school_student",\n'
+            '      "age_and_life_stage": "16-17yo Japanese high school 2nd-year student (youthful teenage face, NOT mature/middle-aged)",\n'
+            '      "age_min": 16,\n'
+            '      "age_max": 17,\n'
+            '      "affiliation_or_role": "Nishizawa High School beach volleyball player",\n'
+            '      "evidence_quotes": ["西澤高的加瀨晶", "升上二年級的時候"],\n'
             '      "speech_style": "athletic, composed, slightly guarded",\n'
             '      "appearance": "short cropped dark hair, dark sharp eyes, exact physique proportions (bust/chest volume, waist-to-hip ratio, hip/thigh fullness, shoulder width, muscular definition — physical traits ONLY, never average build)",\n'
             '      "canonical_palette": {\n'
@@ -719,6 +873,15 @@ class LocalVLMClient:
                     str(cid).strip() for cid in (ch.get("chapter_ids") or []) if str(cid).strip()
                 ],
                 gender_and_pronouns=str(ch.get("gender_and_pronouns", "")).strip(),
+                gender_status=_coerce_attr_status(ch.get("gender_status")),
+                life_stage=_coerce_life_stage(ch.get("life_stage") or ch.get("age_and_life_stage")),
+                age_and_life_stage=str(ch.get("age_and_life_stage", "")).strip(),
+                age_min=_coerce_int(ch.get("age_min"), 0) or None,
+                age_max=_coerce_int(ch.get("age_max"), 0) or None,
+                affiliation_or_role=str(ch.get("affiliation_or_role", "")).strip(),
+                evidence_quotes=[
+                    str(q).strip() for q in (ch.get("evidence_quotes") or []) if str(q).strip()
+                ][:6],
                 speech_style=str(ch.get("speech_style", "")).strip(),
                 appearance=str(ch.get("appearance", "")).strip(),
                 canonical_palette={
@@ -807,48 +970,69 @@ class LocalVLMClient:
         )
 
         system_prompt = (
-            "You are a senior film director and prompt engineer for Qwen-Image-2.1 manga remaking. "
-            "GROUND-TRUTH VISUAL RULE: Always inspect the ACTUAL input manga page pixel-by-pixel FIRST. "
-            "Record every visible panel's exact location, indoor/outdoor lighting, ground material, "
-            "and clothing cut (two-piece midriff-baring uniform vs one-piece jersey vs school blazer & pleated skirt). "
-            "NEVER hallucinate an outfit, bib number, or indoor/outdoor setting from a cover page or another chapter! "
-            "If the top panel and bottom panels show DIFFERENT settings or outfits (an intra-page transition), "
-            "explicitly describe each panel's distinct setting, lighting, and outfit in BOTH panel_breakdown and edit_prompt. "
-            "STRICT SILHOUETTE & PROPORTION LOCK: Mandate matching <image1>'s exact drawn pixel contours for every character — "
-            "bust/chest volume, waist-to-hip ratio, hip/thigh fullness, shoulder width, muscle tone, and foreshortened perspective. "
-            "NEVER normalize, slim down, or flatten characters into generic actor proportions. "
-            "VISUAL SUBJECT, GENDER, HAIR & PROP LOCK: Identify WHO is ACTUALLY DRAWN in each panel strictly from the artwork "
-            "(gender, age, short cropped hair vs long hair, facing direction/back-turned pose, and key props like a flying volleyball). "
-            "NEVER draw an off-screen person merely mentioned in speech bubbles (e.g. if a female player's dialogue mentions 'Coach Onoda', "
-            "DO NOT turn her into a middle-aged man!). Apply each character's `Official Color Palette` from `BookMemory` to garments "
-            "actually drawn in the panel — NEVER default to monochrome 'grey' when an official color page defines the real color! "
-            "Your negative_prompt MUST NEVER contradict what is visible on the page (e.g., never write 'outdoor' or "
-            "'bright daylight' on an outdoor beach page, and never write 'indoor' on an indoor office page). "
+            "You are a precision film-translation director writing 1:1 PIXEL-LOCKED edit prompts for Qwen-Image-2.1. "
+            "THIS IS NOT CREATIVE REWRITING — IT IS FAITHFUL 1:1 RE-RENDERING OF <image1>. "
+            "When numbered panel crop images ([Panel 1 Crop], [Panel 2 Crop], ...) are provided, "
+            "`panel_breakdown[i]` MUST describe ONLY `[Panel i+1 Crop]` pixel-by-pixel in EXACT order! "
+            "NEVER reorder panels, NEVER borrow characters/outfits/settings from another panel!\n"
+            "PLOT-DRIVEN PHYSICAL WORLD REASONING: Reason about every panel's setting from the chapter plot & physical common sense "
+            "BEFORE interpreting linework! Beach volleyball is ALWAYS bright sunlit outdoor white-sand court — square/diamond grids "
+            "behind players are translucent volleyball net mesh or wire fencing against bright sky/sand, NEVER dark indoor pool/bathroom tile walls! "
+            "Every panel belonging to the same `scene_group` MUST share consistent outdoor/indoor daylight exposure and color temperature.\n"
+            "CHARACTER AGE & IDENTITY LOCK: Always read `Age/Stage (STRICT)` and `Affiliation/Role` from `BookMemory`. "
+            "When a character is a high school student, explicitly describe them as a youthful 16-17yo Japanese high school student "
+            "with fresh teenage facial structure — NEVER write 'early 20s', 'adult woman', or render a middle-aged face!\n"
+            "INDEPENDENT PANEL GENDER & CAST AUDIT: For EVERY attached [Panel k Crop], independently verify WHO is actually drawn (`actors`: exact `char_id` from BookMemory `[char_id=...]` + `resolution`: 'confirmed|provisional|unknown', plus readable `characters_in_panel`) "
+            "and their biological gender (`subject_gender`: 'male' | 'female' | 'mixed' | 'none' | 'unknown'). "
+            "In monochrome Japanese manga, hidden/shadowed eyes under bangs + flat chest + loose sweatshirt/trousers + no eyelashes + fan/photographer/blackmailer role = MALE, even if a noisy `BookMemory` guessed 'female'! "
+            "When `BookMemory` contradicts the panel's drawn anatomy, OVERRIDE `BookMemory` and explicitly write masculine descriptors "
+            "('young Japanese man / teenage high school boy, flat chest, masculine jaw and brow, NOT female') in that panel's `edit_prompt`!\n"
+            "PANEL CONTINUITY & TRANSITIONS: For each panel, assign `scene_group` (e.g. 'outdoor_beach_court' vs 'indoor_clubroom'), "
+            "`transition_from_prev` (start | continuous_action | same_scene_angle_cut | time_skip | hard_scene_cut), and `continuity_note` "
+            "BEFORE writing `edit_prompt`. Panels linked by `continuous_action` or `same_scene_angle_cut` MUST keep identical lighting/exposure/location; "
+            "panels marked `hard_scene_cut` or `time_skip` explicitly state the new location, lighting, and outfit change.\n"
+            "CONCISE 1:1 EDIT PROMPT RULE (60-115 words per panel): Every panel `edit_prompt` MUST open with: "
+            "'Faithfully re-render <image1> 1:1 as a cinematic live-action 35mm movie still. Keep the EXACT camera angle/tilt, "
+            "character positions, poses, limb/hand placement, facial expression, gaze direction, hairstyle, clothing cut "
+            "(e.g. midriff-baring crop vs full top), and background geometry of <image1> unchanged — replace ONLY "
+            "black-and-white manga ink/screentones with photorealistic film photography.' "
+            "Then state ONLY the missing monochrome-to-photo facts: (1) true lighting & real materials (distinguish net mesh vs wall), "
+            "(2) PURE COLORS/TRIM from `BookMemory.Official Color Palette` (NEVER override the drawn garment cut or change a "
+            "midriff-baring crop into a long singlet!), (3) exact gender/age/hair length/serious-vs-smiling expression/facing direction "
+            "of the person(s) ACTUALLY drawn (never draw an off-screen person mentioned in dialogue!), "
+            "(4) exact drawn body silhouette/proportions without slimming or flattening, and (5) keep key foreground props "
+            "(airborne volleyball, spectators behind railing, foreground skirt edge) while removing speech bubbles/text/speed lines. "
+            "Your negative_prompt MUST NEVER contradict what is visible on the page. "
             "Respond strictly with a single valid JSON object."
         )
 
         panel_layout_hint = ""
+        panel_crop_parts: list[dict[str, Any]] = []
         if detected_panels:
+            from .panels import crop_panel
+
             lines = [
-                f"- Panel {dp.panel_index}: norm_bbox={dp.norm_bbox}"
-                for dp in detected_panels
+                f"- Panel {dp.panel_index} (array index {i}): norm_bbox={dp.norm_bbox} -> matches [Panel {i + 1} Crop] image below!"
+                for i, dp in enumerate(detected_panels)
             ]
             panel_layout_hint = (
-                f"\nDetected Panel Crops ({len(detected_panels)} panels in reading order — "
-                "each panel will be rendered SEPARATELY at full 1024px resolution!):\n"
+                f"\nDetected Panel Crops ({len(detected_panels)} panels — each rendered SEPARATELY at 1024px!):\n"
                 + "\n".join(lines)
-                + "\nFor EVERY panel_breakdown entry, write a self-contained English `edit_prompt` "
-                "describing ONLY that single panel (exact pose, natural 5-finger hands, crisp anatomy, "
-                "exact clothing cut, ground texture, lighting, and removing all speech bubbles/text). "
-                "MANDATORY: Include an explicit STRICT SILHOUETTE & PROPORTION LOCK clause matching <image1> "
-                "pixel contours (bust/chest volume, narrow/defined waist, hip/thigh fullness, shoulder width, "
-                "muscle tone, and foreshortened camera perspective — do NOT shrink, slim, or flatten). "
-                "MANDATORY: Include an explicit VISUAL SUBJECT, GENDER, HAIR & PROP LOCK naming the exact gender, "
-                "age, hair length (e.g. short cropped black hair, NOT ponytail), facing direction, and foreground props "
-                "(e.g. airborne volleyball) ACTUALLY DRAWN in this panel — NEVER substitute a person mentioned only in dialogue! "
-                "Use the character's Official Color Palette from BookMemory instead of monochrome 'grey'. "
-                "NEVER leak clothes or locations from another panel!\n"
+                + "\nCRITICAL: `panel_breakdown` MUST contain EXACTLY "
+                f"{len(detected_panels)} entries in this EXACT index order (0..{len(detected_panels) - 1}). "
+                "Inspect each attached [Panel k Crop] image independently for exact pose, expression, gender, hair, "
+                "clothing cut, background (net mesh vs wall), and props!\n"
             )
+            for i, dp in enumerate(detected_panels):
+                crop_bytes = crop_panel(page_path, dp)
+                crop_uri = encode_bytes_for_vlm(crop_bytes, max_side=640, quality=86)
+                panel_crop_parts.append(
+                    {
+                        "type": "text",
+                        "text": f"[Panel {i + 1} Crop — EXACT <image1> for panel_breakdown[{i}] / panel_index={dp.panel_index}]",
+                    }
+                )
+                panel_crop_parts.append({"type": "image_url", "image_url": {"url": crop_uri}})
 
         user_prompt = (
             f"Page {page_index + 1} of {total_pages} (0-based page_index={page_index}).\n"
@@ -864,17 +1048,15 @@ class LocalVLMClient:
             "1. `page_role` (cover | frontispiece | chapter_title | story | credits | extra | blank)\n"
             "2. `chapter_id` and primary `scene_id` (matching the active BookMemory slice if applicable)\n"
             "3. `dialogue_read`: list of visible dialogue lines read verbatim from the page\n"
-            "4. `panel_breakdown`: one object per visible panel (matching the detected panel order when given) documenting "
-            "ACTUAL location, indoor_or_outdoor, ground_material, lighting, exact characters_and_outfits, action, "
-            "and a self-contained single-panel English `edit_prompt` (starting with 'Convert this manga panel into ...')\n"
-            "5. `color_decisions`: locked color mapping dict inheriting from BookMemory's `Official Color Palette` "
-            "whenever available (NEVER leave garments as 'grey' when an official color page gives the true color!)\n"
-            "6. `edit_prompt`: detailed concrete English prompt starting with 'Convert this manga page into ...' "
-            "including a STRICT SILHOUETTE & PROPORTION LOCK matching <image1> pixel contours (bust/chest volume, "
-            "waist, hips, thighs, shoulder width, muscle tone, foreshortened perspective), describing EACH panel "
-            "distinctly (especially if there is a scene/outfit transition!), accurate colors "
-            "from `color_decisions`, real-world materials, and exact text/bubble handling rule (max 300 words).\n"
-            "7. `negative_prompt`: comma-separated artifacts/wrong mediums to avoid (include mutated hands, extra fingers, fused limbs, waxy plastic skin, blurry faces, altered body proportions, flattened silhouette, slimmed down physique; ZERO conflicts with panel_breakdown!).\n\n"
+            "4. `panel_breakdown`: EXACTLY one object per detected panel crop in the EXACT attached order (DO NOT REORDER!). "
+            "For each panel FIRST decide `scene_group`, `transition_from_prev` (`start | continuous_action | same_scene_angle_cut | time_skip | hard_scene_cut`), "
+            "and `continuity_note` from story logic; THEN write a CONCISE 60-115 word 1:1 `edit_prompt` starting with 'Faithfully re-render <image1> 1:1 as ...' "
+            "— enforce exact character age (e.g. 16-17yo high school girl, NOT adult/middle-aged!), plot-grounded outdoor/indoor lighting (net mesh vs tile wall!), "
+            "do NOT turn serious expressions into smiles, do NOT omit foreground arms/props/spectators, and do NOT change the drawn garment cut!\n"
+            "5. `color_decisions`: locked PURE color mapping dict inheriting from BookMemory's `Official Color Palette` "
+            "(NEVER leave garments as 'grey' when an official color page gives the true color, and omit garment cut names!)\n"
+            "6. `edit_prompt`: concise 1:1 full-page fallback prompt (80-160 words) describing each panel accurately.\n"
+            "7. `negative_prompt`: comma-separated artifacts/wrong mediums to avoid (include mutated hands, extra fingers, fused limbs, waxy plastic skin, blurry faces, altered body proportions, flattened silhouette, slimmed down physique, smiling when serious, changed pose; ZERO conflicts with panel_breakdown!).\n\n"
             "Return JSON with exact keys:\n"
             "{\n"
             '  "page_role": "story",\n'
@@ -884,13 +1066,20 @@ class LocalVLMClient:
             '  "panel_breakdown": [\n'
             "    {\n"
             '      "panel_index": 1,\n'
+            '      "scene_id": "exact scene_id from BookMemory if applicable",\n'
+            '      "actors": [{"char_id": "exact char_id from BookMemory", "resolution": "confirmed | provisional | unknown"}],\n'
             '      "location": "",\n'
             '      "indoor_or_outdoor": "outdoor",\n'
             '      "ground_material": "",\n'
             '      "lighting": "",\n'
             '      "characters_and_outfits": [],\n'
+            '      "characters_in_panel": ["canonical name or role of character(s) ACTUALLY drawn in this panel only"],\n'
+            '      "subject_gender": "female | male | mixed | none | unknown",\n'
             '      "action": "",\n'
-            '      "edit_prompt": "Convert this manga panel into ..."\n'
+            '      "scene_group": "outdoor_beach_court",\n'
+            '      "transition_from_prev": "start | continuous_action | same_scene_angle_cut | time_skip | hard_scene_cut",\n'
+            '      "continuity_note": "1 sentence explaining spatial/action link or hard cut from previous panel",\n'
+            '      "edit_prompt": "Faithfully re-render <image1> 1:1 as ..."\n'
             "    }\n"
             "  ],\n"
             '  "color_decisions": {},\n'
@@ -902,15 +1091,18 @@ class LocalVLMClient:
         )
 
         uri = encode_image_for_vlm(page_path, max_side=self.max_image_side)
+        user_content: list[dict[str, Any]] = [
+            {"type": "text", "text": user_prompt},
+            {"type": "text", "text": "[Full Page Overview — for reading order and dialogue context]"},
+            {"type": "image_url", "image_url": {"url": uri}},
+            *panel_crop_parts,
+        ]
         raw = await self.chat_json(
             [
                 {"role": "system", "content": system_prompt},
                 {
                     "role": "user",
-                    "content": [
-                        {"type": "text", "text": user_prompt},
-                        {"type": "image_url", "image_url": {"url": uri}},
-                    ],
+                    "content": user_content,
                 },
             ],
             max_tokens=4096,
@@ -921,27 +1113,126 @@ class LocalVLMClient:
             raise ValueError("VLM response did not include a non-empty edit_prompt.")
 
         role = _coerce_role(raw.get("page_role") or context_slice.page_role)
-        panel_breakdown = [
-            PanelDetail(
-                panel_index=_coerce_int(p.get("panel_index"), i + 1),
-                location=str(p.get("location", "")).strip(),
-                indoor_or_outdoor=_coerce_env(p.get("indoor_or_outdoor")),  # type: ignore[arg-type]
-                ground_material=str(p.get("ground_material", "")).strip(),
-                lighting=str(p.get("lighting", "")).strip(),
-                characters_and_outfits=[
-                    str(x).strip() for x in (p.get("characters_and_outfits") or []) if str(x).strip()
-                ],
-                action=str(p.get("action", "")).strip(),
-                edit_prompt=str(p.get("edit_prompt", "")).strip(),
-                bbox=list(detected_panels[i].bbox) if (detected_panels and i < len(detected_panels)) else [],
-            )
-            for i, p in enumerate(raw.get("panel_breakdown") or [])
-            if isinstance(p, dict)
-        ]
+        def _coerce_transition(raw_t: Any) -> str:
+            t_val = str(raw_t or "start").strip().lower().replace("-", "_").replace(" ", "_")
+            if t_val in _VALID_TRANSITIONS:
+                return t_val
+            if "hard" in t_val or "scene" in t_val and "cut" in t_val:
+                return "hard_scene_cut"
+            if "time" in t_val or "skip" in t_val:
+                return "time_skip"
+            if "angle" in t_val or "same" in t_val:
+                return "same_scene_angle_cut"
+            if "cont" in t_val or "action" in t_val:
+                return "continuous_action"
+            return "start"
 
+        raw_panels = [p for p in (raw.get("panel_breakdown") or []) if isinstance(p, dict)]
+        panel_breakdown: list[PanelDetail] = []
+        if detected_panels and raw_panels:
+            expected_by_idx = {int(dp.panel_index): dp for dp in detected_panels}
+            by_idx: dict[int, dict[str, Any]] = {}
+            for i, p in enumerate(raw_panels):
+                p_idx = _coerce_int(p.get("panel_index"), int(detected_panels[i].panel_index) if i < len(detected_panels) else i + 1)
+                if p_idx in expected_by_idx and p_idx not in by_idx:
+                    by_idx[p_idx] = p
+            # Preserve exact detected panel order; attach bbox strictly by matching panel_index.
+            for dp in detected_panels:
+                p = by_idx.get(int(dp.panel_index))
+                if p is None:
+                    continue
+                actors = [
+                    PanelActor(
+                        char_id=(str(a.get("char_id")).strip() or None) if a.get("char_id") else None,
+                        resolution=(
+                            str(a.get("resolution") or "unknown").strip().lower()
+                            if str(a.get("resolution") or "unknown").strip().lower() in ("confirmed", "provisional", "unknown")
+                            else "unknown"
+                        ),  # type: ignore[arg-type]
+                        evidence_ids=[str(e).strip() for e in (a.get("evidence_ids") or []) if str(e).strip()],
+                    )
+                    for a in (p.get("actors") or [])
+                    if isinstance(a, dict)
+                ]
+                panel_breakdown.append(
+                    PanelDetail(
+                        panel_index=int(dp.panel_index),
+                        scene_id=(str(p.get("scene_id")).strip() or None) if p.get("scene_id") else None,
+                        actors=actors,
+                        location=str(p.get("location", "")).strip(),
+                        indoor_or_outdoor=_coerce_env(p.get("indoor_or_outdoor")),  # type: ignore[arg-type]
+                        ground_material=str(p.get("ground_material", "")).strip(),
+                        lighting=str(p.get("lighting", "")).strip(),
+                        characters_and_outfits=[
+                            str(x).strip() for x in (p.get("characters_and_outfits") or []) if str(x).strip()
+                        ],
+                        characters_in_panel=[
+                            str(x).strip() for x in (p.get("characters_in_panel") or []) if str(x).strip()
+                        ],
+                        subject_gender=_coerce_subject_gender(p.get("subject_gender")),  # type: ignore[arg-type]
+                        action=str(p.get("action", "")).strip(),
+                        scene_group=str(p.get("scene_group", "")).strip(),
+                        transition_from_prev=_coerce_transition(p.get("transition_from_prev")),  # type: ignore[arg-type]
+                        continuity_note=str(p.get("continuity_note", "")).strip(),
+                        edit_prompt=str(p.get("edit_prompt", "")).strip(),
+                        bbox=list(dp.bbox),
+                    )
+                )
+        else:
+            for i, p in enumerate(raw_panels):
+                actors = [
+                    PanelActor(
+                        char_id=(str(a.get("char_id")).strip() or None) if a.get("char_id") else None,
+                        resolution=(
+                            str(a.get("resolution") or "unknown").strip().lower()
+                            if str(a.get("resolution") or "unknown").strip().lower() in ("confirmed", "provisional", "unknown")
+                            else "unknown"
+                        ),  # type: ignore[arg-type]
+                        evidence_ids=[str(e).strip() for e in (a.get("evidence_ids") or []) if str(e).strip()],
+                    )
+                    for a in (p.get("actors") or [])
+                    if isinstance(a, dict)
+                ]
+                panel_breakdown.append(
+                    PanelDetail(
+                        panel_index=_coerce_int(p.get("panel_index"), i + 1),
+                        scene_id=(str(p.get("scene_id")).strip() or None) if p.get("scene_id") else None,
+                        actors=actors,
+                        location=str(p.get("location", "")).strip(),
+                        indoor_or_outdoor=_coerce_env(p.get("indoor_or_outdoor")),  # type: ignore[arg-type]
+                        ground_material=str(p.get("ground_material", "")).strip(),
+                        lighting=str(p.get("lighting", "")).strip(),
+                        characters_and_outfits=[
+                            str(x).strip() for x in (p.get("characters_and_outfits") or []) if str(x).strip()
+                        ],
+                        characters_in_panel=[
+                            str(x).strip() for x in (p.get("characters_in_panel") or []) if str(x).strip()
+                        ],
+                        subject_gender=_coerce_subject_gender(p.get("subject_gender")),  # type: ignore[arg-type]
+                        action=str(p.get("action", "")).strip(),
+                        scene_group=str(p.get("scene_group", "")).strip(),
+                        transition_from_prev=_coerce_transition(p.get("transition_from_prev")),  # type: ignore[arg-type]
+                        continuity_note=str(p.get("continuity_note", "")).strip(),
+                        edit_prompt=str(p.get("edit_prompt", "")).strip(),
+                        bbox=[],
+                    )
+                )
+
+        has_teen_char = any(
+            ch.life_stage == "high_school_student"
+            or any(tok in f"{ch.age_and_life_stage} {ch.affiliation_or_role}".lower() for tok in _TEEN_STAGE_MARKERS)
+            for ch in context_slice.characters
+        )
+        # Only add female anti-aging negatives when the page doesn't consist solely of adult/male panels.
+        all_male_panels = bool(panel_breakdown) and all(p.subject_gender == "male" for p in panel_breakdown)
+        anti_aging_neg = (
+            ", middle-aged woman, mature older face, aged skin, harsh aging wrinkles, 30s woman"
+            if (has_teen_char and not all_male_panels)
+            else ""
+        )
         quality_neg = (
             "mutated hands, extra fingers, fused limbs, waxy plastic skin, blurry faces, "
-            "altered body proportions, flattened silhouette, slimmed down physique"
+            f"altered body proportions, flattened silhouette, slimmed down physique{anti_aging_neg}"
         )
         neg_raw = ",".join(
             p.strip()
@@ -979,4 +1270,80 @@ class LocalVLMClient:
             ],
             edit_prompt=edit_prompt,
             negative_prompt=neg_clean,
+        )
+
+    async def critique_panel(
+        self,
+        source_crop: bytes,
+        rendered_crop: bytes,
+        expected_facts: dict[str, Any],
+        panel_index: int = 1,
+    ) -> PanelAudit:
+        """Post-render visual audit comparing source manga crop vs rendered crop against expected facts."""
+        src_uri = encode_bytes_for_vlm(source_crop, max_side=640, quality=86)
+        ren_uri = encode_bytes_for_vlm(rendered_crop, max_side=640, quality=88)
+        system_prompt = (
+            "You are a strict visual QA critic for manga-to-film adaptation. Compare the SOURCE manga panel "
+            "against the RENDERED panel and the expected structured facts. Report ONLY concrete visible defects: "
+            "WRONG_CHARACTER (wrong gender, face, or identity swap — especially male drawn as female or vice versa!), "
+            "AGE_STAGE_DRIFT (teenager drawn middle-aged or wrong age), WRONG_ENVIRONMENT (outdoor beach drawn indoor or vice versa), "
+            "WARDROBE_DRIFT (wrong garment cut or major color mismatch), POSE_OR_PROP_LOSS (missing key prop/wrong pose), "
+            "LAYOUT_ERROR (severe crop/distortion), or UNCERTAIN. Respond strictly with one JSON object."
+        )
+        user_content: list[dict[str, Any]] = [
+            {
+                "type": "text",
+                "text": (
+                    f"Expected facts for panel_index={panel_index}:\n"
+                    f"{json.dumps(expected_facts, ensure_ascii=False)}\n\n"
+                    "Return JSON with exact keys:\n"
+                    "{\n"
+                    f'  "panel_index": {panel_index},\n'
+                    '  "verdict": "pass | fail | uncertain",\n'
+                    '  "summary": "1 concise sentence",\n'
+                    '  "defects": [\n'
+                    '    {"code": "WRONG_CHARACTER", "severity": "major", "observation": "", "evidence_ids": []}\n'
+                    "  ]\n"
+                    "}"
+                ),
+            },
+            {"type": "text", "text": "[SOURCE Manga Panel Crop]"},
+            {"type": "image_url", "image_url": {"url": src_uri}},
+            {"type": "text", "text": "[RENDERED Output Panel Crop]"},
+            {"type": "image_url", "image_url": {"url": ren_uri}},
+        ]
+        raw = await self.chat_json(
+            [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+            max_tokens=900,
+            temperature=0.1,
+        )
+        verdict = str(raw.get("verdict") or "uncertain").strip().lower()
+        if verdict not in ("pass", "fail", "uncertain"):
+            verdict = "uncertain"
+        defects: list[PanelDefect] = []
+        for d in raw.get("defects") or []:
+            if not isinstance(d, dict):
+                continue
+            code = str(d.get("code") or "UNCERTAIN").strip().upper()
+            if code not in _VALID_DEFECT_CODES:
+                code = "UNCERTAIN"
+            sev = str(d.get("severity") or "major").strip().lower()
+            if sev not in ("minor", "major", "critical"):
+                sev = "major"
+            defects.append(
+                PanelDefect(
+                    code=code,  # type: ignore[arg-type]
+                    severity=sev,  # type: ignore[arg-type]
+                    observation=str(d.get("observation", "")).strip(),
+                    evidence_ids=[str(e).strip() for e in (d.get("evidence_ids") or []) if str(e).strip()],
+                )
+            )
+        return PanelAudit(
+            panel_index=panel_index,
+            verdict=verdict,  # type: ignore[arg-type]
+            defects=defects,
+            summary=str(raw.get("summary", "")).strip(),
         )
