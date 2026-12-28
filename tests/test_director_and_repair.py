@@ -431,3 +431,52 @@ async def test_local_vlm_probe_falls_back_from_dead_loopback_port() -> None:
         r_info = await remote_client.probe()
         assert r_info["ok"] is False
         assert seen_urls == ["https://api.example.com/v1/models"]
+
+
+@pytest.mark.asyncio
+async def test_single_system_message_only_at_index_zero(tmp_path: Path) -> None:
+    from manga_remake.harness import ContextManager
+    from manga_remake.llm_client import _normalize_single_system_message
+
+    # 1. Defensive normalizer folds mid-conversation system messages into index 0.
+    normalized = _normalize_single_system_message(
+        [
+            {"role": "system", "content": "Base"},
+            {"role": "user", "content": "Hi"},
+            {"role": "system", "content": "State"},
+        ]
+    )
+    assert [m["role"] for m in normalized] == ["system", "user"]
+    assert "Base" in normalized[0]["content"] and "State" in normalized[0]["content"]
+
+    # 2. ContextManager compaction never inserts a second system message.
+    ctx = ContextManager("Sys", compact_threshold_chars=4000, keep_recent_messages=4)
+    for i in range(10):
+        ctx.append({"role": "user", "content": f"message {i} " + ("x" * 500)})
+    vlm = LocalVLMClient()
+    with patch.object(vlm, "chat_json", new_callable=AsyncMock, return_value={"summary": "ok"}):
+        compacted = await ctx.compact_if_needed(vlm)
+    assert compacted is True
+    assert [i for i, m in enumerate(ctx.messages) if m.get("role") == "system"] == [0]
+    assert "Compacted Working Memory" in ctx.messages[1]["content"]
+
+    # 3. MangaRemakeHarness merges [Director Run State] into messages[0] only.
+    manga = tmp_path / "manga"
+    out = tmp_path / "out"
+    _make_two_panel_manga(manga / "002.jpg")
+    manifest = open_or_create_project(manga, out)
+    pipe = MangaPipeline(AppConfig(output_root=str(out)), manifest)
+    captured: list[list[dict]] = []
+
+    async def fake_chat_tools(messages, tools, max_tokens=1600, temperature=None):
+        captured.append(messages)
+        return {"content": "done", "tool_calls": []}
+
+    with patch.object(pipe.vlm, "chat_with_tools", side_effect=fake_chat_tools):
+        harness = MangaRemakeHarness(pipe, max_turns=2)
+        await harness.run(goal="Check system role", target_pages=[0])
+
+    assert len(captured) == 1
+    sys_indices = [i for i, m in enumerate(captured[0]) if m.get("role") == "system"]
+    assert sys_indices == [0]
+    assert "[Director Run State]" in captured[0][0]["content"]

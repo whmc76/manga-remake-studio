@@ -160,15 +160,17 @@ class MangaRemakeHarness:
                     message=f"Agent [{run_state.phase}] 第 {turn}/{self.max_turns} 轮思考中...",
                 )
 
-                # Phase-scoped tool schemas + authoritative compact state snapshot survive compaction.
+                # Phase-scoped tool schemas + authoritative compact state merged into messages[0]
+                # (Qwen/llama.cpp Jinja templates strictly forbid system messages after index 0).
                 allowed_tools = run_state.allowed_tools()
                 schemas = registry.openai_schemas(allowed=allowed_tools)
-                turn_messages = list(ctx.messages) + [
-                    {
-                        "role": "system",
-                        "content": f"[Director Run State] {json.dumps(run_state.compact_status(), ensure_ascii=False)}",
-                    }
-                ]
+                status_block = f"\n\n[Director Run State] {json.dumps(run_state.compact_status(), ensure_ascii=False)}"
+                turn_messages = list(ctx.messages)
+                if turn_messages and turn_messages[0].get("role") == "system":
+                    base_sys = str(turn_messages[0].get("content") or "")
+                    turn_messages[0] = {"role": "system", "content": base_sys + status_block}
+                else:
+                    turn_messages.insert(0, {"role": "system", "content": status_block.strip()})
 
                 resp = await self.pipeline.vlm.chat_with_tools(
                     turn_messages,

@@ -158,7 +158,7 @@ class ContextManager:
             summary_text = raw_digest[:1800]
 
         compacted_msg = {
-            "role": "system",
+            "role": "user",
             "content": f"[Compacted Working Memory #{self.compactions + 1}]\n{summary_text}",
         }
         self.messages = [self.messages[0], compacted_msg] + tail

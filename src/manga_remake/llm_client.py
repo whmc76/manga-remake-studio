@@ -250,6 +250,30 @@ def parse_llm_json(raw_text: str) -> dict:
     return parsed
 
 
+def _normalize_single_system_message(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Fold any non-leading system messages into messages[0] for strict Jinja chat templates."""
+    sys_parts: list[str] = []
+    others: list[dict[str, Any]] = []
+    for msg in messages:
+        if msg.get("role") == "system":
+            content = msg.get("content", "")
+            if isinstance(content, list):
+                text = "\n".join(
+                    str(p.get("text", ""))
+                    for p in content
+                    if isinstance(p, dict) and p.get("type") == "text"
+                ).strip()
+            else:
+                text = str(content or "").strip()
+            if text:
+                sys_parts.append(text)
+        else:
+            others.append(dict(msg))
+    if not sys_parts:
+        return others
+    return [{"role": "system", "content": "\n\n".join(sys_parts)}] + others
+
+
 class LocalVLMClient:
     """Client for OpenAI-compatible multimodal LLMs (llama.cpp, local-inference, Ollama, LM Studio)."""
 
@@ -376,7 +400,7 @@ class LocalVLMClient:
         base_url, model_id = await self._resolve_endpoint()
         payload: dict[str, Any] = {
             "model": model_id,
-            "messages": messages,
+            "messages": _normalize_single_system_message(messages),
             "temperature": self.temperature if temperature is None else temperature,
             "max_tokens": max_tokens,
             "stream": False,
@@ -427,7 +451,7 @@ class LocalVLMClient:
         base_url, model_id = await self._resolve_endpoint()
         payload: dict[str, Any] = {
             "model": model_id,
-            "messages": messages,
+            "messages": _normalize_single_system_message(messages),
             "tools": tools,
             "tool_choice": "auto",
             "temperature": self.temperature if temperature is None else temperature,
