@@ -1001,7 +1001,15 @@ async def test_first_single_page_understands_entire_book_and_renders_only_select
 
     async def fake_plan(page_path, page_index, **kwargs):
         plan_calls.append(page_index)
-        return PagePlan(page_role="story", chapter_id="ch1", edit_prompt=f"Render {page_index}")
+        return PagePlan(
+            page_role="story",
+            chapter_id="ch1",
+            panel_breakdown=[
+                PanelDetail(panel_index=1, edit_prompt=f"p1 {page_index}"),
+                PanelDetail(panel_index=2, edit_prompt=f"p2 {page_index}"),
+            ],
+            edit_prompt=f"Render {page_index}",
+        )
 
     with patch.object(pipe.vlm, "scan_pages_compact", side_effect=fake_compact), \
          patch.object(pipe.vlm, "synthesize_book_memory", side_effect=_fake_bm), \
@@ -1247,3 +1255,97 @@ async def test_checkpoint_resume_skips_completed_map_and_reduce_windows(tmp_path
     assert mock_map2.call_count == 0
     assert resumed_windows == [(8, 15)]
     assert bm.understanding_complete is True
+
+
+@pytest.mark.asyncio
+async def test_deep_scan_does_not_rescan_all_flagged_monochrome_story_pages(tmp_path: Path) -> None:
+    from manga_remake.memory import ChapterRecord, PageScanNote
+
+    manga = tmp_path / "book_fast"
+    out = tmp_path / "out"
+    for i in range(4):
+        _make_two_panel_manga(manga / f"{i:03d}.jpg")
+    manifest = open_or_create_project(manga, out)
+    # Monochrome story pages already compact-scanned WITH broad review_flags.
+    notes = [
+        PageScanNote(
+            page_index=i,
+            page_role="story",
+            scan_level="compact",
+            review_flags=["gender", "identity", "transition"],
+            is_scene_transition=True,
+        )
+        for i in range(4)
+    ]
+    manifest.book_memory.upsert_page_notes(notes)
+    manifest.save()
+
+    pipe = MangaPipeline(AppConfig(output_root=str(out)), manifest)
+    with patch.object(pipe.vlm, "scan_pages_chunk", new_callable=AsyncMock) as mock_deep, \
+         patch.object(
+             pipe.vlm,
+             "synthesize_book_memory",
+             side_effect=lambda page_notes, **kw: BookMemory(
+                 book_title="Fast",
+                 scanned_pages=[n.page_index for n in page_notes],
+                 page_notes=list(page_notes),
+                 chapters=[ChapterRecord(chapter_id="ch1", title="Story", start_page=0, end_page=3)],
+             ),
+         ):
+        bm = await pipe.ensure_whole_book_understood()
+
+    # Already-scanned monochrome story pages MUST NOT be re-deep-scanned solely for broad flags!
+    assert mock_deep.call_count == 0
+    assert bm.understanding_complete is True
+
+
+@pytest.mark.asyncio
+async def test_analyze_pages_auto_heals_gate_blocked_plan_once(tmp_path: Path) -> None:
+    from manga_remake.llm_client import PagePlan
+    from manga_remake.memory import ChapterRecord, CharacterProfile, PageScanNote, UNDERSTANDING_VERSION
+
+    manga = tmp_path / "heal_book"
+    out = tmp_path / "out"
+    _make_two_panel_manga(manga / "001.jpg")
+    manifest = open_or_create_project(manga, out)
+    pipe = MangaPipeline(AppConfig(output_root=str(out)), manifest)
+    manifest.book_memory.chapters = [ChapterRecord(chapter_id="ch1", title="Story", start_page=0, end_page=0)]
+    manifest.book_memory.characters = [CharacterProfile(char_id="akira", canonical_name="Akira", chapter_ids=["ch1"])]
+    manifest.book_memory.page_notes = [PageScanNote(page_index=0, page_role="story", scan_level="deep")]
+    manifest.book_memory.scanned_pages = [0]
+    manifest.book_memory.understanding_complete = True
+    manifest.book_memory.understanding_version = UNDERSTANDING_VERSION
+    manifest.book_memory.source_fingerprint = pipe._source_fingerprint()
+    manifest.book_memory.understanding_revision = "rev1"
+    manifest.save()
+
+    calls: list[str] = []
+
+    async def fake_plan(page_path, page_index, extra_guidance="", **kw):
+        calls.append(extra_guidance)
+        if len(calls) == 1:
+            # First attempt returns wrong panel count -> triggers LAYOUT_MISMATCH gate!
+            return PagePlan(
+                page_role="story",
+                chapter_id="ch1",
+                panel_breakdown=[PanelDetail(panel_index=1, edit_prompt="p1 only")],
+                edit_prompt="full",
+            )
+        # Second attempt (auto-heal) returns exact 2 panels matching detected layout.
+        return PagePlan(
+            page_role="story",
+            chapter_id="ch1",
+            panel_breakdown=[
+                PanelDetail(panel_index=1, edit_prompt="Faithfully re-render <image1> 1:1 as p1."),
+                PanelDetail(panel_index=2, edit_prompt="Faithfully re-render <image1> 1:1 as p2."),
+            ],
+            edit_prompt="full healed",
+        )
+
+    with patch.object(pipe.vlm, "plan_page_edit", side_effect=fake_plan):
+        await pipe.analyze_pages([0], auto_understand=False, force=True)
+
+    assert len(calls) == 2
+    assert "LAYOUT_MISMATCH" in calls[1]
+    assert len(manifest.pages[0].panel_breakdown) == 2
+    assert pipe.validate_page_plan(0).passed is True

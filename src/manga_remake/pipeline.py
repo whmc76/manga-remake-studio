@@ -672,7 +672,18 @@ class MangaPipeline:
             )
         except (ValueError, VLMTruncatedError, VLMContextOverflowError) as exc:
             if len(chunk_pages) <= 1:
-                raise
+                # Final single-page fallback: escalate compact failure to deep single-page scan.
+                self._emit_status(
+                    type="warning",
+                    stage="understand",
+                    message=f"单页紧凑扫描页 {chunk_pages[0][0] + 1} 失败，自动回退精读：{exc}",
+                )
+                return await self.vlm.scan_pages_chunk(
+                    chunk_pages=chunk_pages,
+                    total_pages=total_pages,
+                    prev_chunk_state=prev_state,
+                    max_side=self.config.understand_max_side,
+                )
             mid = len(chunk_pages) // 2
             self._emit_status(
                 type="warning",
@@ -693,6 +704,7 @@ class MangaPipeline:
         total_pages: int,
         prev_state: str,
         max_side: int,
+        _single_retried: bool = False,
     ) -> tuple[list[PageScanNote], str]:
         try:
             return await self.vlm.scan_pages_chunk(
@@ -706,8 +718,19 @@ class MangaPipeline:
             is_retryable = isinstance(exc, (ValueError, VLMTruncatedError, VLMContextOverflowError)) or (
                 "truncated" in err_low or "finish_reason" in err_low
             )
-            if len(chunk_pages) <= 1 or not is_retryable:
+            if not is_retryable:
                 raise
+            if len(chunk_pages) <= 1:
+                if _single_retried:
+                    raise
+                self._emit_status(
+                    type="warning",
+                    stage="understand",
+                    message=f"精读单页 {chunk_pages[0][0] + 1} 失败，自动重试 1 次：{exc}",
+                )
+                return await self._scan_deep_with_split(
+                    chunk_pages, total_pages, prev_state, max_side, _single_retried=True
+                )
             mid = len(chunk_pages) // 2
             self._emit_status(
                 type="warning",
@@ -731,6 +754,7 @@ class MangaPipeline:
         total_pages: int,
         boundary_context: str,
         manual_notes: str,
+        _single_retried: bool = False,
     ) -> list[ReduceWindow]:
         win_start = max(0, core_start - overlap)
         win_end = min(total_pages - 1, core_end + overlap)
@@ -747,7 +771,16 @@ class MangaPipeline:
             return [rw]
         except (VLMTruncatedError, VLMContextOverflowError, ValueError) as exc:
             if core_end <= core_start:
-                raise
+                if _single_retried:
+                    raise
+                self._emit_status(
+                    type="warning",
+                    stage="understand",
+                    message=f"Reduce 单页窗口 [{core_start + 1}] 失败，自动重试 1 次：{exc}",
+                )
+                return await self._reduce_window_with_split(
+                    notes_by_idx, core_start, core_end, overlap, total_pages, boundary_context, manual_notes, _single_retried=True
+                )
             mid = (core_start + core_end) // 2
             self._emit_status(
                 type="warning",
@@ -890,33 +923,22 @@ class MangaPipeline:
                     )
                     _commit_notes(notes, map_dir)
 
-            # Stage C: Targeted Deep Scan for color pages, covers/titles, transitions, identity/gender risks.
-            risk_flags = {"identity", "gender", "boundary", "transition", "palette"}
+            # Stage C: Selective Deep Scan ONLY for unscanned pages, official color pages,
+            # and structural pages (cover / frontispiece / chapter_title).
+            # Avoid re-scanning already-scanned monochrome story pages merely because a VLM
+            # added broad review_flags (keeps 128+ page runs fast; flags stay preserved for Reduce/Plan).
             deep_todo = [
                 i
                 for i in targets
                 if (
-                    i in color_set
+                    i not in notes_by_idx
+                    or (i in color_set and notes_by_idx[i].scan_level != "deep")
                     or (
-                        i in notes_by_idx
-                        and (
-                            notes_by_idx[i].page_role in ("cover", "frontispiece", "chapter_title")
-                            or notes_by_idx[i].is_scene_transition
-                            or bool(set(notes_by_idx[i].review_flags) & risk_flags)
-                        )
+                        notes_by_idx[i].page_role in ("cover", "frontispiece", "chapter_title")
+                        and notes_by_idx[i].scan_level != "deep"
                     )
                 )
-                and (force or i not in notes_by_idx or notes_by_idx[i].scan_level != "deep")
             ]
-            # Wait: skip re-deep-scanning legacy notes that already passed full scan unless force or color page.
-            if not force:
-                deep_todo = [
-                    i
-                    for i in deep_todo
-                    if i not in notes_by_idx
-                    or notes_by_idx[i].scan_level == "compact"
-                    or (i in color_set and notes_by_idx[i].scan_level != "deep")
-                ]
         else:
             deep_todo = targets if force else [i for i in targets if i not in notes_by_idx]
 
@@ -1254,7 +1276,7 @@ class MangaPipeline:
         has_ref = bool(self.manifest.reference_image_path or self.manifest.use_scene_anchor_ref)
         pos_map = {idx: pos for pos, idx in enumerate(indices, start=1)}
 
-        async def _plan_single_page(idx: int) -> None:
+        async def _plan_single_page(idx: int, *, _heal_guidance: str = "", _healed: bool = False) -> None:
             pos = pos_map[idx]
             page = self.manifest.pages[idx]
             page.status = "analyzing"
@@ -1267,7 +1289,7 @@ class MangaPipeline:
                 status="analyzing",
                 current=pos,
                 total=len(indices),
-                message=f"分镜规划第 {pos}/{len(indices)} 页：{page.filename}",
+                message=f"分镜规划第 {pos}/{len(indices)} 页：{page.filename}{'（门禁自愈重试）' if _healed else ''}",
             )
             t0 = time.monotonic()
             try:
@@ -1284,6 +1306,9 @@ class MangaPipeline:
                     if (self.config.panel_by_panel and page.page_role not in NON_STORY_ROLES)
                     else []
                 )
+                merged_guidance = "\n".join(
+                    g for g in (extra_guidance.strip(), _heal_guidance.strip()) if g
+                )
                 active_vlm = self._active_vlm_for()
                 try:
                     plan = await active_vlm.plan_page_edit(
@@ -1296,7 +1321,7 @@ class MangaPipeline:
                         custom_style=self.manifest.custom_style,
                         has_style_ref=has_ref,
                         target_language=self.manifest.target_language,
-                        extra_guidance=extra_guidance,
+                        extra_guidance=merged_guidance,
                         detected_panels=detected_panels if len(detected_panels) >= 2 else None,
                     )
                 except Exception as exc:
@@ -1313,12 +1338,31 @@ class MangaPipeline:
                             custom_style=self.manifest.custom_style,
                             has_style_ref=has_ref,
                             target_language=self.manifest.target_language,
-                            extra_guidance=extra_guidance,
+                            extra_guidance=merged_guidance,
                             detected_panels=detected_panels if len(detected_panels) >= 2 else None,
                         )
                     else:
                         raise
                 self._apply_page_plan(page, plan, time.monotonic() - t0)
+                if not _healed and page.page_role not in NON_STORY_ROLES and len(detected_panels) >= 2:
+                    gate = self.validate_page_plan(idx)
+                    if not gate.passed:
+                        detail = "; ".join(
+                            f"P{iss.panel_index or '-'}:{iss.code} expected={iss.expected} actual={iss.actual}"
+                            for iss in gate.blocking_issues()
+                        )
+                        self._emit_status(
+                            type="warning",
+                            stage="analyze",
+                            index=idx,
+                            message=f"门禁检测到 {page.filename} 问题，自动自愈重规划：{gate.summary_text()}",
+                        )
+                        await _plan_single_page(
+                            idx,
+                            _heal_guidance=f"PREVIOUS PLAN FAILED PRE-RENDER GATE ({detail}). Fix every blocking issue strictly using registered BookMemory char_id/scene_id and exact panel_index list!",
+                            _healed=True,
+                        )
+                        return
                 self.manifest.save()
                 self._emit_status(
                     type="page_update",
@@ -1459,6 +1503,25 @@ class MangaPipeline:
                     continue
                 page = self.manifest.pages[idx]
                 self._apply_page_plan(page, plan, per_page_elapsed)
+                if page.page_role not in NON_STORY_ROLES:
+                    gate = self.validate_page_plan(idx)
+                    if not gate.passed:
+                        detail = "; ".join(
+                            f"P{iss.panel_index or '-'}:{iss.code} expected={iss.expected} actual={iss.actual}"
+                            for iss in gate.blocking_issues()
+                        )
+                        self._emit_status(
+                            type="warning",
+                            stage="analyze",
+                            index=idx,
+                            message=f"批量规划 {page.filename} 触发门禁，自动单页自愈：{gate.summary_text()}",
+                        )
+                        await _plan_single_page(
+                            idx,
+                            _heal_guidance=f"PREVIOUS PLAN FAILED PRE-RENDER GATE ({detail}). Fix every blocking issue strictly using registered BookMemory char_id/scene_id and exact panel_index list!",
+                            _healed=True,
+                        )
+                        continue
                 self.manifest.save()
                 self._emit_status(
                     type="page_update",

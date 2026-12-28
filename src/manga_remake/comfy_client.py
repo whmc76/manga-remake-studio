@@ -162,6 +162,7 @@ class ComfyUIClient:
         client_id = uuid.uuid4().hex
         ws_url = _http_to_ws(base_url, client_id)
 
+        ws_disconnected = False
         async with websockets.connect(ws_url, open_timeout=10.0, max_size=16 * 1024 * 1024) as ws:
             async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
                 submit = await client.post(
@@ -192,6 +193,9 @@ class ComfyUIClient:
                     raw = await asyncio.wait_for(ws.recv(), timeout=min(1.0, remaining))
                 except asyncio.TimeoutError:
                     continue
+                except (websockets.exceptions.ConnectionClosed, OSError):
+                    ws_disconnected = True
+                    break
 
                 if not isinstance(raw, str):
                     continue
@@ -227,6 +231,30 @@ class ComfyUIClient:
                     )
                 elif mtype == "execution_interrupted":
                     raise asyncio.CancelledError("ComfyUI execution was interrupted.")
+
+        # Fallback: if WebSocket dropped mid-render, poll /history/{prompt_id} until complete.
+        if ws_disconnected:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(15.0)) as client:
+                while True:
+                    if cancel_event and cancel_event.is_set():
+                        await self.interrupt(base_url)
+                        raise asyncio.CancelledError("ComfyUI render cancelled by user.")
+                    remaining = deadline - asyncio.get_running_loop().time()
+                    if remaining <= 0:
+                        await self.interrupt(base_url)
+                        raise TimeoutError(f"ComfyUI prompt {prompt_id} timed out after WS disconnect.")
+                    try:
+                        poll = await client.get(f"{base_url}/history/{prompt_id}")
+                        if poll.status_code == 200:
+                            pdata = poll.json()
+                            if prompt_id in pdata:
+                                status_info = (pdata[prompt_id].get("status") or {})
+                                if status_info.get("status_str") == "error":
+                                    raise RuntimeError(f"ComfyUI execution error for {prompt_id}: {status_info}")
+                                break
+                    except httpx.HTTPError:
+                        pass
+                    await asyncio.sleep(min(2.0, max(0.2, remaining)))
 
         async with httpx.AsyncClient(timeout=httpx.Timeout(60.0)) as client:
             hist_resp = await client.get(f"{base_url}/history/{prompt_id}")
