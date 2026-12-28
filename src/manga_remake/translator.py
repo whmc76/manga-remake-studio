@@ -290,7 +290,7 @@ async def extract_and_translate_bubbles(
                 ],
             },
         ],
-        max_tokens=2400,
+        max_tokens=4096,
         temperature=0.2,
     )
     items = raw.get("bubbles") or []
@@ -365,7 +365,7 @@ async def translate_existing_bubbles(
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ],
-        max_tokens=1800,
+        max_tokens=3072,
         temperature=0.25,
     )
     tr_map = raw.get("translations") or {}

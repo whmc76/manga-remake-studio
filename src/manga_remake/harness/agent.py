@@ -175,7 +175,7 @@ class MangaRemakeHarness:
                 resp = await self.pipeline.vlm.chat_with_tools(
                     turn_messages,
                     schemas,
-                    max_tokens=1600,
+                    max_tokens=3072,
                     temperature=0.2,
                 )
                 assistant_content = str(resp.get("content") or "")

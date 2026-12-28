@@ -81,6 +81,10 @@ class AppConfig(BaseModel):
 
     understand_chunk_size: int = Field(default=2, ge=1, le=8)
     understand_max_side: int = Field(default=1024, ge=384, le=1536)
+    understand_compact_chunk_size: int = Field(default=6, ge=1, le=12)
+    understand_compact_max_side: int = Field(default=768, ge=384, le=1280)
+    understand_reduce_window: int = Field(default=12, ge=4, le=24)
+    understand_reduce_overlap: int = Field(default=2, ge=0, le=4)
     context_window: int = Field(default=3, ge=1, le=6)
 
     font_path: str = Field(

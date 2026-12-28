@@ -23,6 +23,7 @@ PageRole = Literal[
 NON_STORY_ROLES: frozenset[str] = frozenset(
     {"cover", "frontispiece", "chapter_title", "credits", "extra", "blank"}
 )
+UNDERSTANDING_VERSION = 1
 
 EnvironmentKind = Literal["outdoor", "indoor", "mixed", "unknown"]
 TransitionKind = Literal[
@@ -204,6 +205,10 @@ class PageScanNote(BaseModel):
     color_palette_observations: list[str] = Field(default_factory=list)
     person_observations: list[PersonObservation] = Field(default_factory=list)
     evidence: list[Evidence] = Field(default_factory=list)
+    scan_level: Literal["legacy", "compact", "deep"] = "legacy"
+    scene_segments: list[str] = Field(default_factory=list)
+    review_flags: list[str] = Field(default_factory=list)
+    source_sha256: str = ""
 
 
 class ChapterRecord(BaseModel):
@@ -233,6 +238,7 @@ class CharacterProfile(BaseModel):
     age_max: int | None = None
     affiliation_or_role: str = ""
     evidence_quotes: list[str] = Field(default_factory=list)
+    evidence_ids: list[str] = Field(default_factory=list)
     speech_style: str = ""
     appearance: str = ""  # Physical traits only (hair, face, build), never a fixed outfit.
     canonical_palette: dict[str, str] = Field(default_factory=dict)  # Official colors extracted from color pages.
@@ -262,7 +268,25 @@ class GlossaryEntry(BaseModel):
     source_term: str
     category: Literal["character", "place", "org", "term", "other"] = "term"
     translations: dict[str, str] = Field(default_factory=dict)
+    chapter_ids: list[str] = Field(default_factory=list)
     notes: str = ""
+
+
+class ReduceWindow(BaseModel):
+    """Bounded per-window synthesis output used by hierarchical whole-book Reduce."""
+
+    window_id: str
+    core_start: int
+    core_end: int
+    input_hash: str = ""
+    book_title: str = ""
+    source_language: str = ""
+    is_anthology: bool = False
+    chapters: list[ChapterRecord] = Field(default_factory=list)
+    scenes: list[SceneRecord] = Field(default_factory=list)
+    characters: list[CharacterProfile] = Field(default_factory=list)
+    glossary: list[GlossaryEntry] = Field(default_factory=list)
+    tail_summary: str = ""
 
 
 class ContextSlice(BaseModel):
@@ -396,7 +420,27 @@ class BookMemory(BaseModel):
     glossary: list[GlossaryEntry] = Field(default_factory=list)
     character_overrides: list[CharacterOverride] = Field(default_factory=list)
     manual_notes: str = ""
+    understanding_complete: bool = False
+    understanding_version: int = 0
+    source_fingerprint: str = ""
+    understanding_revision: str = ""
+    deep_scanned_pages: list[int] = Field(default_factory=list)
     updated_at: float = Field(default_factory=time.time)
+
+    def is_understood(self, total_pages: int, source_fingerprint: str) -> bool:
+        """Return True only when every page of the current source has been completely understood."""
+        if total_pages <= 0:
+            return False
+        indices = [n.page_index for n in self.page_notes]
+        expected = list(range(total_pages))
+        return (
+            self.understanding_complete
+            and self.understanding_version == UNDERSTANDING_VERSION
+            and (not source_fingerprint or self.source_fingerprint == source_fingerprint)
+            and len(indices) == total_pages
+            and set(indices) == set(expected)
+            and self.scanned_pages == expected
+        )
 
     def character_by_id(self, char_id: str) -> CharacterProfile | None:
         cid = (char_id or "").strip()
@@ -724,3 +768,283 @@ def apply_panel_gender_negatives(base_neg: str, panel: PanelDetail | None) -> st
             seen.add(tok)
             kept.append(tok)
     return ", ".join(kept)
+
+
+_LIFE_STAGE_PRIORITY: dict[str, int] = {
+    "unknown": 0,
+    "adult": 1,
+    "young_adult": 2,
+    "child": 3,
+    "high_school_student": 4,
+    "middle_aged": 4,
+    "elderly": 4,
+}
+_CHAPTER_BREAK_ROLES: frozenset[str] = frozenset({"cover", "chapter_title"})
+
+
+def _norm_key(text: str) -> str:
+    return re.sub(r"[\s\-_/\\:：·•、,，。()（）\[\]【】]+", "", (text or "").strip().lower())
+
+
+def _dedup_list(items: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        clean = str(item or "").strip()
+        if clean and clean not in seen:
+            seen.add(clean)
+            out.append(clean)
+    return out
+
+
+def merge_reduce_windows(
+    windows: list[ReduceWindow],
+    page_notes: list[PageScanNote],
+    manual_notes: str = "",
+) -> BookMemory:
+    """Deterministically merge bounded ReduceWindows into one chapter-isolated BookMemory."""
+    sorted_wins = sorted(windows, key=lambda w: (w.core_start, w.core_end))
+    sorted_notes = sorted(page_notes, key=lambda n: n.page_index)
+    notes_by_idx = {n.page_index: n for n in sorted_notes}
+
+    def _has_chapter_break(start_excl: int, end_excl: int) -> bool:
+        for p in range(start_excl + 1, end_excl):
+            note = notes_by_idx.get(p)
+            if note and note.page_role in _CHAPTER_BREAK_ROLES:
+                return True
+        return False
+
+    # 1. Merge adjacent chapters ONLY when normalized titles match and no cover/title break lies between.
+    merged_chapters: list[ChapterRecord] = []
+    ch_remap: dict[tuple[str, str], str] = {}
+    for w in sorted_wins:
+        for c in sorted(w.chapters, key=lambda x: (x.start_page, x.end_page)):
+            title_k = _norm_key(c.title)
+            matched: ChapterRecord | None = None
+            if merged_chapters:
+                prev = merged_chapters[-1]
+                prev_k = _norm_key(prev.title)
+                close_enough = c.start_page <= prev.end_page + 2
+                no_break = not _has_chapter_break(prev.end_page, c.start_page)
+                if title_k and title_k == prev_k and close_enough and no_break:
+                    matched = prev
+            if matched is not None:
+                matched.end_page = max(matched.end_page, c.end_page)
+                matched.start_page = min(matched.start_page, c.start_page)
+                if not matched.genre_and_tone and c.genre_and_tone:
+                    matched.genre_and_tone = c.genre_and_tone
+                if c.summary and c.summary not in matched.summary:
+                    matched.summary = f"{matched.summary}; {c.summary}".strip("; ")[:240]
+                if not matched.setting_summary and c.setting_summary:
+                    matched.setting_summary = c.setting_summary
+                ch_remap[(w.window_id, c.chapter_id)] = matched.chapter_id
+            else:
+                new_id = f"ch{len(merged_chapters) + 1}"
+                merged_chapters.append(
+                    c.model_copy(update={"chapter_id": new_id})
+                )
+                ch_remap[(w.window_id, c.chapter_id)] = new_id
+
+    def _map_ch(win_id: str, old_cid: str) -> str:
+        if (win_id, old_cid) in ch_remap:
+            return ch_remap[(win_id, old_cid)]
+        return old_cid
+
+    # 2. Merge contiguous scenes inside the same mapped chapter & normalized location (keeping intra-page dual scenes!).
+    merged_scenes: list[SceneRecord] = []
+    scene_remap: dict[tuple[str, str], str] = {}
+    for w in sorted_wins:
+        for sc in sorted(w.scenes, key=lambda x: (x.start_page, x.end_page)):
+            mapped_cid = _map_ch(w.window_id, sc.chapter_id)
+            loc_k = _norm_key(sc.location)
+            matched_sc: SceneRecord | None = None
+            for prev in reversed(merged_scenes):
+                if prev.chapter_id != mapped_cid:
+                    continue
+                if prev.indoor_or_outdoor != sc.indoor_or_outdoor:
+                    continue
+                if not loc_k or _norm_key(prev.location) != loc_k:
+                    continue
+                if sc.start_page <= prev.end_page + 1:
+                    matched_sc = prev
+                    break
+            if matched_sc is not None:
+                matched_sc.start_page = min(matched_sc.start_page, sc.start_page)
+                matched_sc.end_page = max(matched_sc.end_page, sc.end_page)
+                if not matched_sc.ground_and_props and sc.ground_and_props:
+                    matched_sc.ground_and_props = sc.ground_and_props
+                if not matched_sc.lighting_and_atmosphere and sc.lighting_and_atmosphere:
+                    matched_sc.lighting_and_atmosphere = sc.lighting_and_atmosphere
+                if not matched_sc.wardrobe_rules and sc.wardrobe_rules:
+                    matched_sc.wardrobe_rules = sc.wardrobe_rules
+                matched_sc.background_objects = _dedup_list(
+                    [*matched_sc.background_objects, *sc.background_objects]
+                )
+                matched_sc.evidence_ids = _dedup_list(
+                    [*matched_sc.evidence_ids, *sc.evidence_ids]
+                )
+                if sc.summary and sc.summary not in matched_sc.summary:
+                    matched_sc.summary = f"{matched_sc.summary}; {sc.summary}".strip("; ")[:240]
+                scene_remap[(w.window_id, sc.scene_id)] = matched_sc.scene_id
+            else:
+                slug = re.sub(r"[^\w]+", "_", (sc.location or "scene").lower()).strip("_")[:24] or "scene"
+                new_sid = f"{mapped_cid or 'bk'}_s{len(merged_scenes) + 1}_{slug}"
+                merged_scenes.append(
+                    sc.model_copy(
+                        update={
+                            "scene_id": new_sid,
+                            "chapter_id": mapped_cid,
+                        }
+                    )
+                )
+                scene_remap[(w.window_id, sc.scene_id)] = new_sid
+
+    # 3. Merge characters STRICTLY within the same mapped chapter (zero cross-chapter leakage!).
+    merged_chars: list[CharacterProfile] = []
+    for w in sorted_wins:
+        for ch in w.characters:
+            mapped_cids = _dedup_list([_map_ch(w.window_id, cid) for cid in ch.chapter_ids])
+            primary_cid = mapped_cids[0] if mapped_cids else ""
+            ch_names = {
+                _norm_key(x)
+                for x in (ch.char_id, ch.canonical_name, *ch.aliases)
+                if _norm_key(x)
+            }
+            matched_prof: CharacterProfile | None = None
+            for existing in merged_chars:
+                if primary_cid and primary_cid not in existing.chapter_ids:
+                    continue
+                if not primary_cid and existing.chapter_ids:
+                    continue
+                ex_names = {
+                    _norm_key(x)
+                    for x in (existing.char_id, existing.canonical_name, *existing.aliases)
+                    if _norm_key(x)
+                }
+                if ch_names and (ch_names & ex_names):
+                    matched_prof = existing
+                    break
+
+            remapped_wardrobe: dict[str, str] = {}
+            for old_sid, outfit in ch.wardrobe_by_scene.items():
+                new_sid = scene_remap.get((w.window_id, old_sid), old_sid)
+                remapped_wardrobe[new_sid] = outfit
+
+            if matched_prof is not None:
+                matched_prof.aliases = _dedup_list(
+                    [*matched_prof.aliases, ch.canonical_name, *ch.aliases]
+                )
+                matched_prof.chapter_ids = _dedup_list([*matched_prof.chapter_ids, *mapped_cids])
+                matched_prof.evidence_quotes = _dedup_list(
+                    [*matched_prof.evidence_quotes, *ch.evidence_quotes]
+                )[:12]
+                matched_prof.evidence_ids = _dedup_list(
+                    [*matched_prof.evidence_ids, *ch.evidence_ids]
+                )[:16]
+                # Gender conflict detection: never overwrite conflicting confirmed genders silently.
+                g_ex = matched_prof.gender_and_pronouns.lower()
+                g_new = ch.gender_and_pronouns.lower()
+                ex_f = "female" in g_ex or "女" in g_ex
+                ex_m = ("male" in g_ex and "female" not in g_ex.replace("male", "")) or "男" in g_ex
+                nw_f = "female" in g_new or "女" in g_new
+                nw_m = ("male" in g_new and "female" not in g_new.replace("male", "")) or "男" in g_new
+                if (ex_f and nw_m) or (ex_m and nw_f):
+                    matched_prof.gender_status = "conflict"
+                elif not matched_prof.gender_and_pronouns and ch.gender_and_pronouns:
+                    matched_prof.gender_and_pronouns = ch.gender_and_pronouns
+                    matched_prof.gender_status = ch.gender_status
+                elif matched_prof.gender_status != "confirmed" and ch.gender_status == "confirmed":
+                    matched_prof.gender_and_pronouns = ch.gender_and_pronouns
+                    matched_prof.gender_status = "confirmed"
+
+                if _LIFE_STAGE_PRIORITY.get(ch.life_stage, 0) > _LIFE_STAGE_PRIORITY.get(matched_prof.life_stage, 0):
+                    matched_prof.life_stage = ch.life_stage
+                if not matched_prof.age_and_life_stage and ch.age_and_life_stage:
+                    matched_prof.age_and_life_stage = ch.age_and_life_stage
+                if matched_prof.age_min is None and ch.age_min is not None:
+                    matched_prof.age_min = ch.age_min
+                if matched_prof.age_max is None and ch.age_max is not None:
+                    matched_prof.age_max = ch.age_max
+                if not matched_prof.affiliation_or_role and ch.affiliation_or_role:
+                    matched_prof.affiliation_or_role = ch.affiliation_or_role
+                if not matched_prof.speech_style and ch.speech_style:
+                    matched_prof.speech_style = ch.speech_style
+                if len(ch.appearance) > len(matched_prof.appearance):
+                    matched_prof.appearance = ch.appearance
+                for k, v in ch.canonical_palette.items():
+                    if k not in matched_prof.canonical_palette and v:
+                        matched_prof.canonical_palette[k] = v
+                for sid, outfit in remapped_wardrobe.items():
+                    if sid not in matched_prof.wardrobe_by_scene and outfit:
+                        matched_prof.wardrobe_by_scene[sid] = outfit
+            else:
+                base_cid = re.sub(r"[^\w\-]+", "_", ch.char_id.lower()).strip("_") or f"char_{len(merged_chars) + 1}"
+                # Disambiguate colliding char_ids across separate anthology chapters.
+                existing_ids = {p.char_id for p in merged_chars}
+                final_cid = base_cid if base_cid not in existing_ids else f"{primary_cid}_{base_cid}"
+                if final_cid in existing_ids:
+                    final_cid = f"{final_cid}_{len(merged_chars) + 1}"
+                merged_chars.append(
+                    ch.model_copy(
+                        update={
+                            "char_id": final_cid,
+                            "chapter_ids": mapped_cids,
+                            "wardrobe_by_scene": remapped_wardrobe,
+                        }
+                    )
+                )
+
+    # 4. Merge glossary entries keyed by (normalized term, chapter_ids tuple).
+    glossary_map: dict[tuple[str, tuple[str, ...]], GlossaryEntry] = {}
+    for w in sorted_wins:
+        for g in w.glossary:
+            mapped_g_cids = tuple(sorted(_dedup_list([_map_ch(w.window_id, cid) for cid in g.chapter_ids])))
+            key = (_norm_key(g.source_term), mapped_g_cids)
+            if not key[0]:
+                continue
+            existing_g = glossary_map.get(key)
+            if existing_g is not None:
+                existing_g.translations.update(g.translations)
+                if not existing_g.notes and g.notes:
+                    existing_g.notes = g.notes
+            else:
+                glossary_map[key] = g.model_copy(update={"chapter_ids": list(mapped_g_cids)})
+
+    book_title = next((w.book_title for w in sorted_wins if w.book_title.strip()), "")
+    source_lang = next((w.source_language for w in sorted_wins if w.source_language.strip()), "")
+    is_anthology = len(merged_chapters) > 1 or any(w.is_anthology for w in sorted_wins)
+
+    return BookMemory(
+        book_title=book_title,
+        source_language=source_lang,
+        is_anthology=is_anthology,
+        scanned_pages=[n.page_index for n in sorted_notes],
+        page_notes=sorted_notes,
+        chapters=merged_chapters,
+        characters=merged_chars,
+        scenes=merged_scenes,
+        glossary=list(glossary_map.values()),
+        manual_notes=manual_notes,
+        deep_scanned_pages=[n.page_index for n in sorted_notes if n.scan_level == "deep"],
+    )
+
+
+def validate_understanding(memory: BookMemory, total_pages: int) -> list[str]:
+    """Validate structural integrity of a whole-book BookMemory before publication."""
+    errors: list[str] = []
+    if total_pages <= 0:
+        errors.append("total_pages must be positive")
+        return errors
+    note_indices = [n.page_index for n in memory.page_notes]
+    if len(note_indices) != total_pages or set(note_indices) != set(range(total_pages)):
+        errors.append(f"page_notes coverage incomplete: {len(set(note_indices))}/{total_pages}")
+    has_story = any(n.page_role not in NON_STORY_ROLES for n in memory.page_notes)
+    if has_story and not memory.chapters:
+        errors.append("story pages present but no chapters extracted")
+    for ch in memory.chapters:
+        if ch.start_page < 0 or ch.end_page >= total_pages or ch.start_page > ch.end_page:
+            errors.append(f"invalid chapter bounds for {ch.chapter_id}: [{ch.start_page}, {ch.end_page}]")
+    for sc in memory.scenes:
+        if sc.start_page < 0 or sc.end_page >= total_pages or sc.start_page > sc.end_page:
+            errors.append(f"invalid scene bounds for {sc.scene_id}: [{sc.start_page}, {sc.end_page}]")
+    return errors

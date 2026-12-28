@@ -139,9 +139,10 @@ async function refreshHealth() {
     const llmEl = $("status-llm");
     llmEl.style.cursor = "pointer";
     if (data.llm.ok) {
-      llmEl.dataset.state = "ok";
-      llmEl.textContent = `VLM ${data.llm.active_model}`;
-      llmEl.title = `已连接: ${data.llm.base_url}\n模型: ${data.llm.active_model}${queueHint}\n点击重新检测`;
+      const uncensoredTag = data.llm.is_uncensored ? " (无审查)" : " (审查版!)";
+      llmEl.dataset.state = data.llm.is_uncensored ? "ok" : "warn";
+      llmEl.textContent = `VLM ${data.llm.active_model}${uncensoredTag}`;
+      llmEl.title = `已连接: ${data.llm.base_url}\n模型: ${data.llm.active_model}${uncensoredTag}${queueHint}\n点击重新检测`;
       populateDatalist("llm-model-list", data.llm.models);
     } else {
       llmEl.dataset.state = "error";
@@ -381,18 +382,20 @@ function renderDirectorReadiness() {
   }
   const total = p.pages.length;
   const scanned = (p.book_memory?.scanned_pages || []).length;
+  const bmComplete = Boolean(p.book_memory?.understanding_complete);
   const planned = p.pages.filter((pg) => Boolean(pg.edit_prompt && pg.edit_prompt.trim())).length;
   const done = p.pages.filter((pg) => Boolean(pg.output_url || pg.clean_output_url)).length;
 
-  let bookLabel = "尚未开始";
-  if (planned === total) {
-    el.dataset.state = "ready";
-    bookLabel = "全部完成";
-  } else if (planned > 0 || scanned > 0) {
+  let bookLabel = "未完成";
+  if (bmComplete) {
+    el.dataset.state = planned === total ? "ready" : "partial";
+    bookLabel = `${scanned}/${total} ✅`;
+  } else if (scanned > 0) {
     el.dataset.state = "partial";
-    bookLabel = "部分完成";
+    bookLabel = `未完成 (${scanned}/${total}，首次转换将自动补齐)`;
   } else {
     el.dataset.state = "pending";
+    bookLabel = `尚未开始 (0/${total})`;
   }
 
   const pg = p.pages[state.activeIndex];
@@ -411,7 +414,7 @@ function renderDirectorReadiness() {
   el.replaceChildren();
   const l1 = document.createElement("span");
   l1.className = "director-readiness-line";
-  l1.textContent = `全本导演方案：${bookLabel}（已理解 ${scanned}/${total} · 已规划 ${planned}/${total} · 已出图 ${done}/${total}）`;
+  l1.textContent = `全书理解：${bookLabel} · 已规划 ${planned}/${total} · 已出图 ${done}/${total}`;
   const l2 = document.createElement("span");
   l2.className = "director-readiness-line";
   l2.textContent = pageLine;
@@ -941,7 +944,10 @@ function wireEvents() {
 
   $("btn-understand").addEventListener("click", () => {
     if (!state.project) return;
-    const rangeIndices = parseRangeSpec($("understand-range").value, state.project.pages.length);
+    const rawRange = $("understand-range").value.trim();
+    const rangeIndices = (!rawRange || rawRange.toLowerCase() === "all")
+      ? []
+      : parseRangeSpec(rawRange, state.project.pages.length);
     triggerJob("/api/jobs/understand", { page_indices: rangeIndices, force: false });
   });
 

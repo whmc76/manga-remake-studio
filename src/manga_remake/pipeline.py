@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import random
 import re
@@ -28,19 +29,24 @@ from .director import (
     resolve_panel_character_anchor_key,
     validate_director_plan,
 )
-from .llm_client import LocalVLMClient
+from .llm_client import LocalVLMClient, VLMContextOverflowError, VLMTruncatedError
 from .memory import (
     NON_STORY_ROLES,
+    UNDERSTANDING_VERSION,
     BookMemory,
     CharacterOverride,
     CharacterProfile,
     PageRole,
+    PageScanNote,
     PanelArtifact,
     PanelAudit,
     PanelDetail,
+    ReduceWindow,
     apply_panel_gender_negatives,
     detect_color_page,
+    merge_reduce_windows,
     sanitize_negative_prompt,
+    validate_understanding,
 )
 from .panels import DetectedPanel, composite_panels_to_page, crop_panel, detect_manga_panels
 from .router import infer_content_rating, is_cloud_refusal_error, resolve_route
@@ -150,6 +156,8 @@ class PageRecord(BaseModel):
     panel_artifacts: dict[int, PanelArtifact] = Field(default_factory=dict)
     panel_audits: dict[int, PanelAudit] = Field(default_factory=dict)
     plan_revision: str = ""
+    plan_memory_revision: str = ""
+    render_memory_revision: str = ""
     color_decisions: dict[str, str] = Field(default_factory=dict)
     characters_present: list[str] = Field(default_factory=list)
     bubbles: list[BubbleItem] = Field(default_factory=list)
@@ -604,21 +612,178 @@ class MangaPipeline:
             raise ValueError("No valid pages selected.")
         return valid
 
+    def _source_fingerprint(self) -> str:
+        """Compute fast deterministic fingerprint across ordered filenames, sizes, and mtimes."""
+        h = hashlib.sha256()
+        for pg in self.manifest.pages:
+            try:
+                st = Path(pg.source_path).stat()
+                sig = f"{pg.index}:{pg.filename}:{st.st_size}:{st.st_mtime_ns}\n"
+            except OSError:
+                sig = f"{pg.index}:{pg.filename}:missing\n"
+            h.update(sig.encode("utf-8"))
+        return h.hexdigest()[:24]
+
+    def _checkpoint_root(self, fingerprint: str) -> Path:
+        return Path(self.manifest.output_dir) / ".understanding" / fingerprint
+
+    def _write_json_atomic(self, path: Path, data: Any) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        with tmp.open("w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+
+    def _read_json_safe(self, path: Path) -> Any | None:
+        if not path.exists():
+            return None
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+
+    async def ensure_whole_book_understood(
+        self,
+        cancel_event: asyncio.Event | None = None,
+        force: bool = False,
+    ) -> BookMemory:
+        """Authoritative gate: ensure whole-book understanding is complete before planning/rendering ANY page."""
+        fp = self._source_fingerprint()
+        bm = self.manifest.book_memory
+        if not force and bm.is_understood(len(self.manifest.pages), fp):
+            return bm
+        return await self.understand_book(page_indices=None, cancel_event=cancel_event, force=force)
+
+    async def _scan_compact_with_split(
+        self,
+        chunk_pages: list[tuple[int, Path, str, bool]],
+        total_pages: int,
+        prev_state: str,
+        max_side: int,
+    ) -> tuple[list[PageScanNote], str]:
+        try:
+            return await self.vlm.scan_pages_compact(
+                chunk_pages=chunk_pages,
+                total_pages=total_pages,
+                prev_chunk_state=prev_state,
+                max_side=max_side,
+            )
+        except (ValueError, VLMTruncatedError, VLMContextOverflowError) as exc:
+            if len(chunk_pages) <= 1:
+                raise
+            mid = len(chunk_pages) // 2
+            self._emit_status(
+                type="warning",
+                stage="understand",
+                message=f"紧凑扫描批次 {[c[0] + 1 for c in chunk_pages]} 自动二分重试：{exc}",
+            )
+            left_notes, prev_state = await self._scan_compact_with_split(
+                chunk_pages[:mid], total_pages, prev_state, max_side
+            )
+            right_notes, prev_state = await self._scan_compact_with_split(
+                chunk_pages[mid:], total_pages, prev_state, max_side
+            )
+            return left_notes + right_notes, prev_state
+
+    async def _scan_deep_with_split(
+        self,
+        chunk_pages: list[tuple[int, Path, str, bool]],
+        total_pages: int,
+        prev_state: str,
+        max_side: int,
+    ) -> tuple[list[PageScanNote], str]:
+        try:
+            return await self.vlm.scan_pages_chunk(
+                chunk_pages=chunk_pages,
+                total_pages=total_pages,
+                prev_chunk_state=prev_state,
+                max_side=max_side,
+            )
+        except (ValueError, VLMTruncatedError, VLMContextOverflowError, RuntimeError) as exc:
+            err_low = str(exc).lower()
+            is_retryable = isinstance(exc, (ValueError, VLMTruncatedError, VLMContextOverflowError)) or (
+                "truncated" in err_low or "finish_reason" in err_low
+            )
+            if len(chunk_pages) <= 1 or not is_retryable:
+                raise
+            mid = len(chunk_pages) // 2
+            self._emit_status(
+                type="warning",
+                stage="understand",
+                message=f"精读批次 {[c[0] + 1 for c in chunk_pages]} 自动二分重试：{exc}",
+            )
+            left_notes, prev_state = await self._scan_deep_with_split(
+                chunk_pages[:mid], total_pages, prev_state, max_side
+            )
+            right_notes, prev_state = await self._scan_deep_with_split(
+                chunk_pages[mid:], total_pages, prev_state, max_side
+            )
+            return left_notes + right_notes, prev_state
+
+    async def _reduce_window_with_split(
+        self,
+        notes_by_idx: dict[int, PageScanNote],
+        core_start: int,
+        core_end: int,
+        overlap: int,
+        total_pages: int,
+        boundary_context: str,
+        manual_notes: str,
+    ) -> list[ReduceWindow]:
+        win_start = max(0, core_start - overlap)
+        win_end = min(total_pages - 1, core_end + overlap)
+        win_notes = [notes_by_idx[i] for i in range(win_start, win_end + 1) if i in notes_by_idx]
+        try:
+            rw = await self.vlm.reduce_memory_window(
+                win_notes,
+                core_start=core_start,
+                core_end=core_end,
+                boundary_context=boundary_context,
+                manual_notes=manual_notes,
+                target_languages=["zh-CN", "en"],
+            )
+            return [rw]
+        except (VLMTruncatedError, VLMContextOverflowError, ValueError) as exc:
+            if core_end <= core_start:
+                raise
+            mid = (core_start + core_end) // 2
+            self._emit_status(
+                type="warning",
+                stage="understand",
+                message=f"Reduce 窗口 [{core_start + 1}-{core_end + 1}] 自动二分重试：{exc}",
+            )
+            left = await self._reduce_window_with_split(
+                notes_by_idx, core_start, mid, overlap, total_pages, boundary_context, manual_notes
+            )
+            tail = left[-1].tail_summary if left else boundary_context
+            right = await self._reduce_window_with_split(
+                notes_by_idx, mid + 1, core_end, overlap, total_pages, tail, manual_notes
+            )
+            return left + right
+
     async def understand_book(
         self,
         page_indices: list[int] | None = None,
         cancel_event: asyncio.Event | None = None,
         force: bool = False,
     ) -> BookMemory:
-        """Map-Reduce whole-book understanding with color-page discovery, chunked scanning, and checkpoints."""
+        """Scalable whole-book understanding: compact Map -> risk/color Deep Scan -> bounded windowed Reduce."""
         total_pages = len(self.manifest.pages)
+        is_whole_book = page_indices is None
         targets = (
-            self._validate_indices(page_indices)
-            if page_indices
-            else list(range(total_pages))
+            list(range(total_pages))
+            if is_whole_book
+            else self._validate_indices(page_indices)
         )
+        fp = self._source_fingerprint()
+        cp_root = self._checkpoint_root(fp)
+        map_dir = cp_root / "map"
+        deep_dir = cp_root / "deep"
+        reduce_dir = cp_root / "reduce"
 
-        # Detect all official full-color pages across the book so monochrome chapters inherit real palettes.
+        # Stage A: Discover all full-color pages across the book.
         color_pages: list[int] = []
         for pg in self.manifest.pages:
             try:
@@ -630,9 +795,8 @@ class MangaPipeline:
         color_set = set(color_pages)
         self.manifest.book_memory.color_reference_pages = color_pages
 
-        # When scanning a subset of pages, automatically pull in up to 4 unscanned color reference pages
-        # (prioritizing leading covers/frontispieces + color pages inside/adjacent to the target range).
-        if page_indices and color_pages:
+        # When explicitly scanning a subset (legacy/diagnostic), pull in up to 4 unscanned color refs.
+        if not is_whole_book and color_pages:
             existing_scanned_now = set(self.manifest.book_memory.scanned_pages)
             leading = [i for i in color_pages if i < 2]
             t_min, t_max = min(targets), max(targets)
@@ -640,13 +804,10 @@ class MangaPipeline:
                 (i for i in color_pages if i not in leading),
                 key=lambda i: 0 if (t_min <= i <= t_max) else min(abs(i - t_min), abs(i - t_max)),
             )
-            extra_candidates = leading + nearby
             target_set = set(targets)
             added: list[int] = []
-            for cp in extra_candidates:
-                if cp in target_set:
-                    continue
-                if cp in existing_scanned_now and not force:
+            for cp in leading + nearby:
+                if cp in target_set or (cp in existing_scanned_now and not force):
                     continue
                 added.append(cp)
                 if len(added) >= 4:
@@ -661,87 +822,232 @@ class MangaPipeline:
                     message=f"自动发现并纳入彩页配色参考：{[i + 1 for i in added]}（全书共 {len(color_pages)} 张彩页）",
                 )
 
-        existing_scanned = set(self.manifest.book_memory.scanned_pages)
-        to_scan = targets if force else [i for i in targets if i not in existing_scanned]
+        # Load any persisted per-page checkpoints matching this source fingerprint.
+        if not force:
+            restored_notes: list[PageScanNote] = []
+            for d in (map_dir, deep_dir):
+                if not d.exists():
+                    continue
+                for jf in sorted(d.glob("*.json")):
+                    obj = self._read_json_safe(jf)
+                    if isinstance(obj, dict):
+                        try:
+                            restored_notes.append(PageScanNote.model_validate(obj))
+                        except Exception:
+                            continue
+            if restored_notes:
+                self.manifest.book_memory.upsert_page_notes(restored_notes)
 
-        chunk_size = max(1, self.config.understand_chunk_size)
+        notes_by_idx: dict[int, PageScanNote] = {
+            n.page_index: n for n in self.manifest.book_memory.page_notes
+        }
+
+        def _commit_notes(new_notes: list[PageScanNote], target_dir: Path) -> None:
+            for n in new_notes:
+                self._write_json_atomic(target_dir / f"{n.page_index:06d}.json", n.model_dump())
+                notes_by_idx[n.page_index] = n
+                pg = self.manifest.pages[n.page_index]
+                pg.page_role = n.page_role
+                pg.page_type = n.page_role
+            self.manifest.book_memory.upsert_page_notes(new_notes)
+            self.manifest.save()
+
+        # Stage B: Fast Compact Map on unscanned monochrome pages.
         prev_state = ""
+        if is_whole_book:
+            compact_todo = [
+                i
+                for i in targets
+                if i not in color_set and (force or i not in notes_by_idx)
+            ]
+            compact_chunk = max(1, int(self.config.understand_compact_chunk_size))
+            if compact_todo:
+                total_c = (len(compact_todo) + compact_chunk - 1) // compact_chunk
+                for c_idx in range(total_c):
+                    if cancel_event and cancel_event.is_set():
+                        raise asyncio.CancelledError("Book understanding cancelled.")
+                    batch = compact_todo[c_idx * compact_chunk : (c_idx + 1) * compact_chunk]
+                    chunk_pages = [
+                        (i, Path(self.manifest.pages[i].source_path), self.manifest.pages[i].filename, False)
+                        for i in batch
+                    ]
+                    self._emit_status(
+                        type="stage",
+                        stage="understand",
+                        phase="compact_map",
+                        scanned=len(notes_by_idx),
+                        total_pages=total_pages,
+                        current=c_idx + 1,
+                        total=total_c,
+                        complete=False,
+                        message=f"全书紧凑扫描 {c_idx + 1}/{total_c}（页 {batch[0] + 1}-{batch[-1] + 1}，已存 {len(notes_by_idx)}/{total_pages}）...",
+                    )
+                    notes, prev_state = await self._scan_compact_with_split(
+                        chunk_pages,
+                        total_pages=total_pages,
+                        prev_state=prev_state,
+                        max_side=self.config.understand_compact_max_side,
+                    )
+                    _commit_notes(notes, map_dir)
 
-        if to_scan:
-            total_chunks = (len(to_scan) + chunk_size - 1) // chunk_size
-            for c_idx in range(total_chunks):
+            # Stage C: Targeted Deep Scan for color pages, covers/titles, transitions, identity/gender risks.
+            risk_flags = {"identity", "gender", "boundary", "transition", "palette"}
+            deep_todo = [
+                i
+                for i in targets
+                if (
+                    i in color_set
+                    or (
+                        i in notes_by_idx
+                        and (
+                            notes_by_idx[i].page_role in ("cover", "frontispiece", "chapter_title")
+                            or notes_by_idx[i].is_scene_transition
+                            or bool(set(notes_by_idx[i].review_flags) & risk_flags)
+                        )
+                    )
+                )
+                and (force or i not in notes_by_idx or notes_by_idx[i].scan_level != "deep")
+            ]
+            # Wait: skip re-deep-scanning legacy notes that already passed full scan unless force or color page.
+            if not force:
+                deep_todo = [
+                    i
+                    for i in deep_todo
+                    if i not in notes_by_idx
+                    or notes_by_idx[i].scan_level == "compact"
+                    or (i in color_set and notes_by_idx[i].scan_level != "deep")
+                ]
+        else:
+            deep_todo = targets if force else [i for i in targets if i not in notes_by_idx]
+
+        deep_chunk = max(1, int(self.config.understand_chunk_size))
+        if deep_todo:
+            total_d = (len(deep_todo) + deep_chunk - 1) // deep_chunk
+            for d_idx in range(total_d):
                 if cancel_event and cancel_event.is_set():
                     raise asyncio.CancelledError("Book understanding cancelled.")
-                batch = to_scan[c_idx * chunk_size : (c_idx + 1) * chunk_size]
+                batch = deep_todo[d_idx * deep_chunk : (d_idx + 1) * deep_chunk]
                 chunk_pages = [
-                    (
-                        i,
-                        Path(self.manifest.pages[i].source_path),
-                        self.manifest.pages[i].filename,
-                        i in color_set,
-                    )
+                    (i, Path(self.manifest.pages[i].source_path), self.manifest.pages[i].filename, i in color_set)
                     for i in batch
                 ]
                 self._emit_status(
                     type="stage",
                     stage="understand",
-                    current=c_idx + 1,
-                    total=total_chunks,
-                    message=f"全片理解 Map 扫描批次 {c_idx + 1}/{total_chunks}（页 {batch[0] + 1}-{batch[-1] + 1}）...",
+                    phase="deep_map",
+                    scanned=len(notes_by_idx),
+                    total_pages=total_pages,
+                    current=d_idx + 1,
+                    total=total_d,
+                    complete=False,
+                    message=f"重点精读扫描 {d_idx + 1}/{total_d}（页 {batch[0] + 1}-{batch[-1] + 1}）...",
                 )
-                try:
-                    notes, prev_state = await self.vlm.scan_pages_chunk(
-                        chunk_pages=chunk_pages,
-                        total_pages=total_pages,
-                        prev_chunk_state=prev_state,
-                        max_side=self.config.understand_max_side,
-                    )
-                except ValueError as batch_exc:
-                    if len(chunk_pages) <= 1:
-                        raise
-                    self._emit_status(
-                        type="warning",
-                        stage="understand",
-                        message=f"批次 {[i + 1 for i in batch]} 返回页码异常，自动逐页重试：{batch_exc}",
-                    )
-                    notes = []
-                    for single_item in chunk_pages:
-                        single_notes, prev_state = await self.vlm.scan_pages_chunk(
-                            chunk_pages=[single_item],
-                            total_pages=total_pages,
-                            prev_chunk_state=prev_state,
-                            max_side=self.config.understand_max_side,
-                        )
-                        notes.extend(single_notes)
-                self.manifest.book_memory.upsert_page_notes(notes)
-                for n in notes:
-                    pg = self.manifest.pages[n.page_index]
-                    pg.page_role = n.page_role
-                    pg.page_type = n.page_role
-                self.manifest.save()
-        else:
+                notes, prev_state = await self._scan_deep_with_split(
+                    chunk_pages,
+                    total_pages=total_pages,
+                    prev_state=prev_state,
+                    max_side=self.config.understand_max_side,
+                )
+                _commit_notes(notes, deep_dir)
+        elif not is_whole_book:
             self._emit_status(
                 type="stage",
                 stage="understand",
                 current=1,
                 total=1,
-                message="复用已缓存的分页扫描笔记，直接执行 Reduce 汇总...",
+                message="复用已缓存的分页扫描笔记，直接执行归纳汇总...",
             )
 
-        self._emit_status(
-            type="stage",
-            stage="understand",
-            current=1,
-            total=1,
-            message="正在执行 Reduce 汇总：生成章节隔离的 BookMemory、官方彩页配色与多语言术语表...",
-        )
-        all_notes = self.manifest.book_memory.page_notes
+        # Stage D: Bounded Windowed Reduce (O(N) bounded context — safe for 128 to 2000+ pages).
+        manual_notes = self.manifest.book_memory.manual_notes
         prev_overrides = list(self.manifest.book_memory.character_overrides)
-        memory = await self.vlm.synthesize_book_memory(
-            page_notes=all_notes,
-            manual_notes=self.manifest.book_memory.manual_notes,
-            target_languages=["zh-CN", "en"],
-        )
+        win_size = max(1, int(self.config.understand_reduce_window))
+        overlap = max(0, int(self.config.understand_reduce_overlap))
+        active_indices = sorted(notes_by_idx) if is_whole_book else sorted(i for i in targets if i in notes_by_idx)
+
+        if is_whole_book and total_pages > win_size:
+            ranges = [
+                (s, min(total_pages - 1, s + win_size - 1))
+                for s in range(0, total_pages, win_size)
+            ]
+            windows: list[ReduceWindow] = []
+            tail_ctx = ""
+            for w_pos, (cs, ce) in enumerate(ranges, start=1):
+                if cancel_event and cancel_event.is_set():
+                    raise asyncio.CancelledError("Book understanding cancelled.")
+                win_start = max(0, cs - overlap)
+                win_end = min(total_pages - 1, ce + overlap)
+                hash_payload = {
+                    "v": UNDERSTANDING_VERSION,
+                    "cs": cs,
+                    "ce": ce,
+                    "manual": manual_notes,
+                    "notes": [notes_by_idx[i].model_dump() for i in range(win_start, win_end + 1) if i in notes_by_idx],
+                }
+                w_hash = hashlib.sha256(
+                    json.dumps(hash_payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+                ).hexdigest()[:16]
+                cp_file = reduce_dir / f"w_{cs:06d}_{ce:06d}.json"
+                cached_obj = None if force else self._read_json_safe(cp_file)
+                if isinstance(cached_obj, dict) and cached_obj.get("input_hash") == w_hash:
+                    try:
+                        rw = ReduceWindow.model_validate(cached_obj)
+                        windows.append(rw)
+                        tail_ctx = rw.tail_summary or tail_ctx
+                        continue
+                    except Exception:
+                        pass
+
+                self._emit_status(
+                    type="stage",
+                    stage="understand",
+                    phase="reduce",
+                    scanned=len(notes_by_idx),
+                    total_pages=total_pages,
+                    current=w_pos,
+                    total=len(ranges),
+                    complete=False,
+                    message=f"分层窗口归纳 {w_pos}/{len(ranges)}（核心页 {cs + 1}-{ce + 1}）...",
+                )
+                sub_wins = await self._reduce_window_with_split(
+                    notes_by_idx,
+                    cs,
+                    ce,
+                    overlap,
+                    total_pages,
+                    tail_ctx,
+                    manual_notes,
+                )
+                for sw in sub_wins:
+                    sw.input_hash = w_hash
+                if len(sub_wins) == 1:
+                    self._write_json_atomic(cp_file, sub_wins[0].model_dump())
+                windows.extend(sub_wins)
+                tail_ctx = sub_wins[-1].tail_summary or tail_ctx
+
+            all_notes = [notes_by_idx[i] for i in sorted(notes_by_idx)]
+            memory = merge_reduce_windows(windows, all_notes, manual_notes=manual_notes)
+        else:
+            self._emit_status(
+                type="stage",
+                stage="understand",
+                phase="reduce",
+                scanned=len(notes_by_idx),
+                total_pages=total_pages,
+                current=1,
+                total=1,
+                complete=False,
+                message="正在执行 Reduce 汇总：生成章节隔离的 BookMemory、官方彩页配色与多语言术语表...",
+            )
+            synth_notes = [notes_by_idx[i] for i in active_indices] if not is_whole_book else [notes_by_idx[i] for i in sorted(notes_by_idx)]
+            memory = await self.vlm.synthesize_book_memory(
+                page_notes=synth_notes,
+                manual_notes=manual_notes,
+                target_languages=["zh-CN", "en"],
+            )
+            memory.deep_scanned_pages = [n.page_index for n in memory.page_notes if n.scan_level == "deep"]
+
+        # Stage E: Re-apply locked overrides, validate, stamp revision, and publish atomically.
         memory.character_overrides = prev_overrides
         unresolved_ov = memory.apply_overrides()
         if unresolved_ov:
@@ -762,6 +1068,21 @@ class MangaPipeline:
             page_notes_text=notes_blob,
             has_scanned_content=bool(memory.page_notes),
         )
+        memory.understanding_version = UNDERSTANDING_VERSION
+        memory.source_fingerprint = fp
+        if is_whole_book:
+            val_errors = validate_understanding(memory, total_pages)
+            if val_errors:
+                raise RuntimeError("Whole-book understanding validation failed: " + "; ".join(val_errors))
+            memory.understanding_complete = True
+        else:
+            memory.understanding_complete = (
+                len(set(n.page_index for n in memory.page_notes)) == total_pages
+                and validate_understanding(memory, total_pages) == []
+            )
+        memory.understanding_revision = hashlib.sha256(
+            f"{fp}:{UNDERSTANDING_VERSION}:{len(memory.chapters)}:{len(memory.characters)}:{manual_notes}".encode("utf-8")
+        ).hexdigest()[:16]
         self.manifest.book_memory = memory
 
         # Propagate authoritative page_role and chapter_id to PageRecords.
@@ -780,8 +1101,10 @@ class MangaPipeline:
         self._emit_status(
             type="memory_ready",
             book_memory=memory.model_dump(),
+            complete=memory.understanding_complete,
             message=(
-                f"全片理解完成：{len(memory.chapters)} 个篇章，"
+                f"{'全书理解完成' if memory.understanding_complete else '局部理解完成'}："
+                f"{len(memory.chapters)} 个篇章，"
                 f"{len(memory.scenes)} 个场景，"
                 f"{len(memory.characters)} 位角色，"
                 f"{len(memory.glossary)} 条术语。"
@@ -822,6 +1145,7 @@ class MangaPipeline:
         page.characters_present = plan.characters_present
         page.edit_prompt = plan.edit_prompt
         page.negative_prompt = plan.negative_prompt
+        page.plan_memory_revision = self.manifest.book_memory.understanding_revision
         page.status = (
             "done"
             if page.active_output_for(
@@ -844,17 +1168,7 @@ class MangaPipeline:
             if page_indices
             else list(range(len(self.manifest.pages)))
         )
-        existing_scanned = set(self.manifest.book_memory.scanned_pages)
-        missing_scan = [i for i in targets if i not in existing_scanned]
-        if force or missing_scan or not self.manifest.book_memory.chapters:
-            self._emit_status(
-                type="stage",
-                stage="plan_book",
-                current=0,
-                total=len(targets),
-                message=f"全片导演方案：正在理解 {len(targets)} 页上下文与彩页配色...",
-            )
-            await self.understand_book(targets, cancel_event=cancel_event, force=force)
+        await self.ensure_whole_book_understood(cancel_event=cancel_event, force=False)
 
         self._emit_status(
             type="stage",
@@ -913,14 +1227,15 @@ class MangaPipeline:
         indices = self._validate_indices(page_indices)
         style = get_style(self.manifest.style_preset)
 
-        if auto_understand and not self.manifest.book_memory.chapters:
-            ctx_targets = context_indices if context_indices else indices
-            await self.understand_book(ctx_targets, cancel_event=cancel_event, force=False)
+        if auto_understand:
+            await self.ensure_whole_book_understood(cancel_event=cancel_event, force=False)
 
+        cur_rev = self.manifest.book_memory.understanding_revision
         to_plan: list[int] = []
         for pos, idx in enumerate(indices, start=1):
             page = self.manifest.pages[idx]
-            if page.edit_prompt and not force:
+            stale_plan = bool(cur_rev and page.plan_memory_revision and page.plan_memory_revision != cur_rev)
+            if page.edit_prompt and not force and not stale_plan:
                 self._emit_status(
                     type="page_skipped",
                     stage="analyze",
@@ -2008,6 +2323,7 @@ class MangaPipeline:
                                 self.retypeset_page(idx, target_language=lang)
 
                     page.status = "done"
+                    page.render_memory_revision = self.manifest.book_memory.understanding_revision
                     page.elapsed_comfy_s = round(time.monotonic() - t0, 2)
                     self.manifest.save()
                     self._emit_status(
@@ -2438,11 +2754,7 @@ class MangaPipeline:
         extra_guidance: str = "",
     ) -> None:
         if auto_understand:
-            ctx_targets = context_indices if context_indices else page_indices
-            existing = set(self.manifest.book_memory.scanned_pages)
-            missing = [i for i in ctx_targets if i not in existing]
-            if missing or not self.manifest.book_memory.chapters:
-                await self.understand_book(ctx_targets, cancel_event=cancel_event, force=False)
+            await self.ensure_whole_book_understood(cancel_event=cancel_event, force=False)
 
         await self.analyze_pages(
             page_indices,

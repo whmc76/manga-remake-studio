@@ -147,7 +147,7 @@ class ContextManager:
                         ),
                     },
                 ],
-                max_tokens=500,
+                max_tokens=1536,
                 temperature=0.1,
             )
             summary_text = str(resp.get("summary", "")).strip()

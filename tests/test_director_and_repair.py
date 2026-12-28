@@ -696,20 +696,27 @@ def test_composite_original_bubbles_from_source_preserves_crisp_text_at_exact_co
 @pytest.mark.asyncio
 async def test_plan_pages_batch_and_plan_whole_book_skips_same_lang_vlm_ocr(tmp_path: Path) -> None:
     from manga_remake.llm_client import PagePlan
-    from manga_remake.memory import ChapterRecord
+    from manga_remake.memory import UNDERSTANDING_VERSION, ChapterRecord, PageScanNote
 
     manga = tmp_path / "manga [中国翻訳]"
     out = tmp_path / "out"
     _make_two_panel_manga(manga / "001.jpg")
     _make_two_panel_manga(manga / "002.jpg")
     manifest = open_or_create_project(manga, out)
+    pipe = MangaPipeline(AppConfig(output_root=str(out)), manifest)
     manifest.book_memory.chapters = [ChapterRecord(chapter_id="ch1", title="Story", start_page=0, end_page=1)]
+    manifest.book_memory.page_notes = [
+        PageScanNote(page_index=0, page_role="story", scan_level="deep"),
+        PageScanNote(page_index=1, page_role="story", scan_level="deep"),
+    ]
     manifest.book_memory.scanned_pages = [0, 1]
     manifest.book_memory.source_language = "zh-TW"
+    manifest.book_memory.understanding_complete = True
+    manifest.book_memory.understanding_version = UNDERSTANDING_VERSION
+    manifest.book_memory.source_fingerprint = pipe._source_fingerprint()
+    manifest.book_memory.understanding_revision = "rev_test_1"
     manifest.target_language = "zh-CN"
     manifest.save()
-
-    pipe = MangaPipeline(AppConfig(output_root=str(out)), manifest)
 
     def _fake_plan(idx: int) -> PagePlan:
         return PagePlan(
@@ -858,3 +865,385 @@ def test_composite_original_bubbles_rejects_halftone_face_region(tmp_path: Path)
     # Real pure-white speech bubble MUST be pasted cleanly!
     assert res.getpixel((380, 520))[0] > 240
     assert res.getpixel((410, 464))[0] < 30
+
+
+@pytest.mark.asyncio
+async def test_chat_json_auto_retries_with_expanded_max_tokens_on_truncation() -> None:
+    seen_max_tokens: list[int] = []
+
+    class FakeResp:
+        def __init__(self, finish_reason: str, content: str) -> None:
+            self.status_code = 200
+            self.text = ""
+            self._data = {"choices": [{"finish_reason": finish_reason, "message": {"content": content}}]}
+
+        def json(self):
+            return self._data
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url: str, headers=None, json=None):
+            seen_max_tokens.append(int(json["max_tokens"]))
+            if len(seen_max_tokens) == 1:
+                return FakeResp("length", '{"partial":')
+            return FakeResp("stop", '{"ok": true}')
+
+    vlm = LocalVLMClient(base_url="http://127.0.0.1:30500/v1", model="ggg/qwen3.8:27b")
+    with patch.object(vlm, "_resolve_endpoint", new_callable=AsyncMock, return_value=("http://127.0.0.1:30500/v1", "ggg/qwen3.8:27b")), \
+         patch("manga_remake.llm_client.httpx.AsyncClient", FakeClient):
+        result = await vlm.chat_json([{"role": "user", "content": "hi"}], max_tokens=2200)
+
+    assert result == {"ok": True}
+    assert seen_max_tokens == [2200, 6144]
+
+
+@pytest.mark.asyncio
+async def test_understand_book_falls_back_to_single_page_on_truncation(tmp_path: Path) -> None:
+    from manga_remake.memory import PageScanNote
+
+    manga = tmp_path / "manga"
+    out = tmp_path / "out"
+    _make_two_panel_manga(manga / "001.jpg")
+    _make_two_panel_manga(manga / "002.jpg")
+    manifest = open_or_create_project(manga, out)
+    pipe = MangaPipeline(AppConfig(output_root=str(out), understand_chunk_size=2), manifest)
+
+    calls: list[list[int]] = []
+
+    async def fake_scan(chunk_pages, total_pages, prev_chunk_state="", max_side=768):
+        idxs = [int(c[0]) for c in chunk_pages]
+        calls.append(idxs)
+        if len(idxs) > 1:
+            raise RuntimeError("LLM JSON response truncated at max_tokens=6144 (finish_reason='length').")
+        return [PageScanNote(page_index=idxs[0], page_role="story", beat_summary=f"p{idxs[0]}")], "state"
+
+    with patch.object(pipe.vlm, "scan_pages_chunk", side_effect=fake_scan), \
+         patch.object(pipe.vlm, "synthesize_book_memory", new_callable=AsyncMock, return_value=BookMemory(book_title="T")) as mock_synth:
+        await pipe.understand_book([0, 1], force=True)
+
+    assert calls == [[0, 1], [0], [1]]
+    assert [n.page_index for n in mock_synth.call_args.kwargs["page_notes"]] == [0, 1]
+
+
+@pytest.mark.asyncio
+async def test_preferred_uncensored_model_selection() -> None:
+    class FakeResp:
+        def __init__(self, models: list[str]) -> None:
+            self.status_code = 200
+            self._data = {"data": [{"id": m} for m in models]}
+
+        def json(self):
+            return self._data
+
+    for model_list, expected in [
+        (["ggg/qwen3.8:27b", "qwen4-35b-heretic-v3"], "qwen4-35b-heretic-v3"),
+        (["ggg/qwen3.8:27b", "huihui_ai/Qwen3.8-abliterated:27b"], "huihui_ai/Qwen3.8-abliterated:27b"),
+    ]:
+        class FakeClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def get(self, url, headers=None):
+                return FakeResp(model_list)
+
+        with patch("manga_remake.llm_client.httpx.AsyncClient", FakeClient):
+            info = await LocalVLMClient(base_url="http://127.0.0.1:30500/v1").probe()
+        assert info["ok"] is True
+        assert info["active_model"] == expected
+        assert info["is_uncensored"] is True
+
+
+@pytest.mark.asyncio
+async def test_first_single_page_understands_entire_book_and_renders_only_selected(tmp_path: Path) -> None:
+    from manga_remake.llm_client import PagePlan
+    from manga_remake.memory import ChapterRecord, PageScanNote
+
+    manga = tmp_path / "book"
+    out = tmp_path / "out"
+    for i in range(4):
+        _make_two_panel_manga(manga / f"{i:03d}.jpg")
+    manifest = open_or_create_project(manga, out)
+    pipe = MangaPipeline(AppConfig(output_root=str(out), understand_compact_chunk_size=6), manifest)
+
+    compact_seen: list[list[int]] = []
+
+    async def fake_compact(chunk_pages, total_pages, prev_chunk_state="", max_side=768):
+        idxs = [int(c[0]) for c in chunk_pages]
+        compact_seen.append(idxs)
+        return [
+            PageScanNote(page_index=i, page_role="story", scan_level="compact", beat_summary=f"p{i}")
+            for i in idxs
+        ], "st"
+
+    def _fake_bm(page_notes, manual_notes="", target_languages=None):
+        return BookMemory(
+            book_title="FullBook",
+            scanned_pages=[n.page_index for n in page_notes],
+            page_notes=list(page_notes),
+            chapters=[ChapterRecord(chapter_id="ch1", title="Story", start_page=0, end_page=3)],
+        )
+
+    plan_calls: list[int] = []
+
+    async def fake_plan(page_path, page_index, **kwargs):
+        plan_calls.append(page_index)
+        return PagePlan(page_role="story", chapter_id="ch1", edit_prompt=f"Render {page_index}")
+
+    with patch.object(pipe.vlm, "scan_pages_compact", side_effect=fake_compact), \
+         patch.object(pipe.vlm, "synthesize_book_memory", side_effect=_fake_bm), \
+         patch.object(pipe.vlm, "plan_page_edit", side_effect=fake_plan), \
+         patch.object(pipe, "translate_pages", new_callable=AsyncMock), \
+         patch.object(pipe, "render_pages", new_callable=AsyncMock) as mock_render:
+        await pipe.auto_convert([2], auto_understand=True)
+
+    # First run with 1 selected page MUST understand ALL 4 pages, but plan/render ONLY page 2!
+    assert compact_seen == [[0, 1, 2, 3]]
+    assert manifest.book_memory.understanding_complete is True
+    assert plan_calls == [2]
+    mock_render.assert_called_once()
+    assert mock_render.call_args.args[0] == [2]
+
+    # Second run reuses complete memory with ZERO understanding VLM calls!
+    with patch.object(pipe.vlm, "scan_pages_compact", new_callable=AsyncMock) as mock_c2, \
+         patch.object(pipe.vlm, "synthesize_book_memory", new_callable=AsyncMock) as mock_s2, \
+         patch.object(pipe.vlm, "plan_page_edit", side_effect=fake_plan), \
+         patch.object(pipe, "translate_pages", new_callable=AsyncMock), \
+         patch.object(pipe, "render_pages", new_callable=AsyncMock):
+        await pipe.auto_convert([1], auto_understand=True)
+    assert mock_c2.call_count == 0
+    assert mock_s2.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_partial_v3_memory_cannot_bypass_whole_book_gate(tmp_path: Path) -> None:
+    from manga_remake.memory import ChapterRecord, PageScanNote
+
+    manga = tmp_path / "book"
+    out = tmp_path / "out"
+    for i in range(4):
+        _make_two_panel_manga(manga / f"{i:03d}.jpg")
+    manifest = open_or_create_project(manga, out)
+    # Simulate legacy partial v3 memory (only page 0 scanned, chapters already non-empty, understanding_complete=False).
+    manifest.book_memory.chapters = [ChapterRecord(chapter_id="ch1", title="Partial", start_page=0, end_page=0)]
+    manifest.book_memory.page_notes = [PageScanNote(page_index=0, page_role="story", scan_level="deep")]
+    manifest.book_memory.scanned_pages = [0]
+    manifest.save()
+
+    pipe = MangaPipeline(AppConfig(output_root=str(out), understand_compact_chunk_size=6), manifest)
+    scanned: list[int] = []
+
+    async def fake_compact(chunk_pages, total_pages, prev_chunk_state="", max_side=768):
+        idxs = [int(c[0]) for c in chunk_pages]
+        scanned.extend(idxs)
+        return [PageScanNote(page_index=i, page_role="story", scan_level="compact") for i in idxs], "s"
+
+    with patch.object(pipe.vlm, "scan_pages_compact", side_effect=fake_compact), \
+         patch.object(
+             pipe.vlm,
+             "synthesize_book_memory",
+             side_effect=lambda page_notes, **kw: BookMemory(
+                 book_title="Full",
+                 scanned_pages=[n.page_index for n in page_notes],
+                 page_notes=list(page_notes),
+                 chapters=[ChapterRecord(chapter_id="ch1", title="Full", start_page=0, end_page=3)],
+             ),
+         ):
+        bm = await pipe.ensure_whole_book_understood()
+
+    # Partial memory MUST trigger scanning missing pages [1, 2, 3] (reusing page 0).
+    assert scanned == [1, 2, 3]
+    assert bm.understanding_complete is True
+    assert bm.scanned_pages == [0, 1, 2, 3]
+
+
+@pytest.mark.asyncio
+async def test_windowed_reduce_handles_200_page_book_with_bounded_windows_and_anthology_isolation(tmp_path: Path) -> None:
+    from manga_remake.memory import ChapterRecord, CharacterProfile, GlossaryEntry, PageScanNote, ReduceWindow, SceneRecord
+
+    manga = tmp_path / "anthology_200"
+    out = tmp_path / "out"
+    for i in range(200):
+        # Create minimal valid fast JPEGs
+        p = manga / f"{i:03d}.jpg"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("L", (40, 60), 180).save(p, format="JPEG")
+    manifest = open_or_create_project(manga, out)
+    # Pre-seed notes across 200 pages: ch1 (Cracked Crystal: 0-99), cover break at 100, ch2 (奔ル女: 101-199).
+    notes: list[PageScanNote] = []
+    for i in range(200):
+        if i == 100:
+            notes.append(PageScanNote(page_index=i, page_role="cover", scan_level="deep", chapter_hint="奔ル女"))
+        elif i == 2:
+            notes.append(
+                PageScanNote(
+                    page_index=i,
+                    page_role="story",
+                    scan_level="deep",
+                    chapter_hint="Cracked Crystal",
+                    is_scene_transition=True,
+                    scene_segments=["outdoor_beach", "indoor_office"],
+                )
+            )
+        elif i < 100:
+            notes.append(PageScanNote(page_index=i, page_role="story", scan_level="compact", chapter_hint="Cracked Crystal"))
+        else:
+            notes.append(PageScanNote(page_index=i, page_role="story", scan_level="compact", chapter_hint="奔ル女"))
+    manifest.book_memory.upsert_page_notes(notes)
+    manifest.save()
+
+    pipe = MangaPipeline(
+        AppConfig(output_root=str(out), understand_reduce_window=12, understand_reduce_overlap=2),
+        manifest,
+    )
+    max_window_len = 0
+    reduce_calls = 0
+
+    async def fake_reduce(page_notes, *, core_start, core_end, boundary_context="", manual_notes="", target_languages=None):
+        nonlocal max_window_len, reduce_calls
+        reduce_calls += 1
+        max_window_len = max(max_window_len, len(page_notes))
+        assert len(page_notes) <= 12 + 2 * 2  # Strictly bounded!
+        wid = f"w_{core_start}_{core_end}"
+        chapters = []
+        scenes = []
+        chars = []
+        glossary = []
+        if core_start <= 99:
+            c_end = min(core_end, 99)
+            chapters.append(ChapterRecord(chapter_id="c_a", title="Cracked Crystal", start_page=core_start, end_page=c_end))
+            chars.append(
+                CharacterProfile(
+                    char_id="akira_kase",
+                    canonical_name="加濑晶 / Akira Kase",
+                    chapter_ids=["c_a"],
+                    gender_and_pronouns="female",
+                    gender_status="confirmed",
+                    life_stage="high_school_student",
+                )
+            )
+            glossary.append(GlossaryEntry(source_term="西澤高", chapter_ids=["c_a"], translations={"zh-CN": "西泽高"}))
+            if core_start <= 2 <= c_end:
+                scenes.append(SceneRecord(scene_id="s_beach", chapter_id="c_a", start_page=2, end_page=2, location="outdoor beach", indoor_or_outdoor="outdoor"))
+                scenes.append(SceneRecord(scene_id="s_office", chapter_id="c_a", start_page=2, end_page=2, location="indoor office", indoor_or_outdoor="indoor"))
+        if core_end >= 101:
+            c_start = max(core_start, 101)
+            chapters.append(ChapterRecord(chapter_id="c_b", title="奔ル女", start_page=c_start, end_page=core_end))
+            chars.append(
+                CharacterProfile(
+                    char_id="track_115",
+                    canonical_name="Track Rival #115",
+                    chapter_ids=["c_b"],
+                    gender_and_pronouns="female",
+                    gender_status="confirmed",
+                )
+            )
+        return ReduceWindow(
+            window_id=wid,
+            core_start=core_start,
+            core_end=core_end,
+            chapters=chapters,
+            scenes=scenes,
+            characters=chars,
+            glossary=glossary,
+            tail_summary="ok",
+        )
+
+    with patch.object(pipe.vlm, "reduce_memory_window", side_effect=fake_reduce), \
+         patch.object(pipe.vlm, "synthesize_book_memory", new_callable=AsyncMock) as mock_full_dump:
+        bm = await pipe.ensure_whole_book_understood()
+
+    # ZERO calls to full-dump synthesize_book_memory!
+    assert mock_full_dump.call_count == 0
+    assert reduce_calls == 17  # ceil(200 / 12) = 17 bounded windows
+    assert max_window_len <= 16
+    assert bm.understanding_complete is True
+    assert bm.is_anthology is True
+    assert len(bm.chapters) == 2
+    assert bm.chapters[0].title == "Cracked Crystal" and bm.chapters[0].end_page == 99
+    assert bm.chapters[1].title == "奔ル女" and bm.chapters[1].start_page == 101
+    # Strict anthology isolation + Akira age preserved + dual scene on page 2 preserved!
+    ch1_chars = {c.char_id for c in bm.characters_for_chapter(bm.chapters[0].chapter_id)}
+    ch2_chars = {c.char_id for c in bm.characters_for_chapter(bm.chapters[1].chapter_id)}
+    assert "akira_kase" in ch1_chars and "track_115" not in ch1_chars
+    assert "track_115" in ch2_chars and "akira_kase" not in ch2_chars
+    assert bm.character_by_id("akira_kase").life_stage == "high_school_student"
+    p2_envs = {s.indoor_or_outdoor for s in bm.scenes_for_page(2)}
+    assert p2_envs == {"outdoor", "indoor"}
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_resume_skips_completed_map_and_reduce_windows(tmp_path: Path) -> None:
+    from manga_remake.memory import ChapterRecord, PageScanNote, ReduceWindow
+
+    manga = tmp_path / "resume_book"
+    out = tmp_path / "out"
+    for i in range(16):
+        p = manga / f"{i:03d}.jpg"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("L", (40, 60), 180).save(p, format="JPEG")
+    manifest = open_or_create_project(manga, out)
+    pipe = MangaPipeline(
+        AppConfig(output_root=str(out), understand_compact_chunk_size=8, understand_reduce_window=8, understand_reduce_overlap=1),
+        manifest,
+    )
+
+    map_calls = 0
+
+    async def fake_compact(chunk_pages, total_pages, prev_chunk_state="", max_side=768):
+        nonlocal map_calls
+        map_calls += 1
+        return [PageScanNote(page_index=int(c[0]), page_role="story", scan_level="compact") for c in chunk_pages], "s"
+
+    reduce_attempt = 0
+
+    async def fake_reduce_fail_second(page_notes, *, core_start, core_end, **kw):
+        nonlocal reduce_attempt
+        reduce_attempt += 1
+        if core_start == 8 and reduce_attempt == 2:
+            raise RuntimeError("simulated interruption on window 2")
+        return ReduceWindow(
+            window_id=f"w_{core_start}_{core_end}",
+            core_start=core_start,
+            core_end=core_end,
+            chapters=[ChapterRecord(chapter_id="ch1", title="Story", start_page=core_start, end_page=core_end)],
+        )
+
+    with patch.object(pipe.vlm, "scan_pages_compact", side_effect=fake_compact), \
+         patch.object(pipe.vlm, "reduce_memory_window", side_effect=fake_reduce_fail_second):
+        with pytest.raises(RuntimeError, match="simulated interruption"):
+            await pipe.ensure_whole_book_understood()
+
+    # On resume: ZERO Map calls, and only window 2 (core_start=8) is recomputed!
+    assert map_calls == 2
+    resumed_windows: list[tuple[int, int]] = []
+
+    async def fake_reduce_resume(page_notes, *, core_start, core_end, **kw):
+        resumed_windows.append((core_start, core_end))
+        return ReduceWindow(
+            window_id=f"w_{core_start}_{core_end}",
+            core_start=core_start,
+            core_end=core_end,
+            chapters=[ChapterRecord(chapter_id="ch1", title="Story", start_page=core_start, end_page=core_end)],
+        )
+
+    with patch.object(pipe.vlm, "scan_pages_compact", new_callable=AsyncMock) as mock_map2, \
+         patch.object(pipe.vlm, "reduce_memory_window", side_effect=fake_reduce_resume):
+        bm = await pipe.ensure_whole_book_understood()
+
+    assert mock_map2.call_count == 0
+    assert resumed_windows == [(8, 15)]
+    assert bm.understanding_complete is True

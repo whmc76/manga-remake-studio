@@ -30,6 +30,7 @@ from .memory import (
     PanelDefect,
     PanelDetail,
     PersonObservation,
+    ReduceWindow,
     SceneRecord,
     sanitize_negative_prompt,
 )
@@ -69,6 +70,30 @@ _VALID_DEFECT_CODES = {
     "UNCERTAIN",
 }
 _TEEN_STAGE_MARKERS = ("high school", "high-school", "teen", "schoolgirl", "schoolboy", "高中", "16", "17", "15", "jk")
+
+
+_UNCENSORED_MODEL_MARKERS = (
+    "heretic",
+    "abliterated",
+    "uncensored",
+    "huihui",
+    "dolphin",
+    "lorablated",
+    "obliterated",
+)
+
+
+def is_uncensored_model_id(model_id: str) -> bool:
+    low = (model_id or "").lower()
+    return any(tok in low for tok in _UNCENSORED_MODEL_MARKERS)
+
+
+class VLMTruncatedError(RuntimeError):
+    """Raised when VLM output hits finish_reason='length' after retry."""
+
+
+class VLMContextOverflowError(RuntimeError):
+    """Raised when a VLM request exceeds the server's active context window."""
 
 
 class PagePlan(BaseModel):
@@ -532,7 +557,7 @@ class LocalVLMClient:
                     if self.configured_model and (not models or self.configured_model in models):
                         active = self.configured_model
                     elif models:
-                        preferred = ("heretic", "abliterated", "uncensored", "dolphin")
+                        preferred = ("heretic", "abliterated", "uncensored", "huihui", "dolphin")
                         active = next(
                             (
                                 m_id
@@ -549,6 +574,7 @@ class LocalVLMClient:
                         "base_url": url,
                         "models": models,
                         "active_model": active,
+                        "is_uncensored": is_uncensored_model_id(active),
                         "error": None if (models or self.configured_model) else "No models listed.",
                     }
                 except Exception as exc:
@@ -559,6 +585,7 @@ class LocalVLMClient:
             "base_url": self.configured_base_url or "",
             "models": [],
             "active_model": "",
+            "is_uncensored": False,
             "error": "; ".join(errors) if errors else "No LLM endpoint reachable.",
         }
 
@@ -599,49 +626,68 @@ class LocalVLMClient:
         max_tokens: int = 1600,
         temperature: float | None = None,
     ) -> dict:
-        """Public wrapper sending a chat completion request and parsing a single JSON object."""
+        """Public wrapper sending a chat completion request and parsing a single JSON object.
+
+        Automatically retries once with an expanded token budget when a thinking-capable
+        model hits finish_reason='length'.
+        """
         base_url, model_id = await self._resolve_endpoint()
-        payload: dict[str, Any] = {
-            "model": model_id,
-            "messages": _normalize_single_system_message(messages),
-            "temperature": self.temperature if temperature is None else temperature,
-            "max_tokens": max_tokens,
-            "stream": False,
-            "response_format": {"type": "json_object"},
-        }
+        norm_messages = _normalize_single_system_message(messages)
+        cur_max_tokens = int(max_tokens)
+        max_retry_cap = 12288
         timeout = httpx.Timeout(float(self.timeout_seconds), connect=10.0)
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.post(
-                f"{base_url}/chat/completions",
-                headers=self._headers(),
-                json=payload,
-            )
-            if resp.status_code in (400, 422):
-                payload.pop("response_format", None)
+
+        for attempt in range(2):
+            payload: dict[str, Any] = {
+                "model": model_id,
+                "messages": norm_messages,
+                "temperature": self.temperature if temperature is None else temperature,
+                "max_tokens": cur_max_tokens,
+                "stream": False,
+                "response_format": {"type": "json_object"},
+            }
+            async with httpx.AsyncClient(timeout=timeout) as client:
                 resp = await client.post(
                     f"{base_url}/chat/completions",
                     headers=self._headers(),
                     json=payload,
                 )
-            if resp.status_code >= 400:
-                detail = resp.text[:400]
-                raise RuntimeError(f"VLM chat error (HTTP {resp.status_code}): {detail}")
-            data = resp.json()
+                if resp.status_code in (400, 422):
+                    payload.pop("response_format", None)
+                    resp = await client.post(
+                        f"{base_url}/chat/completions",
+                        headers=self._headers(),
+                        json=payload,
+                    )
+                if resp.status_code >= 400:
+                    detail = resp.text[:400]
+                    d_low = detail.lower()
+                    if resp.status_code == 400 and any(
+                        tok in d_low for tok in ("exceed_context", "maximum context", "n_ctx", "context length", "too many tokens")
+                    ):
+                        raise VLMContextOverflowError(f"VLM context overflow (HTTP 400): {detail}")
+                    raise RuntimeError(f"VLM chat error (HTTP {resp.status_code}): {detail}")
+                data = resp.json()
 
-        choices = data.get("choices") or []
-        if not choices:
-            raise RuntimeError("VLM returned no choices.")
-        finish_reason = choices[0].get("finish_reason")
-        if finish_reason == "length":
-            raise RuntimeError(
-                f"LLM JSON response truncated at max_tokens={max_tokens} (finish_reason='length')."
-            )
-        content = choices[0].get("message", {}).get("content", "")
-        if isinstance(content, list):
-            content = "".join(
-                part.get("text", "") for part in content if isinstance(part, dict)
-            )
-        return parse_llm_json(str(content))
+            choices = data.get("choices") or []
+            if not choices:
+                raise RuntimeError("VLM returned no choices.")
+            finish_reason = choices[0].get("finish_reason")
+            if finish_reason == "length":
+                if attempt == 0 and cur_max_tokens < max_retry_cap:
+                    cur_max_tokens = min(max_retry_cap, max(cur_max_tokens * 2, 6144))
+                    continue
+                raise VLMTruncatedError(
+                    f"LLM JSON response truncated at max_tokens={cur_max_tokens} (finish_reason='length')."
+                )
+            content = choices[0].get("message", {}).get("content", "")
+            if isinstance(content, list):
+                content = "".join(
+                    part.get("text", "") for part in content if isinstance(part, dict)
+                )
+            return parse_llm_json(str(content))
+
+        raise VLMTruncatedError(f"LLM JSON response truncated at max_tokens={cur_max_tokens} (finish_reason='length').")
 
     async def chat_with_tools(
         self,
@@ -852,7 +898,7 @@ class LocalVLMClient:
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_content},
             ],
-            max_tokens=2200,
+            max_tokens=6144,
             temperature=0.2,
         )
 
@@ -937,6 +983,7 @@ class LocalVLMClient:
                 ][:12],
                 person_observations=raw_pobs,
                 evidence=raw_evs,
+                scan_level="deep",
             )
 
         missing = [idx for idx in expected_indices if idx not in notes_by_idx]
@@ -947,6 +994,317 @@ class LocalVLMClient:
         notes = [notes_by_idx[idx] for idx in expected_indices]
         summary = str(raw.get("chunk_state_summary", "")).strip() or prev_chunk_state
         return notes, summary
+
+    async def scan_pages_compact(
+        self,
+        chunk_pages: list[tuple[Any, ...]],
+        total_pages: int,
+        prev_chunk_state: str = "",
+        max_side: int = 768,
+    ) -> tuple[list[PageScanNote], str]:
+        """Fast compact Map scan for monochrome pages (4-8 pages per call, ~100-180 output tokens/page)."""
+        if not chunk_pages:
+            return [], prev_chunk_state
+
+        normalized: list[tuple[int, Path, str, bool]] = []
+        for item in chunk_pages:
+            if len(item) >= 4:
+                normalized.append((int(item[0]), Path(item[1]), str(item[2]), bool(item[3])))
+            else:
+                normalized.append((int(item[0]), Path(item[1]), str(item[2]), False))
+
+        expected_indices = [idx for idx, _, _, _ in normalized]
+        page_desc = "\n".join(
+            f"- page i={idx} (#{idx + 1}/{total_pages}, {fname})"
+            for idx, _p, fname, _c in normalized
+        )
+        state_block = f"Prev state: {prev_chunk_state.strip()}\n\n" if prev_chunk_state.strip() else ""
+
+        system_prompt = (
+            "You are a concise forensic manga archivist scanning a batch of pages. "
+            "Record ONLY visible facts and verbatim short dialogue quotes. "
+            "Keep covers/frontispieces/TOC strictly distinct from story pages. "
+            "NEVER guess gender='female' from short hair or slender art; use 'unknown' if ambiguous "
+            "(flat-chested shadowed-eye fan/blackmailer = 'male' or 'unknown'). "
+            "Mark `flags` whenever a page needs deep inspection: "
+            "'identity', 'gender', 'boundary', 'transition', 'palette'. "
+            "Respond strictly with ONE compact JSON object."
+        )
+        user_content: list[dict[str, Any]] = [
+            {
+                "type": "text",
+                "text": (
+                    f"{state_block}Scan these {len(normalized)} pages in order:\n{page_desc}\n\n"
+                    "Return compact JSON:\n"
+                    "{\n"
+                    '  "pages": [\n'
+                    "    {\n"
+                    '      "i": 0,\n'
+                    '      "role": "cover|frontispiece|chapter_title|story|credits|extra|blank",\n'
+                    '      "chapter": "short story title if known",\n'
+                    '      "scenes": ["outdoor_beach", "indoor_office"],\n'
+                    '      "cut": "none|page|intra_page",\n'
+                    '      "beat": "<=20 words summary",\n'
+                    '      "people": [["id", "traits", "outfit", "name_or_role", "male|female|unknown"]],\n'
+                    '      "quotes": ["<=3 short verbatim quotes (school/name/age/plot clues)"],\n'
+                    '      "flags": ["identity|gender|boundary|transition|palette"]\n'
+                    "    }\n"
+                    "  ],\n"
+                    '  "state": "<=60 words rolling state"\n'
+                    "}"
+                ),
+            }
+        ]
+        for idx, path, fname, _is_color in normalized:
+            uri = encode_image_for_vlm(path, max_side=max_side, quality=80)
+            user_content.append({"type": "text", "text": f"[i={idx}, file={fname}]"})
+            user_content.append({"type": "image_url", "image_url": {"url": uri}})
+
+        raw = await self.chat_json(
+            [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+            max_tokens=4096,
+            temperature=0.2,
+        )
+
+        notes_by_idx: dict[int, PageScanNote] = {}
+        expected_set = set(expected_indices)
+        color_by_idx = {idx: is_c for idx, _, _, is_c in normalized}
+
+        for pos, item in enumerate(raw.get("pages") or []):
+            if not isinstance(item, dict):
+                continue
+            r_idx = item.get("i", item.get("page_index"))
+            if r_idx is None:
+                raise ValueError(f"scan_pages_compact missing page index 'i' at item {pos}.")
+            cand = _coerce_int(r_idx, -999)
+            if cand not in expected_set:
+                raise ValueError(f"scan_pages_compact unexpected i={cand}; expected {sorted(expected_set)}.")
+            if cand in notes_by_idx:
+                raise ValueError(f"scan_pages_compact duplicate i={cand}.")
+
+            scenes = [str(s).strip() for s in (item.get("scenes") or []) if str(s).strip()]
+            cut_val = str(item.get("cut") or "none").strip().lower()
+            flags = [str(f).strip().lower() for f in (item.get("flags") or []) if str(f).strip()]
+            if cut_val in ("page", "intra_page") and "transition" not in flags:
+                flags.append("transition")
+
+            pobs: list[PersonObservation] = []
+            outfits: list[str] = []
+            for p_pos, pe in enumerate(item.get("people") or []):
+                if isinstance(pe, list) and pe:
+                    pid = str(pe[0] if len(pe) > 0 else f"p{cand}_{p_pos}").strip() or f"p{cand}_{p_pos}"
+                    traits = str(pe[1]).strip() if len(pe) > 1 else ""
+                    outfit = str(pe[2]).strip() if len(pe) > 2 else ""
+                    id_hint = str(pe[3]).strip() if len(pe) > 3 else ""
+                    g_raw = str(pe[4]).strip().lower() if len(pe) > 4 else "unknown"
+                    g_val = g_raw if g_raw in ("male", "female", "unknown") else "unknown"
+                    if outfit:
+                        outfits.append(f"{id_hint or pid}: {outfit}")
+                    pobs.append(
+                        PersonObservation(
+                            observation_id=pid,
+                            visible_traits=[traits] if traits else [],
+                            clothing=[outfit] if outfit else [],
+                            identity_hint=id_hint,
+                            gender_hint=g_val,  # type: ignore[arg-type]
+                        )
+                    )
+
+            quotes = [str(q).strip() for q in (item.get("quotes") or []) if str(q).strip()][:5]
+            evs = [
+                Evidence(
+                    evidence_id=f"ev_c{cand}_{qi}",
+                    page_index=cand,
+                    source="dialogue",
+                    observation="compact_quote",
+                    quote=q,
+                )
+                for qi, q in enumerate(quotes)
+            ]
+
+            notes_by_idx[cand] = PageScanNote(
+                page_index=cand,
+                page_role=_coerce_role(item.get("role", item.get("page_role"))),
+                chapter_hint=str(item.get("chapter", "")).strip(),
+                scene_hint=" -> ".join(scenes),
+                is_scene_transition=cut_val in ("page", "intra_page") or len(scenes) >= 2,
+                dialogue_snippets=quotes,
+                visible_outfits=outfits[:6],
+                visible_environment=scenes[0] if scenes else "",
+                beat_summary=str(item.get("beat", "")).strip(),
+                is_color_page=color_by_idx.get(cand, False),
+                person_observations=pobs,
+                evidence=evs,
+                scan_level="compact",
+                scene_segments=scenes,
+                review_flags=sorted(set(flags)),
+            )
+
+        missing = [idx for idx in expected_indices if idx not in notes_by_idx]
+        if missing:
+            raise ValueError(f"scan_pages_compact omitted i={missing} (received {sorted(notes_by_idx)}).")
+        summary = str(raw.get("state", "")).strip() or prev_chunk_state
+        return [notes_by_idx[idx] for idx in expected_indices], summary
+
+    async def reduce_memory_window(
+        self,
+        page_notes: list[PageScanNote],
+        *,
+        core_start: int,
+        core_end: int,
+        boundary_context: str = "",
+        manual_notes: str = "",
+        target_languages: list[str] | None = None,
+    ) -> ReduceWindow:
+        """Bounded window Reduce: synthesize chapters/scenes/characters/glossary ONLY for [core_start, core_end]."""
+        langs = target_languages or ["zh-CN", "en"]
+        payload = [n.model_dump(exclude_none=True) for n in sorted(page_notes, key=lambda x: x.page_index)]
+        system_prompt = (
+            "You are a narrative & visual continuity architect performing a BOUNDED WINDOW REDUCE. "
+            f"You receive notes covering pages including read-only neighbors, but you MUST emit authoritative "
+            f"records ONLY for CORE pages [{core_start}..{core_end}] (0-based inclusive). "
+            "RULES:\n"
+            "1. Keep non-story pages (cover, frontispiece, chapter_title, credits, extra) OUTSIDE story scenes.\n"
+            "2. Separate anthology stories into distinct chapters; NEVER merge two unrelated stories.\n"
+            "3. Assign every character ONLY their active chapter_ids in this window; extract exact official colors "
+            "from color_palette_observations (PURE colors/trim only, never garment cut names!).\n"
+            "4. Entity resolution: separate school/org vs personal name (e.g. '西澤高的加瀨晶' -> school='西澤高', char='加瀨晶 / Akira Kase'); "
+            "keep high-school age/life_stage accurate and flag ambiguous/shadowed-eye male characters honestly (`gender_status`).\n"
+            "5. If a page contains an intra-page transition (e.g. beach -> office), emit TWO SceneRecords covering that page.\n"
+            f"6. Emit up to 12 concise glossary entries with translations for: {', '.join(langs)}.\n"
+            "7. Respond strictly with ONE valid JSON object."
+        )
+        user_text = (
+            f"CORE RANGE (0-based inclusive): [{core_start}, {core_end}]\n"
+            f"{f'Previous window boundary summary: {boundary_context}\n' if boundary_context.strip() else ''}"
+            f"{f'User override notes: {manual_notes.strip()}\n' if manual_notes.strip() else ''}"
+            f"Window page notes ({len(payload)} pages):\n{json.dumps(payload, ensure_ascii=False)}\n\n"
+            "Return JSON with exact keys:\n"
+            "{\n"
+            '  "book_title": "",\n'
+            '  "source_language": "zh-CN | zh-TW | ja | en | ko | mixed",\n'
+            '  "is_anthology": false,\n'
+            '  "chapters": [{"chapter_id": "ch1", "title": "", "start_page": 0, "end_page": 0, "genre_and_tone": "", "summary": "", "setting_summary": ""}],\n'
+            '  "scenes": [{"scene_id": "s1", "chapter_id": "ch1", "start_page": 0, "end_page": 0, "location": "", "indoor_or_outdoor": "outdoor|indoor|mixed|unknown", "ground_and_props": "", "lighting_and_atmosphere": "", "wardrobe_rules": "", "evidence_ids": [], "summary": ""}],\n'
+            '  "characters": [{"char_id": "", "canonical_name": "", "aliases": [], "chapter_ids": ["ch1"], "gender_and_pronouns": "", "gender_status": "confirmed|provisional|unknown|conflict", "life_stage": "child|high_school_student|young_adult|adult|middle_aged|elderly|unknown", "age_and_life_stage": "", "age_min": null, "age_max": null, "affiliation_or_role": "", "evidence_quotes": [], "evidence_ids": [], "speech_style": "", "appearance": "", "canonical_palette": {}, "wardrobe_by_scene": {}}],\n'
+            '  "glossary": [{"source_term": "", "category": "character|place|org|term|other", "chapter_ids": [], "translations": {}, "notes": ""}],\n'
+            '  "tail_summary": "<=80 words boundary state for the next window"\n'
+            "}"
+        )
+        raw = await self.chat_json(
+            [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_text},
+            ],
+            max_tokens=8192,
+            temperature=0.2,
+        )
+
+        win_id = f"w_{core_start}_{core_end}"
+        chapters = [
+            ChapterRecord(
+                chapter_id=str(c.get("chapter_id") or f"ch{i + 1}").strip(),
+                title=str(c.get("title", "")).strip() or f"Chapter {i + 1}",
+                start_page=max(core_start, _coerce_int(c.get("start_page"), core_start)),
+                end_page=min(core_end, max(core_start, _coerce_int(c.get("end_page"), core_end))),
+                genre_and_tone=str(c.get("genre_and_tone", "")).strip(),
+                summary=str(c.get("summary", "")).strip(),
+                setting_summary=str(c.get("setting_summary", "")).strip(),
+            )
+            for i, c in enumerate(raw.get("chapters") or [])
+            if isinstance(c, dict)
+            and _coerce_int(c.get("end_page"), core_end) >= core_start
+            and _coerce_int(c.get("start_page"), core_start) <= core_end
+        ]
+        scenes = [
+            SceneRecord(
+                scene_id=str(s.get("scene_id") or f"s{i + 1}").strip(),
+                chapter_id=str(s.get("chapter_id", "")).strip(),
+                start_page=max(core_start, _coerce_int(s.get("start_page"), core_start)),
+                end_page=min(core_end, max(core_start, _coerce_int(s.get("end_page"), core_end))),
+                location=str(s.get("location", "")).strip(),
+                indoor_or_outdoor=_coerce_env(s.get("indoor_or_outdoor")),  # type: ignore[arg-type]
+                ground_and_props=str(s.get("ground_and_props", "")).strip(),
+                lighting_and_atmosphere=str(s.get("lighting_and_atmosphere", "")).strip(),
+                wardrobe_rules=str(s.get("wardrobe_rules", "")).strip(),
+                evidence_ids=[str(e).strip() for e in (s.get("evidence_ids") or []) if str(e).strip()],
+                summary=str(s.get("summary", "")).strip(),
+            )
+            for i, s in enumerate(raw.get("scenes") or [])
+            if isinstance(s, dict)
+            and _coerce_int(s.get("end_page"), core_end) >= core_start
+            and _coerce_int(s.get("start_page"), core_start) <= core_end
+        ]
+        characters = [
+            CharacterProfile(
+                char_id=str(ch.get("char_id") or f"char_{i + 1}").strip(),
+                canonical_name=str(ch.get("canonical_name", "")).strip() or f"Character {i + 1}",
+                aliases=[str(a).strip() for a in (ch.get("aliases") or []) if str(a).strip()],
+                chapter_ids=[str(cid).strip() for cid in (ch.get("chapter_ids") or []) if str(cid).strip()],
+                gender_and_pronouns=str(ch.get("gender_and_pronouns", "")).strip(),
+                gender_status=_coerce_attr_status(ch.get("gender_status")),
+                life_stage=_coerce_life_stage(ch.get("life_stage") or ch.get("age_and_life_stage")),
+                age_and_life_stage=str(ch.get("age_and_life_stage", "")).strip(),
+                age_min=_coerce_int(ch.get("age_min"), 0) or None,
+                age_max=_coerce_int(ch.get("age_max"), 0) or None,
+                affiliation_or_role=str(ch.get("affiliation_or_role", "")).strip(),
+                evidence_quotes=[str(q).strip() for q in (ch.get("evidence_quotes") or []) if str(q).strip()][:8],
+                evidence_ids=[str(e).strip() for e in (ch.get("evidence_ids") or []) if str(e).strip()][:12],
+                speech_style=str(ch.get("speech_style", "")).strip(),
+                appearance=str(ch.get("appearance", "")).strip(),
+                canonical_palette={
+                    str(k).strip(): str(v).strip()
+                    for k, v in (ch.get("canonical_palette") or {}).items()
+                    if str(k).strip() and str(v).strip()
+                },
+                wardrobe_by_scene={
+                    str(k).strip(): str(v).strip()
+                    for k, v in (ch.get("wardrobe_by_scene") or {}).items()
+                    if str(k).strip() and str(v).strip()
+                },
+            )
+            for i, ch in enumerate(raw.get("characters") or [])
+            if isinstance(ch, dict)
+        ]
+        glossary: list[GlossaryEntry] = []
+        for g in raw.get("glossary") or []:
+            if not isinstance(g, dict):
+                continue
+            src_t = str(g.get("source_term", "")).strip()
+            if not src_t:
+                continue
+            cat = str(g.get("category", "term")).strip().lower()
+            if cat not in ("character", "place", "org", "term", "other"):
+                cat = "term"
+            glossary.append(
+                GlossaryEntry(
+                    source_term=src_t,
+                    category=cat,  # type: ignore[arg-type]
+                    chapter_ids=[str(cid).strip() for cid in (g.get("chapter_ids") or []) if str(cid).strip()],
+                    translations={
+                        str(k).strip(): str(v).strip()
+                        for k, v in (g.get("translations") or {}).items()
+                        if str(k).strip() and str(v).strip()
+                    },
+                    notes=str(g.get("notes", "")).strip(),
+                )
+            )
+        return ReduceWindow(
+            window_id=win_id,
+            core_start=core_start,
+            core_end=core_end,
+            book_title=str(raw.get("book_title", "")).strip(),
+            source_language=str(raw.get("source_language", "")).strip(),
+            is_anthology=bool(raw.get("is_anthology", False)),
+            chapters=chapters,
+            scenes=scenes,
+            characters=characters,
+            glossary=glossary,
+            tail_summary=str(raw.get("tail_summary", "")).strip(),
+        )
 
     async def synthesize_book_memory(
         self,
@@ -1343,7 +1701,7 @@ class LocalVLMClient:
                     "content": user_content,
                 },
             ],
-            max_tokens=4096,
+            max_tokens=6144,
         )
 
         plan = _parse_page_plan_dict(
@@ -1559,7 +1917,7 @@ class LocalVLMClient:
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_content},
             ],
-            max_tokens=900,
+            max_tokens=2400,
             temperature=0.1,
         )
         verdict = str(raw.get("verdict") or "uncertain").strip().lower()
