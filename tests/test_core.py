@@ -21,6 +21,7 @@ from manga_remake.memory import (
     PageScanNote,
     PanelDetail,
     SceneRecord,
+    detect_color_page,
     sanitize_negative_prompt,
 )
 from manga_remake.pipeline import (
@@ -107,10 +108,14 @@ def test_auto_select_models_and_fail_fast() -> None:
             "input": {"required": {"lora_name": [[r"Qwen\qwen_image_21_lightning_v2_rl_4steps_lora_rank64.safetensors"]]}}
         },
     }
-    resolved = auto_select_models(obj_info, AppConfig())
-    assert resolved.unet_name == "qwen-image-2.1-step90000-INT8-ConvRot-comfy.safetensors"
-    assert resolved.clip_name == "qwen3vl_8b_int8_convrot_heretic.safetensors"
-    assert resolved.vae_name == "qwen_image_2.1_vae_bf16.safetensors"
+    # Default preset is now qwen_image_21_hq (no 4-step Lightning LoRA).
+    resolved_hq = auto_select_models(obj_info, AppConfig())
+    assert resolved_hq.unet_name == "qwen-image-2.1-step90000-INT8-ConvRot-comfy.safetensors"
+    assert resolved_hq.clip_name == "qwen3vl_8b_int8_convrot_heretic.safetensors"
+    assert resolved_hq.vae_name == "qwen_image_2.1_vae_bf16.safetensors"
+    assert resolved_hq.lora_name == ""
+
+    resolved = auto_select_models(obj_info, AppConfig(workflow_preset="qwen_image_21_lightning"))
     assert resolved.lora_name == r"Qwen\qwen_image_21_lightning_v2_rl_4steps_lora_rank64.safetensors"
 
     with pytest.raises(ValueError, match="not installed"):
@@ -388,6 +393,10 @@ def test_api_endpoints_retypeset_and_cbz_export(tmp_path: Path) -> None:
         assert len(zf.namelist()) == 1
 
     assert client.get("/api/harness/runs").status_code == 200
+    js = client.get("/api/jobs/status")
+    assert js.status_code == 200 and isinstance(js.json().get("recent_logs"), list)
+    hl = client.get("/api/health")
+    assert hl.status_code == 200 and {"llm", "comfy", "fonts"} <= set(hl.json().keys())
 
     with patch("manga_remake.llm_client.LocalVLMClient.plan_page_edit", new_callable=AsyncMock) as mock_plan:
         mock_plan.return_value = PagePlan(
@@ -399,3 +408,94 @@ def test_api_endpoints_retypeset_and_cbz_export(tmp_path: Path) -> None:
         )
         r = client.post("/api/jobs/analyze", json={"page_indices": [1], "auto_understand": False})
         assert r.status_code == 200
+
+
+def test_detect_color_page_and_palette_isolation(tmp_path: Path) -> None:
+    color_img = tmp_path / "cover.png"
+    bw_img = tmp_path / "story.jpg"
+    _make_sample_image(color_img, size=(200, 300), mode="RGB", color=(220, 80, 50))
+    _make_sample_image(bw_img, size=(200, 300), mode="RGB", color=(140, 140, 140))
+
+    is_col, col_ratio = detect_color_page(color_img)
+    is_bw, bw_ratio = detect_color_page(bw_img)
+    assert is_col is True and col_ratio > 0.9
+    assert is_bw is False and bw_ratio == 0.0
+
+    bm = BookMemory(
+        chapters=[
+            ChapterRecord(chapter_id="ch1", title="Beach", start_page=2, end_page=4),
+            ChapterRecord(chapter_id="ch2", title="Track", start_page=5, end_page=7),
+        ],
+        characters=[
+            CharacterProfile(
+                char_id="akira",
+                canonical_name="Akira Kase",
+                chapter_ids=["ch1"],
+                canonical_palette={"beach_top": "cobalt blue", "beach_bottoms": "white"},
+            ),
+            CharacterProfile(
+                char_id="rival",
+                canonical_name="Track Rival",
+                chapter_ids=["ch2"],
+                canonical_palette={"singlet": "crimson red"},
+            ),
+        ],
+    )
+    pages = [PageRecord(index=i, filename=f"{i:03d}.jpg", source_path=str(bw_img)) for i in range(8)]
+    txt = bm.build_context_slice(2, pages).to_prompt_text("en")
+    assert "cobalt blue" in txt
+    assert "Official Color Palette" in txt
+    assert "crimson red" not in txt
+
+
+@pytest.mark.asyncio
+async def test_understand_book_auto_includes_color_pages(tmp_path: Path) -> None:
+    manga = tmp_path / "manga"
+    out_root = tmp_path / "out"
+    _make_sample_image(manga / "000.png", size=(200, 300), mode="RGB", color=(210, 60, 40))
+    _make_sample_image(manga / "001.jpg", size=(200, 300), mode="RGB", color=(40, 110, 220))
+    _make_sample_image(manga / "002.jpg", size=(200, 300), mode="RGB", color=(180, 180, 180))
+    _make_sample_image(manga / "003.jpg", size=(200, 300), mode="RGB", color=(200, 200, 200))
+
+    manifest = open_or_create_project(manga, out_root)
+    from manga_remake.pipeline import MangaPipeline
+    pipe = MangaPipeline(AppConfig(output_root=str(out_root), understand_chunk_size=4), manifest)
+
+    captured_chunks: list[list[tuple]] = []
+
+    async def fake_scan(chunk_pages, total_pages, prev_chunk_state="", max_side=1024):
+        captured_chunks.append(chunk_pages)
+        return [
+            PageScanNote(
+                page_index=int(item[0]),
+                page_role="cover" if int(item[0]) < 2 else "story",
+                is_color_page=bool(item[3]),
+                color_palette_observations=["top=cobalt blue"] if item[3] else [],
+            )
+            for item in chunk_pages
+        ], "state"
+
+    async def fake_synth(page_notes, manual_notes="", target_languages=None):
+        return BookMemory(
+            scanned_pages=[n.page_index for n in page_notes],
+            page_notes=page_notes,
+            chapters=[ChapterRecord(chapter_id="ch1", title="Story", start_page=2, end_page=3)],
+            characters=[
+                CharacterProfile(
+                    char_id="hero",
+                    canonical_name="Hero",
+                    chapter_ids=["ch1"],
+                    canonical_palette={"top": "cobalt blue"},
+                )
+            ],
+        )
+
+    with patch.object(pipe.vlm, "scan_pages_chunk", side_effect=fake_scan), \
+         patch.object(pipe.vlm, "synthesize_book_memory", side_effect=fake_synth):
+        mem = await pipe.understand_book([2, 3], force=True)
+
+    assert mem.color_reference_pages == [0, 1]
+    scanned_indices = [int(item[0]) for chunk in captured_chunks for item in chunk]
+    assert scanned_indices == [0, 1, 2, 3]
+    color_flags = {int(item[0]): bool(item[3]) for chunk in captured_chunks for item in chunk}
+    assert color_flags == {0: True, 1: True, 2: False, 3: False}

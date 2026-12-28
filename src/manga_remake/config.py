@@ -16,6 +16,7 @@ LEGACY_CONFIG_FILE = LEGACY_CONFIG_DIR / "config.json"
 
 DEFAULT_LLM_PROBE_URLS = (
     "http://127.0.0.1:30500/v1",
+    "http://127.0.0.1:8088/v1",
     "http://127.0.0.1:8080/v1",
     "http://127.0.0.1:11434/v1",
     "http://127.0.0.1:1234/v1",
@@ -33,6 +34,8 @@ WorkflowPreset = Literal[
     "custom",
 ]
 SeedMode = Literal["fixed", "random"]
+RoutingMode = Literal["auto", "local_only", "cloud_only"]
+CloudImageBackend = Literal["none", "openai_image", "gemini_image"]
 
 
 def normalize_llm_base_url(url: str) -> str:
@@ -71,13 +74,24 @@ class AppConfig(BaseModel):
         description="Optional custom TrueType/OpenType font path for typesetting (empty = auto-detect).",
     )
 
+    routing_mode: RoutingMode = Field(
+        default="auto",
+        description="auto = all-ages use cloud if configured, adult/mature always use local uncensored stack.",
+    )
+    cloud_llm_base_url: str = Field(default="", description="Optional official cloud OpenAI-compatible VLM URL.")
+    cloud_llm_api_key: str = Field(default="", description="Optional cloud VLM API key (masked, never logged).")
+    cloud_llm_model: str = Field(default="", description="Optional cloud VLM model ID.")
+    cloud_image_backend: CloudImageBackend = Field(default="none", description="Optional official cloud image backend.")
+    cloud_image_api_key: str = Field(default="", description="Optional cloud image API key (masked, never logged).")
+    cloud_image_model: str = Field(default="", description="Optional cloud image model ID.")
+
     comfy_url: str = Field(
         default="",
         description="ComfyUI server URL (empty = auto-probe 8510 and 8188).",
     )
     comfy_timeout_seconds: int = Field(default=600, ge=30, le=3600)
 
-    workflow_preset: WorkflowPreset = "qwen_image_21_lightning"
+    workflow_preset: WorkflowPreset = "qwen_image_21_hq"
     custom_workflow_path: str = ""
 
     unet_name: str = ""
@@ -87,8 +101,12 @@ class AppConfig(BaseModel):
     lora_strength: float = Field(default=1.0, ge=0.0, le=2.0)
 
     resolution: int = Field(default=1024, ge=256, le=2048)
-    steps: int = Field(default=4, ge=1, le=80)
-    cfg: float = Field(default=1.0, ge=0.0, le=20.0)
+    steps: int = Field(default=20, ge=1, le=80)
+    cfg: float = Field(default=2.8, ge=0.0, le=20.0)
+    panel_by_panel: bool = Field(
+        default=True,
+        description="Split multi-panel manga pages and render each panel at full resolution before recompositing.",
+    )
     sampler_name: str = "euler"
     scheduler: str = "simple"
     cache_device: Literal["auto", "gpu", "cpu", "off"] = "auto"
@@ -102,12 +120,16 @@ class AppConfig(BaseModel):
     )
 
     def public_dict(self) -> dict:
-        """Return config dict with secret API key masked."""
+        """Return config dict with secret API keys masked."""
         data = self.model_dump()
         data["llm_api_key_set"] = bool(self.llm_api_key and self.llm_api_key != "local")
         data["llm_api_key"] = (
             "local" if self.llm_api_key == "local" else ("***" if self.llm_api_key else "")
         )
+        data["cloud_llm_api_key_set"] = bool(self.cloud_llm_api_key)
+        data["cloud_llm_api_key"] = "***" if self.cloud_llm_api_key else ""
+        data["cloud_image_api_key_set"] = bool(self.cloud_image_api_key)
+        data["cloud_image_api_key"] = "***" if self.cloud_image_api_key else ""
         return data
 
 

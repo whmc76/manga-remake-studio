@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 from typing import Any, Literal
 
+from PIL import Image
 from pydantic import BaseModel, Field
 
 PageRole = Literal[
@@ -24,6 +26,26 @@ NON_STORY_ROLES: frozenset[str] = frozenset(
 EnvironmentKind = Literal["outdoor", "indoor", "mixed", "unknown"]
 
 
+def detect_color_page(
+    path: Path,
+    chroma_threshold: int = 28,
+    ratio_threshold: float = 0.08,
+) -> tuple[bool, float]:
+    """Detect whether a manga page is a full-color page/cover using pure Pillow.
+
+    Returns ``(is_color_page, colored_pixel_ratio)``.
+    """
+    with Image.open(path) as im:
+        small = im.convert("RGB").resize((96, 96))
+        flat_fn = getattr(small, "get_flattened_data", small.getdata)
+        pixels = list(flat_fn())
+    if not pixels:
+        return False, 0.0
+    colored = sum(1 for r, g, b in pixels if (max(r, g, b) - min(r, g, b)) > chroma_threshold)
+    ratio = colored / float(len(pixels))
+    return (ratio > ratio_threshold), round(ratio, 4)
+
+
 class PanelDetail(BaseModel):
     """Ground-truth visual breakdown of a single panel on a manga page."""
 
@@ -34,6 +56,8 @@ class PanelDetail(BaseModel):
     lighting: str = ""
     characters_and_outfits: list[str] = Field(default_factory=list)
     action: str = ""
+    bbox: list[int] = Field(default_factory=list)
+    edit_prompt: str = ""
 
 
 class PageScanNote(BaseModel):
@@ -48,6 +72,8 @@ class PageScanNote(BaseModel):
     visible_outfits: list[str] = Field(default_factory=list)
     visible_environment: str = ""
     beat_summary: str = ""
+    is_color_page: bool = False
+    color_palette_observations: list[str] = Field(default_factory=list)
 
 
 class ChapterRecord(BaseModel):
@@ -72,6 +98,7 @@ class CharacterProfile(BaseModel):
     gender_and_pronouns: str = ""
     speech_style: str = ""
     appearance: str = ""  # Physical traits only (hair, face, build), never a fixed outfit.
+    canonical_palette: dict[str, str] = Field(default_factory=dict)  # Official colors extracted from color pages.
     wardrobe_by_scene: dict[str, str] = Field(default_factory=dict)
 
 
@@ -146,6 +173,14 @@ class ContextSlice(BaseModel):
                 lines.append(f"- {ch.canonical_name}{alias_str}{gender_str}: {ch.appearance}")
                 if ch.speech_style:
                     lines.append(f"  Speech style: {ch.speech_style}")
+                if ch.canonical_palette:
+                    pal_pairs = "; ".join(f"{k}={v}" for k, v in ch.canonical_palette.items() if v)
+                    if pal_pairs:
+                        lines.append(
+                            "  Official Color Palette (from book color pages — apply ONLY to garments "
+                            "actually drawn on this page; NEVER default to monochrome 'grey' when an "
+                            f"official color is known, and NEVER import outfits/bib numbers from another story): {pal_pairs}"
+                        )
                 for sid, outfit in ch.wardrobe_by_scene.items():
                     lines.append(f"  Wardrobe in [{sid}]: {outfit}")
 
@@ -204,6 +239,8 @@ class BookMemory(BaseModel):
     book_title: str = ""
     source_language: str = ""
     is_anthology: bool = False
+    content_rating: Literal["unknown", "all_ages", "mature_ecchi", "adult_r18"] = "unknown"
+    color_reference_pages: list[int] = Field(default_factory=list)
     scanned_pages: list[int] = Field(default_factory=list)
     page_notes: list[PageScanNote] = Field(default_factory=list)
     chapters: list[ChapterRecord] = Field(default_factory=list)

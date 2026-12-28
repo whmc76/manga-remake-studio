@@ -264,12 +264,13 @@ class LocalVLMClient:
     ) -> dict:
         """Public wrapper sending a chat completion request and parsing a single JSON object."""
         base_url, model_id = await self._resolve_endpoint()
-        payload = {
+        payload: dict[str, Any] = {
             "model": model_id,
             "messages": messages,
             "temperature": self.temperature if temperature is None else temperature,
             "max_tokens": max_tokens,
             "stream": False,
+            "response_format": {"type": "json_object"},
         }
         timeout = httpx.Timeout(float(self.timeout_seconds), connect=10.0)
         async with httpx.AsyncClient(timeout=timeout) as client:
@@ -278,6 +279,13 @@ class LocalVLMClient:
                 headers=self._headers(),
                 json=payload,
             )
+            if resp.status_code in (400, 422):
+                payload.pop("response_format", None)
+                resp = await client.post(
+                    f"{base_url}/chat/completions",
+                    headers=self._headers(),
+                    json=payload,
+                )
             if resp.status_code >= 400:
                 detail = resp.text[:400]
                 raise RuntimeError(f"VLM chat error (HTTP {resp.status_code}): {detail}")
@@ -286,6 +294,11 @@ class LocalVLMClient:
         choices = data.get("choices") or []
         if not choices:
             raise RuntimeError("VLM returned no choices.")
+        finish_reason = choices[0].get("finish_reason")
+        if finish_reason == "length":
+            raise RuntimeError(
+                f"LLM JSON response truncated at max_tokens={max_tokens} (finish_reason='length')."
+            )
         content = choices[0].get("message", {}).get("content", "")
         if isinstance(content, list):
             content = "".join(
@@ -390,16 +403,27 @@ class LocalVLMClient:
 
     async def scan_pages_chunk(
         self,
-        chunk_pages: list[tuple[int, Path, str]],
+        chunk_pages: list[tuple[Any, ...]],
         total_pages: int,
         prev_chunk_state: str = "",
         max_side: int = 768,
     ) -> tuple[list[PageScanNote], str]:
-        """Map stage: scan a batch of 1-8 manga pages with rolling state from previous chunk."""
+        """Map stage: scan a batch of 1-8 manga pages with rolling state from previous chunk.
+
+        Each item in ``chunk_pages`` may be ``(idx, path, fname)`` or
+        ``(idx, path, fname, is_color_page)``.
+        """
         if not chunk_pages:
             return [], prev_chunk_state
 
-        expected_indices = [idx for idx, _, _ in chunk_pages]
+        normalized_chunk: list[tuple[int, Path, str, bool]] = []
+        for item in chunk_pages:
+            if len(item) >= 4:
+                normalized_chunk.append((int(item[0]), Path(item[1]), str(item[2]), bool(item[3])))
+            else:
+                normalized_chunk.append((int(item[0]), Path(item[1]), str(item[2]), False))
+
+        expected_indices = [idx for idx, _, _, _ in normalized_chunk]
         system_prompt = (
             "You are a forensic manga editor performing an objective, artistic-adaptation inventory of a book or anthology. "
             "Do not omit or sanitize visible athletic uniforms, swimwear, or mature artistic details; describe facts neutrally. "
@@ -408,12 +432,17 @@ class LocalVLMClient:
             "CRITICAL: Full-color covers, anthology covers showing characters from multiple unrelated stories, "
             "table-of-contents pages, and pinup frontispieces MUST be classified as 'cover' or 'frontispiece' — "
             "NEVER as 'story'. Do NOT merge cover outfits or bib numbers onto story pages! "
+            "HOWEVER, on OFFICIAL COLOR PAGES (marked [OFFICIAL COLOR PAGE]), you MUST extract EVERY visible "
+            "character's EXACT official color palette (hair color, eye color, skin tone, primary & trim colors of "
+            "each distinct garment/swimsuit/uniform) into `color_palette_observations` — labeling which story/character "
+            "each observation belongs to so anthology stories stay strictly separated! "
             "Respond strictly with a single valid JSON object."
         )
 
         page_list_desc = "\n".join(
             f"- Image {pos + 1}: page_index={idx} (human page #{idx + 1}/{total_pages}, filename={fname})"
-            for pos, (idx, _p, fname) in enumerate(chunk_pages)
+            + (" [OFFICIAL COLOR PAGE — EXTRACT EXACT PALETTE]" if is_color else " [monochrome]")
+            for pos, (idx, _p, fname, is_color) in enumerate(normalized_chunk)
         )
         state_block = (
             f"Compressed state from previous chunk:\n{prev_chunk_state.strip()}\n\n"
@@ -434,9 +463,10 @@ class LocalVLMClient:
                     "4. `scene_hint`: concise scene tag (if top & bottom panels switch locations, name both like 'beach_volleyball -> office').\n"
                     "5. `is_scene_transition`: true if location/time/outfit changes mid-page OR from the previous page.\n"
                     "6. `dialogue_snippets`: verbatim key dialogue lines read character-by-character from speech bubbles in the original script (do NOT translate or guess phonetically; max 10 items).\n"
-                    "7. `visible_outfits`: exact clothing CUT and details visibly drawn (e.g. 'two-piece midriff-baring beach volleyball sports top and bikini-cut athletic briefs', 'high school blazer with ribbon and pleated skirt', 'red track singlet #115').\n"
+                    "7. `visible_outfits`: exact clothing CUT, gender, hair length/style (e.g. 'female, short cropped black hair'), and details visibly drawn (e.g. 'two-piece midriff-baring beach volleyball sports top and bikini-cut athletic briefs', 'high school blazer with ribbon and pleated skirt', 'red track singlet #115'). Also note objectively drawn body build/proportions when prominent (bust/chest volume, waist-to-hip ratio, hip/thigh fullness, shoulder width, muscle tone — never euphemize to 'average build').\n"
                     "8. `visible_environment`: exact location, indoor vs outdoor, ground/floor material — examine ground texture carefully (e.g. splashing sand/outdoor dirt vs flat wooden floorboards, open sky/stadium bleachers vs enclosed indoor ceiling) and describe ONLY what is actually visible.\n"
-                    "9. `beat_summary`: concise 1-2 sentence plot/action summary.\n\n"
+                    "9. `beat_summary`: concise 1-2 sentence plot/action summary.\n"
+                    "10. `color_palette_observations`: REQUIRED on [OFFICIAL COLOR PAGE] pages (empty list on monochrome pages). List exact official colors per story/character, e.g. 'Cracked Crystal / Akira Kase: hair=jet black short crop, eyes=dark brown, skin=sun-kissed tan, beach volleyball top=<exact primary color + trim>, briefs=<exact color>, blazer=<exact color>, ribbon=<exact color>'. NEVER merge colors across two different stories!\n\n"
                     "Return JSON with exactly these keys:\n"
                     "{\n"
                     '  "pages": [\n'
@@ -449,7 +479,8 @@ class LocalVLMClient:
                     '      "dialogue_snippets": [],\n'
                     '      "visible_outfits": [],\n'
                     '      "visible_environment": "",\n'
-                    '      "beat_summary": ""\n'
+                    '      "beat_summary": "",\n'
+                    '      "color_palette_observations": []\n'
                     "    }\n"
                     "  ],\n"
                     '  "chunk_state_summary": "concise <=120 word rolling state: active chapter, current scene, characters seen, and exact boundary facts for the next chunk"\n'
@@ -458,10 +489,11 @@ class LocalVLMClient:
             }
         ]
 
-        for idx, path, fname in chunk_pages:
+        for idx, path, fname, is_color in normalized_chunk:
             uri = encode_image_for_vlm(path, max_side=max_side, quality=84)
+            color_tag = ", OFFICIAL COLOR PAGE" if is_color else ""
             user_content.append(
-                {"type": "text", "text": f"[Image for page_index={idx}, file={fname}]"}
+                {"type": "text", "text": f"[Image for page_index={idx}, file={fname}{color_tag}]"}
             )
             user_content.append({"type": "image_url", "image_url": {"url": uri}})
 
@@ -477,6 +509,8 @@ class LocalVLMClient:
         raw_pages = raw.get("pages") or []
         notes_by_idx: dict[int, PageScanNote] = {}
         expected_set = set(expected_indices)
+
+        color_flag_by_idx = {idx: is_color for idx, _, _, is_color in normalized_chunk}
 
         for pos, item in enumerate(raw_pages):
             if not isinstance(item, dict):
@@ -512,13 +546,24 @@ class LocalVLMClient:
                 ][:8],
                 visible_environment=str(item.get("visible_environment", "")).strip(),
                 beat_summary=str(item.get("beat_summary", "")).strip(),
+                is_color_page=color_flag_by_idx.get(mapped_idx, False),
+                color_palette_observations=[
+                    str(x).strip()
+                    for x in (item.get("color_palette_observations") or [])
+                    if str(x).strip()
+                ][:12],
             )
 
         # Guarantee every page in the chunk has a note entry.
         notes = [
             notes_by_idx.get(
                 idx,
-                PageScanNote(page_index=idx, page_role="story", beat_summary=""),
+                PageScanNote(
+                    page_index=idx,
+                    page_role="story",
+                    beat_summary="",
+                    is_color_page=color_flag_by_idx.get(idx, False),
+                ),
             )
             for idx in expected_indices
         ]
@@ -547,17 +592,20 @@ class LocalVLMClient:
             "0-based [start_page, end_page] bounds.\n"
             "3. Assign every character ONLY the `chapter_ids` where they ACTUALLY appear in story pages — "
             "NEVER mix a cover-only character from story B into story A!\n"
-            "4. Keep physical `appearance` strictly separate from `wardrobe_by_scene` (keyed by `scene_id`).\n"
+            "4. Keep physical `appearance` strictly separate from `wardrobe_by_scene` (keyed by `scene_id`) and `canonical_palette` (official colors). Record exact drawn physique/body proportions objectively in `appearance` (bust/chest volume, waist-to-hip ratio, hip/thigh fullness, shoulder width, muscular definition, posture) — NEVER euphemize distinctive curves or musculature to 'average build'.\n"
+            "4b. Aggregate ALL `color_palette_observations` from official color pages (`is_color_page=true`) into each matching character's `canonical_palette` dict (keys like `hair`, `eyes`, `skin`, `beach_top`, `beach_bottoms`, `blazer`, `ribbon`). Match strictly by story/character — NEVER borrow a color from another story in an anthology, and NEVER invent monochrome 'grey' if an official color page reveals the real color!\n"
             "5. If a single page contains an intra-page scene transition (e.g. outdoor beach volleyball top -> "
             "indoor office school uniform bottom), create TWO SceneRecords whose page ranges both include that page.\n"
             "6. Build a clean multilingual `glossary` (proper nouns, school names, character names, coaches, sports/terms) "
             f"with translations for: {', '.join(langs)}.\n"
+            "CONCISE JSON RULE: Keep every summary/description concise (<= 25 words), include at most 12 core glossary entries, "
+            "and omit anonymous background extras/crowd members.\n"
             "Respond strictly with a single valid JSON object."
         )
 
         user_text = (
             f"Per-page scan notes ({len(notes_payload)} pages, 0-based page_index):\n"
-            f"{json.dumps(notes_payload, ensure_ascii=False, indent=2)}\n"
+            f"{json.dumps(notes_payload, ensure_ascii=False)}\n"
             f"{f'\nExisting user notes:\n{manual_notes}' if manual_notes.strip() else ''}\n\n"
             "Return JSON with exact keys:\n"
             "{\n"
@@ -597,7 +645,14 @@ class LocalVLMClient:
             '      "chapter_ids": ["ch1"],\n'
             '      "gender_and_pronouns": "female (she/her)",\n'
             '      "speech_style": "athletic, composed, slightly guarded",\n'
-            '      "appearance": "short cropped dark hair, dark sharp eyes, athletic build (physical traits ONLY)",\n'
+            '      "appearance": "short cropped dark hair, dark sharp eyes, exact physique proportions (bust/chest volume, waist-to-hip ratio, hip/thigh fullness, shoulder width, muscular definition — physical traits ONLY, never average build)",\n'
+            '      "canonical_palette": {\n'
+            '        "hair": "jet black",\n'
+            '        "eyes": "dark brown",\n'
+            '        "skin": "warm sun-kissed tan",\n'
+            '        "beach_top": "exact color from official color page",\n'
+            '        "beach_bottoms": "exact color from official color page"\n'
+            '      },\n'
             '      "wardrobe_by_scene": {\n'
             '        "ch1_s1_beach": "two-piece midriff-baring beach volleyball sports top + bikini-cut bottoms",\n'
             '        "ch1_s2_office": "high school blazer, white dress shirt, ribbon tie, pleated skirt"\n'
@@ -620,7 +675,7 @@ class LocalVLMClient:
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_text},
             ],
-            max_tokens=3000,
+            max_tokens=8192,
             temperature=0.2,
         )
 
@@ -666,6 +721,11 @@ class LocalVLMClient:
                 gender_and_pronouns=str(ch.get("gender_and_pronouns", "")).strip(),
                 speech_style=str(ch.get("speech_style", "")).strip(),
                 appearance=str(ch.get("appearance", "")).strip(),
+                canonical_palette={
+                    str(k).strip(): str(v).strip()
+                    for k, v in (ch.get("canonical_palette") or {}).items()
+                    if str(k).strip() and str(v).strip()
+                },
                 wardrobe_by_scene={
                     str(k).strip(): str(v).strip()
                     for k, v in (ch.get("wardrobe_by_scene") or {}).items()
@@ -726,6 +786,7 @@ class LocalVLMClient:
         has_style_ref: bool = False,
         target_language: str = "",
         extra_guidance: str = "",
+        detected_panels: list[Any] | None = None,
     ) -> PagePlan:
         """Analyze one manga page with chapter-isolated rolling context and write a grounded edit prompt."""
         target_style = custom_style.strip() if style.id == "custom" else style.style_directive
@@ -753,10 +814,41 @@ class LocalVLMClient:
             "NEVER hallucinate an outfit, bib number, or indoor/outdoor setting from a cover page or another chapter! "
             "If the top panel and bottom panels show DIFFERENT settings or outfits (an intra-page transition), "
             "explicitly describe each panel's distinct setting, lighting, and outfit in BOTH panel_breakdown and edit_prompt. "
+            "STRICT SILHOUETTE & PROPORTION LOCK: Mandate matching <image1>'s exact drawn pixel contours for every character — "
+            "bust/chest volume, waist-to-hip ratio, hip/thigh fullness, shoulder width, muscle tone, and foreshortened perspective. "
+            "NEVER normalize, slim down, or flatten characters into generic actor proportions. "
+            "VISUAL SUBJECT, GENDER, HAIR & PROP LOCK: Identify WHO is ACTUALLY DRAWN in each panel strictly from the artwork "
+            "(gender, age, short cropped hair vs long hair, facing direction/back-turned pose, and key props like a flying volleyball). "
+            "NEVER draw an off-screen person merely mentioned in speech bubbles (e.g. if a female player's dialogue mentions 'Coach Onoda', "
+            "DO NOT turn her into a middle-aged man!). Apply each character's `Official Color Palette` from `BookMemory` to garments "
+            "actually drawn in the panel — NEVER default to monochrome 'grey' when an official color page defines the real color! "
             "Your negative_prompt MUST NEVER contradict what is visible on the page (e.g., never write 'outdoor' or "
             "'bright daylight' on an outdoor beach page, and never write 'indoor' on an indoor office page). "
             "Respond strictly with a single valid JSON object."
         )
+
+        panel_layout_hint = ""
+        if detected_panels:
+            lines = [
+                f"- Panel {dp.panel_index}: norm_bbox={dp.norm_bbox}"
+                for dp in detected_panels
+            ]
+            panel_layout_hint = (
+                f"\nDetected Panel Crops ({len(detected_panels)} panels in reading order — "
+                "each panel will be rendered SEPARATELY at full 1024px resolution!):\n"
+                + "\n".join(lines)
+                + "\nFor EVERY panel_breakdown entry, write a self-contained English `edit_prompt` "
+                "describing ONLY that single panel (exact pose, natural 5-finger hands, crisp anatomy, "
+                "exact clothing cut, ground texture, lighting, and removing all speech bubbles/text). "
+                "MANDATORY: Include an explicit STRICT SILHOUETTE & PROPORTION LOCK clause matching <image1> "
+                "pixel contours (bust/chest volume, narrow/defined waist, hip/thigh fullness, shoulder width, "
+                "muscle tone, and foreshortened camera perspective — do NOT shrink, slim, or flatten). "
+                "MANDATORY: Include an explicit VISUAL SUBJECT, GENDER, HAIR & PROP LOCK naming the exact gender, "
+                "age, hair length (e.g. short cropped black hair, NOT ponytail), facing direction, and foreground props "
+                "(e.g. airborne volleyball) ACTUALLY DRAWN in this panel — NEVER substitute a person mentioned only in dialogue! "
+                "Use the character's Official Color Palette from BookMemory instead of monochrome 'grey'. "
+                "NEVER leak clothes or locations from another panel!\n"
+            )
 
         user_prompt = (
             f"Page {page_index + 1} of {total_pages} (0-based page_index={page_index}).\n"
@@ -765,19 +857,24 @@ class LocalVLMClient:
             f"{f'Lighting hint: {style.lighting_hint}' if style.lighting_hint else ''}\n"
             f"Text / Bubble rendering rule: {text_rule}\n"
             f"{ref_note}\n"
+            f"{panel_layout_hint}"
             f"{f'Additional director guidance / repair instructions: {extra_guidance.strip()}\n' if extra_guidance.strip() else ''}"
             f"{f'\nBookMemory Context Slice:\n{context_text}\n' if context_text else ''}\n"
             "Think step-by-step inside the JSON fields in this EXACT order before writing edit_prompt:\n"
             "1. `page_role` (cover | frontispiece | chapter_title | story | credits | extra | blank)\n"
             "2. `chapter_id` and primary `scene_id` (matching the active BookMemory slice if applicable)\n"
             "3. `dialogue_read`: list of visible dialogue lines read verbatim from the page\n"
-            "4. `panel_breakdown`: one object per visible panel (top-to-bottom, right-to-left) documenting "
-            "ACTUAL location, indoor_or_outdoor, ground_material, lighting, exact characters_and_outfits, and action\n"
-            "5. `color_decisions`: locked color mapping dict (e.g. {'akira_top': 'warm athletic orange', 'akira_bottoms': 'matte black', 'sand': 'sun-bleached pale gold'})\n"
+            "4. `panel_breakdown`: one object per visible panel (matching the detected panel order when given) documenting "
+            "ACTUAL location, indoor_or_outdoor, ground_material, lighting, exact characters_and_outfits, action, "
+            "and a self-contained single-panel English `edit_prompt` (starting with 'Convert this manga panel into ...')\n"
+            "5. `color_decisions`: locked color mapping dict inheriting from BookMemory's `Official Color Palette` "
+            "whenever available (NEVER leave garments as 'grey' when an official color page gives the true color!)\n"
             "6. `edit_prompt`: detailed concrete English prompt starting with 'Convert this manga page into ...' "
-            "describing EACH panel distinctly (especially if there is a scene/outfit transition!), accurate colors "
-            "from `color_decisions`, real-world materials, and exact text/bubble handling rule (max 280 words).\n"
-            "7. `negative_prompt`: comma-separated artifacts/wrong mediums to avoid (ZERO conflicts with panel_breakdown!).\n\n"
+            "including a STRICT SILHOUETTE & PROPORTION LOCK matching <image1> pixel contours (bust/chest volume, "
+            "waist, hips, thighs, shoulder width, muscle tone, foreshortened perspective), describing EACH panel "
+            "distinctly (especially if there is a scene/outfit transition!), accurate colors "
+            "from `color_decisions`, real-world materials, and exact text/bubble handling rule (max 300 words).\n"
+            "7. `negative_prompt`: comma-separated artifacts/wrong mediums to avoid (include mutated hands, extra fingers, fused limbs, waxy plastic skin, blurry faces, altered body proportions, flattened silhouette, slimmed down physique; ZERO conflicts with panel_breakdown!).\n\n"
             "Return JSON with exact keys:\n"
             "{\n"
             '  "page_role": "story",\n'
@@ -792,7 +889,8 @@ class LocalVLMClient:
             '      "ground_material": "",\n'
             '      "lighting": "",\n'
             '      "characters_and_outfits": [],\n'
-            '      "action": ""\n'
+            '      "action": "",\n'
+            '      "edit_prompt": "Convert this manga panel into ..."\n'
             "    }\n"
             "  ],\n"
             '  "color_decisions": {},\n'
@@ -815,7 +913,7 @@ class LocalVLMClient:
                     ],
                 },
             ],
-            max_tokens=2000,
+            max_tokens=4096,
         )
 
         edit_prompt = str(raw.get("edit_prompt", "")).strip()
@@ -834,13 +932,21 @@ class LocalVLMClient:
                     str(x).strip() for x in (p.get("characters_and_outfits") or []) if str(x).strip()
                 ],
                 action=str(p.get("action", "")).strip(),
+                edit_prompt=str(p.get("edit_prompt", "")).strip(),
+                bbox=list(detected_panels[i].bbox) if (detected_panels and i < len(detected_panels)) else [],
             )
             for i, p in enumerate(raw.get("panel_breakdown") or [])
             if isinstance(p, dict)
         ]
 
+        quality_neg = (
+            "mutated hands, extra fingers, fused limbs, waxy plastic skin, blurry faces, "
+            "altered body proportions, flattened silhouette, slimmed down physique"
+        )
         neg_raw = ",".join(
-            p.strip() for p in (style.negative_prompt, str(raw.get("negative_prompt", ""))) if p.strip()
+            p.strip()
+            for p in (style.negative_prompt, quality_neg, str(raw.get("negative_prompt", "")))
+            if p.strip()
         )
         neg_clean = sanitize_negative_prompt(neg_raw, panel_breakdown, page_role=role)
 

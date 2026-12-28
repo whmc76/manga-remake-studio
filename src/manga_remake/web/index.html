@@ -338,6 +338,20 @@
               <input id="cfg-cfg" type="number" min="0" max="20" step="0.1">
             </div>
           </div>
+          <label class="check-row">
+            <input id="cfg-panel-by-panel" type="checkbox" checked>
+            <span>逐格高清重绘并拼回（消除多格糊图与烂手）</span>
+          </label>
+          <label class="field-label" for="cfg-routing-mode">内容分级路由策略</label>
+          <select id="cfg-routing-mode">
+            <option value="auto">自动（全年龄可走云端，成人/泳装强制本地无审查）</option>
+            <option value="local_only">仅本地无审查（Qwen4 Heretic + ComfyUI）</option>
+            <option value="cloud_only">优先云端官方 API</option>
+          </select>
+          <label class="field-label" for="cfg-cloud-llm-url">可选云端 VLM Base URL（全年龄自动使用）</label>
+          <input id="cfg-cloud-llm-url" type="url" placeholder="留空仅用本地">
+          <label class="field-label" for="cfg-cloud-llm-model">可选云端 VLM 模型 ID</label>
+          <input id="cfg-cloud-llm-model" type="text" placeholder="例如：gpt-4.1 / gemini-2.5-pro">
           <label class="field-label" for="cfg-font-path">自定义排版字体路径（留空自动探测系统 CJK 字体）</label>
           <input id="cfg-font-path" type="text" placeholder="自动探测 NotoSansCJK / 微软雅黑 / PingFang">
           <label class="field-label" for="cfg-output">输出根目录</label>

@@ -31,6 +31,8 @@ Manga Folder / CBZ / Upload
 - **轻量化多轮 Agent Harness (`src/manga_remake/harness/`)**: 零重型框架依赖，基于原生 OpenAI `tool_calls`（并兼容纯文本 JSON 工具调用回退），内置 `ToolRegistry`、`ContextManager`（自动裁剪旧图像节省 KV-cache、超预算反应式压缩历史上下文、严格保持 tool_call/tool 配对）、持久 JSONL 轨迹（`harness_runs/*.jsonl`）与重渲染次数熔断保护。
 - **三阶段显存卸载与 GPU 协作移交 (`gpu_lease.py` + `pipeline.py`)**: 严格按「**Phase 1: VLM 批量规划与翻译 → 卸载 LLM 显存 → Phase 2: 申请协作式 GPU 租约并由 ComfyUI 热显存批量作图 → `POST /free` 显式卸载显存 → Phase 3: VLM 介入视觉审核与局部修复**」调度，单卡不爆显存、零重复加载模型（无协调器时自动无感退化为直连模式）。
 - **无审查 / Heretic 本地模型优先 (`llm_client.py` + `builders.py`)**: 未显式指定模型时，VLM 与 ComfyUI `CLIPLoader` 均自动优先匹配 `heretic` / `abliterated` / `uncensored` 变体（如 `qwen3vl_8b_int8_convrot_heretic.safetensors`），忠实还原泳装/运动服/成人漫画原作视觉事实，避免过度拒绝或改衣。
+- **内容分级混合自动路由 (`router.py`)**: 全年龄作品可自动路由至官方云端 API（Helium / OpenAI / Gemini）；检测到成人/R18/泳装内容（或云端触发安全拒绝）时，**强制无缝回落至本地无审查模型栈**，兼顾速度、成本与隐私。
+- **逐格高清重绘 + 局部 2x 超采样排版 (`panels.py` + `typesetter.py`)**: 默认启用 `qwen_image_21_hq`（20 步 CFG 4.0，无 4 步糊图 LoRA），通过递归 XY-cut 自动切分每页分镜并逐格按完整 `1024px` 渲染后精确拼回；排版器改用逐气泡局部 2x 超采样合成，速度提升约 5–6 倍。
 - **全片理解与篇章隔离记忆 (`memory.py`)**: Map 阶段按 4 页滚动批扫描（区分 `cover / frontispiece / story / credits`，强制记录真实服装剪裁、地面材质与同页转场），Reduce 阶段合成权威 `BookMemory`（章节边界、按 `chapter_ids` 严格隔离的角色、按 `scene_id` 隔离的服装映射、多语言术语表 `glossary`）。
 - **底图重绘与多语言清晰排版彻底解耦 (`translator.py` + `typesetter.py`)**: ComfyUI 只生成一次干净无字底图（`pages_clean/`），确定性 2x 超采样 Pillow 排版引擎按目标语言输出清晰锐利气泡与文字（`pages_final/<lang>/`）。支持中文/日文竖排、英文/韩文自动断词换行与窄竖框横向重平衡，Web GUI 修改译文后 **0.1 秒内无 GPU 即时重排**。
 - **同场景视觉锚定 + 统一清单 v2 (`pipeline.py`)**: 仅沿用同一 `scene_id` 正文页作为 ComfyUI `<image2>` 参考，严禁使用封面/彩插；`ProjectManifest` v2 自动迁移旧 v1 清单并兼容读取 `~/.manga-restyle/config.json`。
@@ -59,12 +61,14 @@ pip install -e ".[dev]"
 任意兼容 OpenAI `/v1/chat/completions`（支持 `image_url`）的本地服务均可接入（推荐支持原生 `tool_calls`）：
 
 - **本机公共推理服务 (`local-inference`)**: 默认自动探测 `http://127.0.0.1:30500/v1`（当前服务 `ggg/qwen3.8:27b`，已验证原生 `tool_calls`）。
-- **直接用 `llama-server` 启动 Qwen4-35B-A3B 多模态**:
+- **Qwen4-35B-A3B + Heretic-v3 无审查 LoRA（推荐零降级本地方案，需 `llama.cpp >= b13758` 支持 `qwen4` pre-tokenizer）**:
   ```powershell
-  llama-server.exe `
+  # 需 llama.cpp b13758+（较旧的 b11960/b12900 会报错 unknown pre-tokenizer type: 'qwen4'）
+  E:\WorkSpace\local-inference\bin-b13758-cuda-13.5-x64\llama-server.exe `
     --model "E:\WorkSpace\models\LLM\unsloth\Qwen4-35B-A3B-GGUF\UD-IQ4_XS\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf" `
+    --lora "E:\WorkSpace\models\LLM\unsloth\Qwen4-35B-A3B-GGUF\lora\Qwen4-35B-A3B-Uncensored-Heretic-v3-LoRA.gguf" `
     --mmproj "E:\WorkSpace\models\LLM\unsloth\Qwen4-35B-A3B-GGUF\mmproj-F16.gguf" `
-    --ctx-size 32768 --n-gpu-layers 999 --flash-attn on `
+    --ctx-size 32768 --n-gpu-layers 999 --flash-attn on --reasoning-budget 0 --jinja `
     --host 127.0.0.1 --port 8080
   ```
 

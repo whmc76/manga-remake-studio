@@ -58,6 +58,8 @@ class CooperativeGpuLease:
                 continue
 
     async def __aenter__(self) -> "CooperativeGpuLease":
+        if os.environ.get("MANGA_REMAKE_SKIP_GPU_LEASE") == "1":
+            return self
         client = httpx.AsyncClient(timeout=httpx.Timeout(10.0))
         if not await self._coordinator_online(client):
             await client.aclose()

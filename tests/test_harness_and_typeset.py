@@ -308,10 +308,137 @@ async def test_three_phase_vram_unload_in_render_pages(tmp_path: Path) -> None:
          patch.object(pipe.comfy, "probe", side_effect=fake_probe), \
          patch.object(pipe.comfy, "upload_image", new_callable=AsyncMock, return_value="u.png"), \
          patch.object(pipe.comfy, "execute_workflow", new_callable=AsyncMock, side_effect=RuntimeError("boom")), \
-         patch.object(pipe.comfy, "free_vram", side_effect=fake_free), \
-         patch("manga_remake.pipeline.CooperativeGpuLease.__aenter__", new_callable=AsyncMock) as _le, \
-         patch("manga_remake.pipeline.CooperativeGpuLease.__aexit__", new_callable=AsyncMock) as _lx:
+         patch.object(pipe.comfy, "free_vram", side_effect=fake_free):
         await pipe.render_pages([0], force=True)
 
     # Even when ComfyUI fails mid-batch, LLM VRAM was unloaded first AND ComfyUI /free ran in finally.
     assert events == ["vlm_unload", "comfy_free"]
+
+
+def test_panel_detector_and_recompositor(tmp_path: Path) -> None:
+    import io
+    from manga_remake.panels import composite_panels_to_page, crop_panel, detect_manga_panels
+
+    page = tmp_path / "four_panel.png"
+    im = Image.new("RGB", (800, 1100), (255, 255, 255))
+    from PIL import ImageDraw
+    d = ImageDraw.Draw(im)
+    # Top full panel + bottom right + bottom left upper + bottom left lower
+    d.rectangle([20, 20, 780, 480], fill=(120, 140, 160))
+    d.rectangle([410, 510, 780, 1080], fill=(140, 120, 160))
+    d.rectangle([20, 510, 380, 780], fill=(160, 140, 120))
+    d.rectangle([20, 810, 380, 1080], fill=(120, 160, 140))
+    im.save(page)
+
+    panels = detect_manga_panels(page)
+    assert len(panels) == 4
+    rendered = []
+    for p in panels:
+        raw = crop_panel(page, p)
+        with Image.open(io.BytesIO(raw)) as pim:
+            buf = io.BytesIO()
+            pim.resize((256, 256)).save(buf, format="PNG")
+            rendered.append((p, buf.getvalue()))
+    out = composite_panels_to_page(page, rendered, tmp_path / "composited.png")
+    assert out.exists()
+    with Image.open(out) as cim:
+        assert cim.size == (800, 1100)
+
+
+def test_hybrid_content_router() -> None:
+    from manga_remake.router import infer_content_rating, is_cloud_refusal_error, resolve_route
+
+    assert infer_content_rating("Cracked Crystal", "Adult (18+)") == "adult_r18"
+    assert infer_content_rating("Beach Day", "swimsuit bikini volleyball", has_scanned_content=True) == "mature_ecchi"
+    assert infer_content_rating("Yotsuba", "slice of life comedy", has_scanned_content=True) == "all_ages"
+
+    cfg_cloud = AppConfig(
+        routing_mode="auto",
+        cloud_llm_base_url="https://api.example.com/v1",
+        cloud_image_backend="openai_image",
+    )
+    assert resolve_route(cfg_cloud, "all_ages", purpose="vlm").target == "cloud"
+    assert resolve_route(cfg_cloud, "all_ages", purpose="image").target == "cloud"
+    # Adult/mature MUST ALWAYS route locally even when cloud keys are set!
+    assert resolve_route(cfg_cloud, "adult_r18", purpose="vlm").target == "local"
+    assert resolve_route(cfg_cloud, "adult_r18", purpose="image").target == "local"
+    assert resolve_route(cfg_cloud, "mature_ecchi", purpose="vlm").target == "local"
+    assert resolve_route(cfg_cloud, "mature_ecchi", purpose="image").target == "local"
+    assert is_cloud_refusal_error(RuntimeError("HTTP 400 content_policy_violation: blocked")) is True
+    assert is_cloud_refusal_error(RuntimeError("timeout")) is False
+
+
+@pytest.mark.asyncio
+async def test_detect_language_and_zero_llm_same_lang_skip() -> None:
+    from manga_remake.translator import (
+        detect_language_from_texts,
+        languages_match,
+        translate_existing_bubbles,
+    )
+
+    assert detect_language_from_texts(["それはすごいですね！"]) == "ja"
+    assert detect_language_from_texts(["정말 멋진 스파이크야!"]) == "ko"
+    assert detect_language_from_texts(["這場官方大賽真是太精彩了"]) == "zh-TW"
+    assert detect_language_from_texts(["这场官方大赛真是太精彩了"]) == "zh-CN"
+    assert detect_language_from_texts(["What a brilliant spike by Akira!"]) == "en"
+    assert languages_match("zh-CN", "zh-CN") is True
+    assert languages_match("zh-TW", "zh-CN") is False
+    assert languages_match("ja", "keep_original") is True
+
+    bubbles = [
+        BubbleItem(
+            id="b1",
+            bbox=[0.1, 0.1, 0.3, 0.3],
+            source_text="这场官方大赛真是太精彩了",
+            translations={},
+        )
+    ]
+    fake_vlm = LocalVLMClient()
+    with patch.object(fake_vlm, "chat_json", new_callable=AsyncMock) as mock_chat:
+        out = await translate_existing_bubbles(
+            fake_vlm,
+            bubbles,
+            ContextSlice(page_index=0),
+            target_language="zh-CN",
+            detected_source_language="zh-CN",
+        )
+    assert mock_chat.await_count == 0
+    assert out[0].translations["zh-CN"] == "这场官方大赛真是太精彩了"
+
+
+def test_qwen21_multi_anchor_workflow_and_prompt_binding() -> None:
+    from manga_remake.pipeline import _compose_anchor_bound_prompt, _is_portrait_anchor_candidate
+    from manga_remake.workflows import ResolvedModels, build_qwen21_workflow
+
+    models = ResolvedModels(
+        unet_name="u.safetensors",
+        clip_name="c.safetensors",
+        vae_name="v.safetensors",
+    )
+    wf = build_qwen21_workflow(
+        models=models,
+        prompt="Convert panel",
+        negative_prompt="anime",
+        page_image_name="p1.png",
+        ref_image_name="scene_beach.png",
+        extra_ref_image_names=["char_akira.png"],
+        seed=7,
+        steps=20,
+        cfg=2.8,
+        use_lightning=False,
+    )
+    enc = wf["8"]["inputs"]
+    assert enc["images.image_1"] == ["6", 0]
+    assert enc["images.image_2"] == ["7", 0]
+    assert enc["images.image_3"] == ["20", 0]
+    assert wf["20"]["inputs"]["image"] == "char_akira.png"
+
+    bound_both = _compose_anchor_bound_prompt("Panel text", has_scene_anchor=True, has_char_anchor=True)
+    assert "<image2>" in bound_both and "<image3>" in bound_both
+
+    bound_char = _compose_anchor_bound_prompt("Office panel", has_scene_anchor=False, has_char_anchor=False, same_role_as_image2="char")
+    assert "do NOT copy <image2>'s clothing" in bound_char
+
+    from manga_remake.memory import PanelDetail
+    assert _is_portrait_anchor_candidate(PanelDetail(panel_index=2, action="close-up portrait of Akira")) is True
+    assert _is_portrait_anchor_candidate(PanelDetail(panel_index=1, action="rear view from behind diving")) is False

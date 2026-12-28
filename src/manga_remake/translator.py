@@ -15,6 +15,66 @@ from .styles import LANGUAGE_NAMES
 BubbleType = Literal["speech", "thought", "narration", "sfx"]
 TextOrientation = Literal["vertical", "horizontal"]
 
+_TRAD_CHARS = set("這為說沒灘澤瀨練學賽個們會來時還過後關裡點廣機體變對與從經無發應動開頭問實長門業進聲")
+_SIMP_CHARS = set("这为说没滩泽濑练学赛个们会来时还过后关里点广机体变对与从经无发应动开头问实长门业进声")
+
+
+def _normalize_lang_code(code: str) -> str:
+    c = str(code or "").strip().replace("_", "-").lower()
+    if not c:
+        return ""
+    if c in ("zh-tw", "zh-hk", "zh-hant", "tc", "traditional"):
+        return "zh-TW"
+    if c in ("zh-cn", "zh-sg", "zh-hans", "zh", "sc", "simplified"):
+        return "zh-CN"
+    if c.startswith("ja") or c == "jp":
+        return "ja"
+    if c.startswith("ko") or c == "kr":
+        return "ko"
+    if c.startswith("en"):
+        return "en"
+    return code.strip()
+
+
+def detect_language_from_texts(texts: list[str], fallback: str = "") -> str:
+    """Deterministically detect source language from dialogue strings (zero LLM calls)."""
+    joined = " ".join(str(t or "") for t in texts).strip()
+    if not joined:
+        return _normalize_lang_code(fallback)
+
+    kana = sum(1 for ch in joined if ("\u3040" <= ch <= "\u30ff") or ("\u31f0" <= ch <= "\u31ff"))
+    hangul = sum(1 for ch in joined if "\uac00" <= ch <= "\ud7af")
+    han = sum(1 for ch in joined if "\u4e00" <= ch <= "\u9fff")
+    latin = sum(1 for ch in joined if ("a" <= ch.lower() <= "z"))
+
+    if hangul >= 2 and hangul >= kana:
+        return "ko"
+    if kana >= 2:
+        return "ja"
+    if han >= 2:
+        trad_hits = sum(1 for ch in joined if ch in _TRAD_CHARS)
+        simp_hits = sum(1 for ch in joined if ch in _SIMP_CHARS)
+        if trad_hits > simp_hits:
+            return "zh-TW"
+        if simp_hits > trad_hits:
+            return "zh-CN"
+        fb = _normalize_lang_code(fallback)
+        return fb if fb in ("zh-TW", "zh-CN", "ja") else "zh-CN"
+    if latin >= 4:
+        return "en"
+    return _normalize_lang_code(fallback)
+
+
+def languages_match(source_lang: str, target_lang: str) -> bool:
+    """Return True when no translation is needed (keep_original or same normalized language)."""
+    tgt = _normalize_lang_code(target_lang)
+    if not tgt or tgt.lower() == "keep_original":
+        return True
+    src = _normalize_lang_code(source_lang)
+    if not src:
+        return False
+    return src == tgt
+
 
 class BubbleItem(BaseModel):
     """Normalized dialogue bubble with multilingual cached translations."""
@@ -142,11 +202,17 @@ async def extract_and_translate_bubbles(
     page_path: Path,
     context_slice: ContextSlice,
     target_language: str = "zh-CN",
+    detected_source_language: str = "",
 ) -> list[BubbleItem]:
-    """Detect speech/thought/narration bubbles with bbox_1000 and translate in one VLM pass."""
+    """Detect speech/thought/narration bubbles with bbox_1000 and translate in one VLM pass.
+
+    When ``detected_source_language`` matches ``target_language``, skips translation
+    and runs OCR + bounding-box detection only so original wording is preserved.
+    """
     lang_label = LANGUAGE_NAMES.get(target_language, target_language)
     context_text = context_slice.to_prompt_text(target_language)
-    need_translation = bool(target_language and target_language != "keep_original")
+    same_lang = languages_match(detected_source_language, target_language)
+    need_translation = bool(target_language and target_language != "keep_original" and not same_lang)
 
     system_prompt = (
         "You are a precision manga letterer, OCR specialist, and literary translator. "
@@ -203,7 +269,12 @@ async def extract_and_translate_bubbles(
         temperature=0.2,
     )
     items = raw.get("bubbles") or []
-    return clean_bubbles(items, target_language=target_language)
+    bubbles = clean_bubbles(items, target_language=target_language)
+    if same_lang and target_language and target_language != "keep_original":
+        for b in bubbles:
+            if b.source_text.strip() and not b.translations.get(target_language):
+                b.translations[target_language] = b.source_text.strip()
+    return bubbles
 
 
 async def translate_existing_bubbles(
@@ -211,12 +282,24 @@ async def translate_existing_bubbles(
     bubbles: list[BubbleItem],
     context_slice: ContextSlice,
     target_language: str,
+    detected_source_language: str = "",
 ) -> list[BubbleItem]:
-    """Fast text-only contextual translation for already-detected bubbles (no image re-upload)."""
+    """Fast text-only contextual translation for already-detected bubbles (no image re-upload).
+
+    Performs ZERO LLM calls when ``detected_source_language`` already matches ``target_language``.
+    """
     if not bubbles:
         return []
     if not target_language or target_language == "keep_original":
-        return [b.model_copy() for b in bubbles]
+        return [b.model_copy(deep=True) for b in bubbles]
+    if languages_match(detected_source_language, target_language):
+        copied: list[BubbleItem] = []
+        for b in bubbles:
+            cb = b.model_copy(deep=True)
+            if cb.source_text.strip():
+                cb.translations[target_language] = cb.source_text.strip()
+            copied.append(cb)
+        return copied
 
     lang_label = LANGUAGE_NAMES.get(target_language, target_language)
     context_text = context_slice.to_prompt_text(target_language)

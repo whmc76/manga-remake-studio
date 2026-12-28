@@ -17,13 +17,23 @@ from pydantic import BaseModel, Field, model_validator
 
 from .comfy_client import ComfyUIClient
 from .config import AppConfig
-from .gpu_lease import CooperativeGpuLease
 from .llm_client import LocalVLMClient
-from .memory import NON_STORY_ROLES, BookMemory, PageRole, PanelDetail
+from .memory import (
+    NON_STORY_ROLES,
+    BookMemory,
+    PageRole,
+    PanelDetail,
+    detect_color_page,
+    sanitize_negative_prompt,
+)
+from .panels import DetectedPanel, composite_panels_to_page, crop_panel, detect_manga_panels
+from .router import infer_content_rating, is_cloud_refusal_error, resolve_route
 from .styles import TextMode, get_style, migrate_bubble_policy_to_text_mode
 from .translator import (
     BubbleItem,
+    detect_language_from_texts,
     extract_and_translate_bubbles,
+    languages_match,
     translate_existing_bubbles,
 )
 from .typesetter import render_typeset_page
@@ -172,6 +182,8 @@ class ProjectManifest(BaseModel):
     book_memory: BookMemory = Field(default_factory=BookMemory)
     reference_image_path: str = ""
     use_scene_anchor_ref: bool = True
+    scene_anchors: dict[str, str] = Field(default_factory=dict)
+    character_anchors: dict[str, str] = Field(default_factory=dict)
     pages: list[PageRecord] = Field(default_factory=list)
     updated_at: float = Field(default_factory=time.time)
 
@@ -249,6 +261,50 @@ class ProjectManifest(BaseModel):
     @classmethod
     def load(cls, path: Path) -> "ProjectManifest":
         return cls.model_validate_json(path.read_text(encoding="utf-8"))
+
+
+def _is_portrait_anchor_candidate(panel_meta: PanelDetail | None) -> bool:
+    """Prefer clear front/close-up/mid-shot single-character panels as character identity anchors."""
+    if panel_meta is None:
+        return False
+    blob = f"{panel_meta.action} {' '.join(panel_meta.characters_and_outfits)} {panel_meta.edit_prompt}".lower()
+    if any(bad in blob for bad in ("from behind", "rear view", "back turned", "extreme close-up of a female athlete's lower")):
+        return False
+    return any(
+        good in blob
+        for good in ("close-up", "medium shot", "mid-shot", "portrait", "face", "upper body")
+    )
+
+
+def _compose_anchor_bound_prompt(
+    base_prompt: str,
+    *,
+    has_scene_anchor: bool,
+    has_char_anchor: bool,
+    same_role_as_image2: str = "",
+) -> str:
+    """Bind semantic roles of <image2>/<image3> explicitly so cross-scene anchors never leak old outfits."""
+    notes: list[str] = []
+    if has_scene_anchor and has_char_anchor:
+        notes.append(
+            "REFERENCE ANCHOR BINDING: Match <image2> ONLY for environment color grading, lighting, and ground/material texture; "
+            "match <image3> ONLY for the character's facial identity, hair length/style, skin tone, and body proportions. "
+            "Keep composition, pose, camera angle, and scene-specific clothing strictly from <image1> and this prompt."
+        )
+    elif same_role_as_image2 == "char":
+        notes.append(
+            "CHARACTER IDENTITY ANCHOR: Match <image2> ONLY for the returning character's face, hair length/style, skin tone, "
+            "and body proportions — do NOT copy <image2>'s clothing, setting, or lighting! "
+            "Keep composition, pose, outfit, and environment strictly from <image1> and this prompt."
+        )
+    elif has_scene_anchor or same_role_as_image2 == "scene":
+        notes.append(
+            "SCENE CONTINUITY ANCHOR: Match <image2> for consistent lighting, color grading, garment palette, and environment "
+            "materials, while strictly preserving the exact layout, pose, and framing of <image1>."
+        )
+    if not notes:
+        return base_prompt
+    return f"{base_prompt.strip()}\n\n" + " ".join(notes)
 
 
 def select_scene_anchor_page(
@@ -489,6 +545,24 @@ class MangaPipeline:
             timeout_seconds=config.comfy_timeout_seconds,
         )
 
+    def _active_vlm_for(self, force_local: bool = False) -> LocalVLMClient:
+        decision = resolve_route(
+            self.config,
+            self.manifest.book_memory.content_rating,
+            purpose="vlm",
+            force_local=force_local,
+        )
+        if decision.target == "cloud":
+            return LocalVLMClient(
+                base_url=self.config.cloud_llm_base_url,
+                api_key=self.config.cloud_llm_api_key or "cloud",
+                model=self.config.cloud_llm_model,
+                max_image_side=self.config.llm_max_image_side,
+                temperature=self.config.llm_temperature,
+                timeout_seconds=self.config.llm_timeout_seconds,
+            )
+        return self.vlm
+
     def _emit_status(self, **payload: Any) -> None:
         self.emit(payload)
 
@@ -504,12 +578,57 @@ class MangaPipeline:
         cancel_event: asyncio.Event | None = None,
         force: bool = False,
     ) -> BookMemory:
-        """Map-Reduce whole-book understanding with chunked scanning and atomic checkpoints."""
+        """Map-Reduce whole-book understanding with color-page discovery, chunked scanning, and checkpoints."""
+        total_pages = len(self.manifest.pages)
         targets = (
             self._validate_indices(page_indices)
             if page_indices
-            else list(range(len(self.manifest.pages)))
+            else list(range(total_pages))
         )
+
+        # Detect all official full-color pages across the book so monochrome chapters inherit real palettes.
+        color_pages: list[int] = []
+        for pg in self.manifest.pages:
+            try:
+                is_color, _ratio = detect_color_page(Path(pg.source_path))
+                if is_color:
+                    color_pages.append(pg.index)
+            except Exception:
+                continue
+        color_set = set(color_pages)
+        self.manifest.book_memory.color_reference_pages = color_pages
+
+        # When scanning a subset of pages, automatically pull in up to 4 unscanned color reference pages
+        # (prioritizing leading covers/frontispieces + color pages inside/adjacent to the target range).
+        if page_indices and color_pages:
+            existing_scanned_now = set(self.manifest.book_memory.scanned_pages)
+            leading = [i for i in color_pages if i < 2]
+            t_min, t_max = min(targets), max(targets)
+            nearby = sorted(
+                (i for i in color_pages if i not in leading),
+                key=lambda i: 0 if (t_min <= i <= t_max) else min(abs(i - t_min), abs(i - t_max)),
+            )
+            extra_candidates = leading + nearby
+            target_set = set(targets)
+            added: list[int] = []
+            for cp in extra_candidates:
+                if cp in target_set:
+                    continue
+                if cp in existing_scanned_now and not force:
+                    continue
+                added.append(cp)
+                if len(added) >= 4:
+                    break
+            if added:
+                targets = sorted(target_set | set(added))
+                self._emit_status(
+                    type="stage",
+                    stage="understand",
+                    current=0,
+                    total=1,
+                    message=f"自动发现并纳入彩页配色参考：{[i + 1 for i in added]}（全书共 {len(color_pages)} 张彩页）",
+                )
+
         existing_scanned = set(self.manifest.book_memory.scanned_pages)
         to_scan = targets if force else [i for i in targets if i not in existing_scanned]
 
@@ -523,7 +642,12 @@ class MangaPipeline:
                     raise asyncio.CancelledError("Book understanding cancelled.")
                 batch = to_scan[c_idx * chunk_size : (c_idx + 1) * chunk_size]
                 chunk_pages = [
-                    (i, Path(self.manifest.pages[i].source_path), self.manifest.pages[i].filename)
+                    (
+                        i,
+                        Path(self.manifest.pages[i].source_path),
+                        self.manifest.pages[i].filename,
+                        i in color_set,
+                    )
                     for i in batch
                 ]
                 self._emit_status(
@@ -535,7 +659,7 @@ class MangaPipeline:
                 )
                 notes, prev_state = await self.vlm.scan_pages_chunk(
                     chunk_pages=chunk_pages,
-                    total_pages=len(self.manifest.pages),
+                    total_pages=total_pages,
                     prev_chunk_state=prev_state,
                     max_side=self.config.understand_max_side,
                 )
@@ -559,13 +683,25 @@ class MangaPipeline:
             stage="understand",
             current=1,
             total=1,
-            message="正在执行 Reduce 汇总：生成章节隔离的 BookMemory 与多语言术语表...",
+            message="正在执行 Reduce 汇总：生成章节隔离的 BookMemory、官方彩页配色与多语言术语表...",
         )
         all_notes = self.manifest.book_memory.page_notes
         memory = await self.vlm.synthesize_book_memory(
             page_notes=all_notes,
             manual_notes=self.manifest.book_memory.manual_notes,
             target_languages=["zh-CN", "en"],
+        )
+        memory.color_reference_pages = color_pages
+        genre_blob = " ".join(c.genre_and_tone for c in memory.chapters)
+        notes_blob = " ".join(
+            f"{n.visible_environment} {' '.join(n.visible_outfits)} {n.beat_summary}"
+            for n in memory.page_notes
+        )
+        memory.content_rating = infer_content_rating(
+            book_title=f"{self.manifest.name} {memory.book_title}",
+            genre_and_tone=genre_blob,
+            page_notes_text=notes_blob,
+            has_scanned_content=bool(memory.page_notes),
         )
         self.manifest.book_memory = memory
 
@@ -652,18 +788,45 @@ class MangaPipeline:
                 has_ref = bool(
                     self.manifest.reference_image_path or self.manifest.use_scene_anchor_ref
                 )
-                plan = await self.vlm.plan_page_edit(
-                    page_path=src_path,
-                    page_index=idx,
-                    total_pages=len(self.manifest.pages),
-                    style=style,
-                    text_mode=self.manifest.text_mode,
-                    context_slice=ctx_slice,
-                    custom_style=self.manifest.custom_style,
-                    has_style_ref=has_ref,
-                    target_language=self.manifest.target_language,
-                    extra_guidance=extra_guidance,
+                detected_panels = (
+                    detect_manga_panels(src_path)
+                    if (self.config.panel_by_panel and page.page_role not in NON_STORY_ROLES)
+                    else []
                 )
+                active_vlm = self._active_vlm_for()
+                try:
+                    plan = await active_vlm.plan_page_edit(
+                        page_path=src_path,
+                        page_index=idx,
+                        total_pages=len(self.manifest.pages),
+                        style=style,
+                        text_mode=self.manifest.text_mode,
+                        context_slice=ctx_slice,
+                        custom_style=self.manifest.custom_style,
+                        has_style_ref=has_ref,
+                        target_language=self.manifest.target_language,
+                        extra_guidance=extra_guidance,
+                        detected_panels=detected_panels if len(detected_panels) >= 2 else None,
+                    )
+                except Exception as exc:
+                    if active_vlm is not self.vlm and is_cloud_refusal_error(exc):
+                        self.manifest.book_memory.content_rating = "mature_ecchi"
+                        self.manifest.save()
+                        plan = await self.vlm.plan_page_edit(
+                            page_path=src_path,
+                            page_index=idx,
+                            total_pages=len(self.manifest.pages),
+                            style=style,
+                            text_mode=self.manifest.text_mode,
+                            context_slice=ctx_slice,
+                            custom_style=self.manifest.custom_style,
+                            has_style_ref=has_ref,
+                            target_language=self.manifest.target_language,
+                            extra_guidance=extra_guidance,
+                            detected_panels=detected_panels if len(detected_panels) >= 2 else None,
+                        )
+                    else:
+                        raise
                 page.elapsed_vlm_s = round(time.monotonic() - t0, 2)
                 page.page_role = plan.page_role
                 page.page_type = plan.page_role
@@ -732,6 +895,19 @@ class MangaPipeline:
         indices = self._validate_indices(page_indices)
         lang = target_language or self.manifest.target_language
 
+        if self.manifest.text_mode in (
+            TextMode.PRESERVE_ORIGINAL_BUBBLES,
+            TextMode.CLEAN_TEXTLESS,
+        ):
+            self._emit_status(
+                type="stage",
+                stage="translate",
+                current=len(indices),
+                total=len(indices),
+                message=f"当前排版模式为 {self.manifest.text_mode.value}，跳过气泡翻译阶段（0 次 LLM 调用）",
+            )
+            return
+
         for pos, idx in enumerate(indices, start=1):
             if cancel_event and cancel_event.is_set():
                 raise asyncio.CancelledError("Translation cancelled.")
@@ -758,10 +934,51 @@ class MangaPipeline:
                 )
                 continue
 
+            note = self.manifest.book_memory.note_for_page(idx)
+            sample_texts: list[str] = []
+            if has_bubbles:
+                sample_texts.extend(b.source_text for b in page.bubbles)
+            if page.dialogue_read:
+                sample_texts.extend(page.dialogue_read)
+            if note and note.dialogue_snippets:
+                sample_texts.extend(note.dialogue_snippets)
+            detected_src = detect_language_from_texts(
+                sample_texts,
+                fallback=self.manifest.book_memory.source_language,
+            )
+            same_lang = languages_match(detected_src, lang)
+
+            if has_bubbles and same_lang and not force:
+                for b in page.bubbles:
+                    if b.source_text.strip():
+                        b.translations[lang] = b.source_text.strip()
+                page.elapsed_translate_s = 0.0
+                self.manifest.save()
+                if (
+                    auto_retypeset
+                    and page.clean_output_path
+                    and Path(page.clean_output_path).exists()
+                ):
+                    self.retypeset_page(idx, target_language=lang)
+                self._emit_status(
+                    type="page_skipped",
+                    stage="translate",
+                    index=idx,
+                    current=pos,
+                    total=len(indices),
+                    message=f"检测到源语言与目标语言一致（{detected_src}），零 LLM 调用直接复用：{page.filename}",
+                )
+                continue
+
             prev_status = page.status
             page.status = "translating"
             page.error = ""
             self.manifest.save()
+            status_msg = (
+                f"检测到源语言与目标语言一致（{detected_src}），跳过翻译仅定位气泡框：{page.filename}"
+                if same_lang
+                else f"翻译气泡第 {pos}/{len(indices)} 页：{page.filename} ({detected_src or 'auto'} -> {lang})"
+            )
             self._emit_status(
                 type="page_update",
                 stage="translate",
@@ -769,7 +986,7 @@ class MangaPipeline:
                 status="translating",
                 current=pos,
                 total=len(indices),
-                message=f"翻译气泡第 {pos}/{len(indices)} 页：{page.filename} -> {lang}",
+                message=status_msg,
             )
 
             t0 = time.monotonic()
@@ -785,6 +1002,7 @@ class MangaPipeline:
                         page.bubbles,
                         context_slice=ctx_slice,
                         target_language=lang,
+                        detected_source_language=detected_src,
                     )
                 else:
                     updated_bubbles = await extract_and_translate_bubbles(
@@ -792,6 +1010,7 @@ class MangaPipeline:
                         Path(page.source_path),
                         context_slice=ctx_slice,
                         target_language=lang,
+                        detected_source_language=detected_src,
                     )
 
                 page.bubbles = updated_bubbles
@@ -944,100 +1163,333 @@ class MangaPipeline:
         clean_dir.mkdir(parents=True, exist_ok=True)
         orig_final_dir.mkdir(parents=True, exist_ok=True)
 
-        async with CooperativeGpuLease(cancel_event=cancel_event):
-            try:
-                uploaded_ref_name: str | None = None
-                if self.manifest.reference_image_path and Path(self.manifest.reference_image_path).exists():
-                    ref_p = Path(self.manifest.reference_image_path)
-                    uploaded_ref_name = await self.comfy.upload_image(
-                        comfy_url, ref_p, f"ref_{self.manifest.project_id}_{ref_p.name}"
+        try:
+            uploaded_ref_name: str | None = None
+            if self.manifest.reference_image_path and Path(self.manifest.reference_image_path).exists():
+                ref_p = Path(self.manifest.reference_image_path)
+                uploaded_ref_name = await self.comfy.upload_image(
+                    comfy_url, ref_p, f"ref_{self.manifest.project_id}_{ref_p.name}"
+                )
+
+            for pos, idx in enumerate(indices, start=1):
+                if cancel_event and cancel_event.is_set():
+                    raise asyncio.CancelledError("Rendering cancelled.")
+                page = self.manifest.pages[idx]
+
+                if (
+                    text_mode in (TextMode.TRANSLATE_RETYPESET, TextMode.CLEAN_TEXTLESS)
+                    and page.clean_output_path
+                    and Path(page.clean_output_path).exists()
+                    and not force
+                ):
+                    if text_mode == TextMode.TRANSLATE_RETYPESET:
+                        self.retypeset_page(idx, target_language=lang)
+                    self._emit_status(
+                        type="page_skipped",
+                        stage="render",
+                        index=idx,
+                        current=pos,
+                        total=len(indices),
+                        message=f"复用已有无字底图：{page.filename}",
                     )
+                    continue
 
-                for pos, idx in enumerate(indices, start=1):
-                    if cancel_event and cancel_event.is_set():
-                        raise asyncio.CancelledError("Rendering cancelled.")
-                    page = self.manifest.pages[idx]
+                if (
+                    text_mode == TextMode.PRESERVE_ORIGINAL_BUBBLES
+                    and page.final_outputs.get("original")
+                    and Path(page.final_outputs["original"]).exists()
+                    and not force
+                ):
+                    self._emit_status(
+                        type="page_skipped",
+                        stage="render",
+                        index=idx,
+                        current=pos,
+                        total=len(indices),
+                        message=f"跳过已完成渲染：{page.filename}",
+                    )
+                    continue
 
-                    if (
-                        text_mode in (TextMode.TRANSLATE_RETYPESET, TextMode.CLEAN_TEXTLESS)
-                        and page.clean_output_path
-                        and Path(page.clean_output_path).exists()
-                        and not force
-                    ):
-                        if text_mode == TextMode.TRANSLATE_RETYPESET:
-                            self.retypeset_page(idx, target_language=lang)
-                        self._emit_status(
-                            type="page_skipped",
-                            stage="render",
-                            index=idx,
-                            current=pos,
-                            total=len(indices),
-                            message=f"复用已有无字底图：{page.filename}",
-                        )
-                        continue
-
-                    if (
-                        text_mode == TextMode.PRESERVE_ORIGINAL_BUBBLES
-                        and page.final_outputs.get("original")
-                        and Path(page.final_outputs["original"]).exists()
-                        and not force
-                    ):
-                        self._emit_status(
-                            type="page_skipped",
-                            stage="render",
-                            index=idx,
-                            current=pos,
-                            total=len(indices),
-                            message=f"跳过已完成渲染：{page.filename}",
-                        )
-                        continue
-
-                    if not page.edit_prompt.strip():
-                        page.status = "error"
-                        page.error = "Missing edit prompt; run page analysis first."
-                        self.manifest.save()
-                        self._emit_status(
-                            type="page_update",
-                            stage="render",
-                            index=idx,
-                            status="error",
-                            current=pos,
-                            total=len(indices),
-                            error=page.error,
-                        )
-                        continue
-
-                    page.status = "rendering"
-                    page.error = ""
+                if not page.edit_prompt.strip():
+                    page.status = "error"
+                    page.error = "Missing edit prompt; run page analysis first."
                     self.manifest.save()
                     self._emit_status(
                         type="page_update",
                         stage="render",
                         index=idx,
-                        status="rendering",
+                        status="error",
                         current=pos,
                         total=len(indices),
-                        message=f"ComfyUI 渲染第 {pos}/{len(indices)} 页：{page.filename}",
+                        error=page.error,
                     )
+                    continue
 
-                    t0 = time.monotonic()
-                    try:
-                        src_path = Path(page.source_path)
+                page.status = "rendering"
+                page.error = ""
+                self.manifest.save()
+                self._emit_status(
+                    type="page_update",
+                    stage="render",
+                    index=idx,
+                    status="rendering",
+                    current=pos,
+                    total=len(indices),
+                    message=f"ComfyUI 渲染第 {pos}/{len(indices)} 页：{page.filename}",
+                )
+
+                t0 = time.monotonic()
+                try:
+                    src_path = Path(page.source_path)
+                    seed = (
+                        page.seed
+                        if page.seed is not None and self.config.seed_mode == "fixed"
+                        else (
+                            self.config.base_seed + idx
+                            if self.config.seed_mode == "fixed"
+                            else random.randint(1, 2**31 - 1)
+                        )
+                    )
+                    page.seed = seed
+
+                    def _on_prog(pinfo: dict[str, Any]) -> None:
+                        self._emit_status(
+                            type="comfy_progress",
+                            stage="render",
+                            index=idx,
+                            current=pos,
+                            total=len(indices),
+                            **pinfo,
+                        )
+
+                    def _build_wf(
+                        prompt_text: str,
+                        neg_text: str,
+                        up_page: str,
+                        up_ref: str | None,
+                        item_seed: int,
+                        prefix: str,
+                        extra_refs: list[str] | None = None,
+                    ) -> dict[str, Any]:
+                        if use_custom:
+                            if not self.config.custom_workflow_path:
+                                raise ValueError("workflow_preset='custom' requires custom_workflow_path.")
+                            return build_custom_workflow(
+                                self.config.custom_workflow_path,
+                                {
+                                    "{{PROMPT}}": prompt_text,
+                                    "{{NEGATIVE_PROMPT}}": neg_text,
+                                    "{{IMAGE_1}}": up_page,
+                                    "{{IMAGE_2}}": up_ref or "",
+                                    "{{SEED}}": item_seed,
+                                    "{{STEPS}}": self.config.steps,
+                                    "{{CFG}}": self.config.cfg,
+                                    "{{RESOLUTION}}": self.config.resolution,
+                                },
+                            )
+                        if self.config.workflow_preset == "qwen_image_edit_plus":
+                            assert models is not None
+                            return build_qwen_edit_plus_workflow(
+                                models=models,
+                                prompt=prompt_text,
+                                negative_prompt=neg_text,
+                                page_image_name=up_page,
+                                ref_image_name=up_ref,
+                                seed=item_seed,
+                                steps=self.config.steps,
+                                cfg=self.config.cfg,
+                                sampler_name=self.config.sampler_name,
+                                scheduler=self.config.scheduler,
+                                lora_strength=self.config.lora_strength,
+                                filename_prefix=prefix,
+                            )
+                        assert models is not None
+                        is_lightning = self.config.workflow_preset == "qwen_image_21_lightning"
+                        steps = 4 if (is_lightning and self.config.steps == 20) else self.config.steps
+                        cfg_val = 1.0 if (is_lightning and self.config.cfg in (2.8, 4.0)) else self.config.cfg
+                        return build_qwen21_workflow(
+                            models=models,
+                            prompt=prompt_text,
+                            negative_prompt=neg_text,
+                            page_image_name=up_page,
+                            ref_image_name=up_ref,
+                            extra_ref_image_names=extra_refs,
+                            seed=item_seed,
+                            steps=steps,
+                            cfg=cfg_val,
+                            sampler_name=self.config.sampler_name,
+                            scheduler=self.config.scheduler,
+                            resolution=self.config.resolution,
+                            use_lightning=is_lightning,
+                            lora_strength=self.config.lora_strength,
+                            cache_device=self.config.cache_device,
+                            cache_dtype=self.config.cache_dtype,
+                            use_cache_node=bool(probe["has_qwen21_cache"]),
+                            filename_prefix=prefix,
+                        )
+
+                    detected_panels: list[DetectedPanel] = []
+                    if (
+                        self.config.panel_by_panel
+                        and page.page_role not in NON_STORY_ROLES
+                        and text_mode != TextMode.PRESERVE_ORIGINAL_BUBBLES
+                    ):
+                        detected_panels = detect_manga_panels(src_path)
+
+                    if len(detected_panels) >= 2:
+                        anchors_dir = Path(self.manifest.output_dir) / "anchors"
+                        anchors_dir.mkdir(parents=True, exist_ok=True)
+                        ch_prefix = page.chapter_id or "default"
+                        lead_char_key = (
+                            re.sub(r"[^\w\-]+", "_", page.characters_present[0].lower()).strip("_")
+                            if page.characters_present
+                            else "lead"
+                        ) or "lead"
+                        char_anchor_key = f"{ch_prefix}:{lead_char_key}"
+                        uploaded_cache: dict[str, str] = {}
+
+                        async def _upload_cached(local_path_str: str, remote_name: str) -> str | None:
+                            if not local_path_str or not Path(local_path_str).exists():
+                                return None
+                            if local_path_str not in uploaded_cache:
+                                uploaded_cache[local_path_str] = await self.comfy.upload_image(
+                                    comfy_url, Path(local_path_str), remote_name
+                                )
+                            return uploaded_cache[local_path_str]
+
+                        rendered_pairs: list[tuple[DetectedPanel, bytes]] = []
+                        panel_anchors: dict[str, str] = {}
+                        for p_i, dp in enumerate(detected_panels):
+                            if cancel_event and cancel_event.is_set():
+                                raise asyncio.CancelledError("Rendering cancelled.")
+                            p_meta = (
+                                page.panel_breakdown[p_i]
+                                if p_i < len(page.panel_breakdown)
+                                else None
+                            )
+                            p_prompt = (
+                                p_meta.edit_prompt.strip()
+                                if (p_meta and p_meta.edit_prompt.strip())
+                                else page.edit_prompt
+                            )
+                            p_neg = (
+                                sanitize_negative_prompt(page.negative_prompt, [p_meta])
+                                if p_meta
+                                else page.negative_prompt
+                            )
+                            p_crop = crop_panel(src_path, dp)
+                            up_panel = await self.comfy.upload_image(
+                                comfy_url,
+                                p_crop,
+                                f"panel_{self.manifest.project_id}_{idx:04d}_p{dp.panel_index}.png",
+                            )
+                            scene_key = ""
+                            if p_meta:
+                                raw_sk = f"{p_meta.indoor_or_outdoor}:{(p_meta.location or '').lower().split(',')[0].strip()}"
+                                scene_key = re.sub(r"[^\w:\-]+", "_", raw_sk).strip("_")
+                            global_scene_key = f"{ch_prefix}:{scene_key}" if scene_key else ""
+
+                            scene_ref_up: str | None = None
+                            char_ref_up: str | None = None
+                            if self.manifest.use_scene_anchor_ref and not uploaded_ref_name:
+                                if scene_key and scene_key in panel_anchors:
+                                    scene_ref_up = panel_anchors[scene_key]
+                                elif global_scene_key and global_scene_key in self.manifest.scene_anchors:
+                                    s_slug = re.sub(r"[^\w]+", "_", global_scene_key).strip("_")
+                                    scene_ref_up = await _upload_cached(
+                                        self.manifest.scene_anchors[global_scene_key],
+                                        f"sanchor_{self.manifest.project_id}_{s_slug}.png",
+                                    )
+                                if char_anchor_key in self.manifest.character_anchors:
+                                    c_slug = re.sub(r"[^\w]+", "_", char_anchor_key).strip("_")
+                                    char_ref_up = await _upload_cached(
+                                        self.manifest.character_anchors[char_anchor_key],
+                                        f"canchor_{self.manifest.project_id}_{c_slug}.png",
+                                    )
+
+                            active_ref = uploaded_ref_name
+                            extra_refs: list[str] = []
+                            same_role = ""
+                            if not active_ref:
+                                if scene_ref_up and char_ref_up and scene_ref_up != char_ref_up:
+                                    active_ref = scene_ref_up
+                                    extra_refs = [char_ref_up]
+                                elif scene_ref_up:
+                                    active_ref = scene_ref_up
+                                    same_role = "scene"
+                                elif char_ref_up:
+                                    active_ref = char_ref_up
+                                    same_role = "char"
+
+                            bound_prompt = _compose_anchor_bound_prompt(
+                                p_prompt,
+                                has_scene_anchor=bool(scene_ref_up and not uploaded_ref_name),
+                                has_char_anchor=bool(extra_refs),
+                                same_role_as_image2=same_role,
+                            )
+
+                            self._emit_status(
+                                type="page_update",
+                                stage="render",
+                                index=idx,
+                                status="rendering",
+                                current=pos,
+                                total=len(indices),
+                                message=f"ComfyUI 高清逐格渲染 {page.filename} · 第 {p_i + 1}/{len(detected_panels)} 格...",
+                            )
+                            p_bytes, _meta = await self.comfy.execute_workflow(
+                                comfy_url,
+                                _build_wf(
+                                    bound_prompt,
+                                    p_neg,
+                                    up_panel,
+                                    active_ref,
+                                    seed + p_i,
+                                    f"manga_remake/{self.manifest.project_id}_{idx:04d}_p{dp.panel_index}",
+                                    extra_refs=extra_refs or None,
+                                ),
+                                on_progress=_on_prog,
+                                cancel_event=cancel_event,
+                            )
+                            rendered_pairs.append((dp, p_bytes))
+
+                            if scene_key and scene_key not in panel_anchors:
+                                panel_anchors[scene_key] = await self.comfy.upload_image(
+                                    comfy_url,
+                                    p_bytes,
+                                    f"panchor_{self.manifest.project_id}_{idx:04d}_p{dp.panel_index}.png",
+                                )
+                            if page.page_role not in NON_STORY_ROLES and global_scene_key:
+                                if global_scene_key not in self.manifest.scene_anchors:
+                                    s_slug = re.sub(r"[^\w]+", "_", global_scene_key).strip("_")
+                                    s_file = anchors_dir / f"scene_{s_slug}.png"
+                                    s_file.write_bytes(p_bytes)
+                                    self.manifest.scene_anchors[global_scene_key] = str(s_file)
+                                    if scene_key in panel_anchors:
+                                        uploaded_cache[str(s_file)] = panel_anchors[scene_key]
+                            if (
+                                page.page_role not in NON_STORY_ROLES
+                                and char_anchor_key not in self.manifest.character_anchors
+                                and _is_portrait_anchor_candidate(p_meta)
+                            ):
+                                c_slug = re.sub(r"[^\w]+", "_", char_anchor_key).strip("_")
+                                c_file = anchors_dir / f"char_{c_slug}.png"
+                                c_file.write_bytes(p_bytes)
+                                self.manifest.character_anchors[char_anchor_key] = str(c_file)
+                                self.manifest.save()
+
+                        stem = Path(page.filename).stem
+                        clean_file = clean_dir / f"{idx:04d}_{stem}.png"
+                        composite_panels_to_page(src_path, rendered_pairs, clean_file)
+                        page.clean_output_path = str(clean_file)
+                        if text_mode == TextMode.CLEAN_TEXTLESS:
+                            page.output_path = str(clean_file)
+                        else:
+                            self.retypeset_page(idx, target_language=lang)
+                    else:
                         uploaded_page = await self.comfy.upload_image(
                             comfy_url, src_path, f"page_{self.manifest.project_id}_{idx:04d}.png"
                         )
-
-                        seed = (
-                            page.seed
-                            if page.seed is not None and self.config.seed_mode == "fixed"
-                            else (
-                                self.config.base_seed + idx
-                                if self.config.seed_mode == "fixed"
-                                else random.randint(1, 2**31 - 1)
-                            )
-                        )
-                        page.seed = seed
-
                         active_ref = uploaded_ref_name
                         if not active_ref and self.manifest.use_scene_anchor_ref:
                             anchor_page = select_scene_anchor_page(self.manifest, page)
@@ -1049,75 +1501,16 @@ class MangaPipeline:
                                     f"anchor_{self.manifest.project_id}_{anchor_page.scene_id}.png",
                                 )
 
-                        if use_custom:
-                            if not self.config.custom_workflow_path:
-                                raise ValueError("workflow_preset='custom' requires custom_workflow_path.")
-                            workflow = build_custom_workflow(
-                                self.config.custom_workflow_path,
-                                {
-                                    "{{PROMPT}}": page.edit_prompt,
-                                    "{{NEGATIVE_PROMPT}}": page.negative_prompt,
-                                    "{{IMAGE_1}}": uploaded_page,
-                                    "{{IMAGE_2}}": active_ref or "",
-                                    "{{SEED}}": seed,
-                                    "{{STEPS}}": self.config.steps,
-                                    "{{CFG}}": self.config.cfg,
-                                    "{{RESOLUTION}}": self.config.resolution,
-                                },
-                            )
-                        elif self.config.workflow_preset == "qwen_image_edit_plus":
-                            assert models is not None
-                            workflow = build_qwen_edit_plus_workflow(
-                                models=models,
-                                prompt=page.edit_prompt,
-                                negative_prompt=page.negative_prompt,
-                                page_image_name=uploaded_page,
-                                ref_image_name=active_ref,
-                                seed=seed,
-                                steps=self.config.steps,
-                                cfg=self.config.cfg,
-                                sampler_name=self.config.sampler_name,
-                                scheduler=self.config.scheduler,
-                                lora_strength=self.config.lora_strength,
-                                filename_prefix=f"manga_remake/{self.manifest.project_id}_{idx:04d}",
-                            )
-                        else:
-                            assert models is not None
-                            is_lightning = self.config.workflow_preset == "qwen_image_21_lightning"
-                            steps = self.config.steps if not is_lightning or self.config.steps != 20 else 4
-                            workflow = build_qwen21_workflow(
-                                models=models,
-                                prompt=page.edit_prompt,
-                                negative_prompt=page.negative_prompt,
-                                page_image_name=uploaded_page,
-                                ref_image_name=active_ref,
-                                seed=seed,
-                                steps=steps,
-                                cfg=self.config.cfg,
-                                sampler_name=self.config.sampler_name,
-                                scheduler=self.config.scheduler,
-                                resolution=self.config.resolution,
-                                use_lightning=is_lightning,
-                                lora_strength=self.config.lora_strength,
-                                cache_device=self.config.cache_device,
-                                cache_dtype=self.config.cache_dtype,
-                                use_cache_node=bool(probe["has_qwen21_cache"]),
-                                filename_prefix=f"manga_remake/{self.manifest.project_id}_{idx:04d}",
-                            )
-
-                        def _on_prog(pinfo: dict[str, Any]) -> None:
-                            self._emit_status(
-                                type="comfy_progress",
-                                stage="render",
-                                index=idx,
-                                current=pos,
-                                total=len(indices),
-                                **pinfo,
-                            )
-
                         img_bytes, _meta = await self.comfy.execute_workflow(
                             comfy_url,
-                            workflow,
+                            _build_wf(
+                                page.edit_prompt,
+                                page.negative_prompt,
+                                uploaded_page,
+                                active_ref,
+                                seed,
+                                f"manga_remake/{self.manifest.project_id}_{idx:04d}",
+                            ),
                             on_progress=_on_prog,
                             cancel_event=cancel_event,
                         )
@@ -1142,50 +1535,50 @@ class MangaPipeline:
                             else:
                                 self.retypeset_page(idx, target_language=lang)
 
-                        page.status = "done"
-                        page.elapsed_comfy_s = round(time.monotonic() - t0, 2)
-                        self.manifest.save()
-                        self._emit_status(
-                            type="page_update",
-                            stage="render",
-                            index=idx,
-                            status="done",
-                            current=pos,
-                            total=len(indices),
-                            output_ready=True,
-                            seed=page.seed,
-                            elapsed_comfy_s=page.elapsed_comfy_s,
-                            elapsed_typeset_s=page.elapsed_typeset_s,
-                            message=f"已完成重绘：{page.filename} ({page.elapsed_comfy_s}s)",
-                        )
-                    except asyncio.CancelledError:
-                        page.status = "analyzed" if page.edit_prompt else "pending"
-                        self.manifest.save()
-                        raise
-                    except Exception as exc:
-                        page.status = "error"
-                        page.error = str(exc)
-                        self.manifest.save()
-                        self._emit_status(
-                            type="page_update",
-                            stage="render",
-                            index=idx,
-                            status="error",
-                            current=pos,
-                            total=len(indices),
-                            error=page.error,
-                            message=f"渲染失败 {page.filename}: {exc}",
-                        )
-            finally:
-                # Phase 2 -> Phase 3 boundary: ALWAYS unload ComfyUI VRAM before returning GPU.
-                await self.comfy.free_vram(comfy_url)
-                self._emit_status(
-                    type="stage",
-                    stage="vram_handoff",
-                    current=len(indices),
-                    total=len(indices),
-                    message="ComfyUI 批量渲染完成，已通过 /free 卸载显存，交还 VLM 审核",
-                )
+                    page.status = "done"
+                    page.elapsed_comfy_s = round(time.monotonic() - t0, 2)
+                    self.manifest.save()
+                    self._emit_status(
+                        type="page_update",
+                        stage="render",
+                        index=idx,
+                        status="done",
+                        current=pos,
+                        total=len(indices),
+                        output_ready=True,
+                        seed=page.seed,
+                        elapsed_comfy_s=page.elapsed_comfy_s,
+                        elapsed_typeset_s=page.elapsed_typeset_s,
+                        message=f"已完成重绘：{page.filename} ({page.elapsed_comfy_s}s)",
+                    )
+                except asyncio.CancelledError:
+                    page.status = "analyzed" if page.edit_prompt else "pending"
+                    self.manifest.save()
+                    raise
+                except Exception as exc:
+                    page.status = "error"
+                    page.error = str(exc)
+                    self.manifest.save()
+                    self._emit_status(
+                        type="page_update",
+                        stage="render",
+                        index=idx,
+                        status="error",
+                        current=pos,
+                        total=len(indices),
+                        error=page.error,
+                        message=f"渲染失败 {page.filename}: {exc}",
+                    )
+        finally:
+            # Phase 2 -> Phase 3 boundary: ALWAYS unload ComfyUI VRAM before returning GPU.
+            await self.comfy.free_vram(comfy_url)
+            self._emit_status(
+                type="stage",
+                stage="vram_handoff",
+                current=len(indices),
+                total=len(indices),
+                message="ComfyUI 批量渲染完成，已通过 /free 卸载显存，交还 VLM 审核",
+            )
 
     async def auto_convert(
         self,

@@ -108,6 +108,7 @@ def build_manga_tools(
             "target_language": m.target_language,
             "text_mode": m.text_mode.value,
             "use_scene_anchor_ref": m.use_scene_anchor_ref,
+            "color_reference_pages": list(bm.color_reference_pages),
             "scanned_pages_count": len(bm.scanned_pages),
             "chapters_count": len(bm.chapters),
             "scenes_count": len(bm.scenes),

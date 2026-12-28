@@ -9,6 +9,8 @@ const state = {
   outputLayer: "final",
   eventSource: null,
   harnessLines: [],
+  healthTimer: null,
+  healthDebounce: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -55,20 +57,65 @@ async function api(url, options = {}) {
   return res.json();
 }
 
+function formatFriendlyError(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  if (s.includes("truncated at max_tokens")) return "模型输出过长被截断（已自动扩容，请查看右侧日志）";
+  if (s.includes("Malformed JSON") || s.includes("Could not locate JSON")) return "模型返回 JSON 格式异常（完整原文见右侧日志）";
+  if (s.includes("unreachable") || s.includes("Connection refused") || s.includes("ConnectError")) return "后端服务未连接或正在切换模型，点击顶部状态灯重测";
+  if (s.includes("HTTP 409")) return "已有任务正在运行，请等待完成或先取消";
+  if (s.includes("not installed")) return "ComfyUI 缺少必需模型权重，请检查设置";
+  return s.length > 96 ? `${s.slice(0, 96)}…` : s;
+}
+
 function setMessage(text, detail = "", isError = false) {
-  $("job-message").textContent = text;
+  const raw = String(text || "");
+  const display = isError ? formatFriendlyError(raw) : raw;
+  $("job-message").textContent = display;
+  $("job-message").title = raw;
   $("job-message").style.color = isError ? "var(--err)" : "";
   $("job-detail").textContent = detail;
 }
 
-function appendHarnessLog(line) {
-  state.harnessLines.push(line);
-  if (state.harnessLines.length > 60) {
-    state.harnessLines.shift();
+function appendHarnessLog(line, addTimestamp = true) {
+  if (!line) return;
+  let entry = String(line);
+  if (addTimestamp && !/^\[\d{2}:\d{2}:\d{2}\]/.test(entry)) {
+    const now = new Date();
+    const hh = String(now.getHours()).padStart(2, "0");
+    const mm = String(now.getMinutes()).padStart(2, "0");
+    const ss = String(now.getSeconds()).padStart(2, "0");
+    entry = `[${hh}:${mm}:${ss}] ${entry}`;
+  }
+  state.harnessLines.push(entry);
+  if (state.harnessLines.length > 80) {
+    state.harnessLines = state.harnessLines.slice(-80);
   }
   const el = $("harness-log");
   el.textContent = state.harnessLines.join("\n");
   el.scrollTop = el.scrollHeight;
+}
+
+function scheduleHealthRefresh() {
+  if (state.healthDebounce) clearTimeout(state.healthDebounce);
+  state.healthDebounce = setTimeout(() => {
+    refreshHealth();
+  }, 600);
+}
+
+function pickInitialPageIndex(project) {
+  if (!project || !(project.pages || []).length) return 0;
+  try {
+    const saved = sessionStorage.getItem(`mrs_active_${project.project_id}`);
+    if (saved !== null) {
+      const n = parseInt(saved, 10);
+      if (!Number.isNaN(n) && n >= 0 && n < project.pages.length) return n;
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  const storyIdx = project.pages.findIndex((pg) => pg.page_role === "story");
+  return storyIdx >= 0 ? storyIdx : 0;
 }
 
 function populateDatalist(id, items) {
@@ -84,22 +131,34 @@ function populateDatalist(id, items) {
 async function refreshHealth() {
   try {
     const data = await api("/api/health");
+    const q = data.gpu_queue;
+    const queueHint = q
+      ? `\nGPU 租约活跃: ${(q.active || []).join(", ") || "空闲"}${q.queue?.length ? ` · 排队: ${q.queue.join(", ")}` : ""}`
+      : "";
+
     const llmEl = $("status-llm");
+    llmEl.style.cursor = "pointer";
     if (data.llm.ok) {
       llmEl.dataset.state = "ok";
       llmEl.textContent = `VLM ${data.llm.active_model}`;
+      llmEl.title = `已连接: ${data.llm.base_url}\n模型: ${data.llm.active_model}${queueHint}\n点击重新检测`;
       populateDatalist("llm-model-list", data.llm.models);
     } else {
       llmEl.dataset.state = "error";
       llmEl.textContent = "VLM 未连接";
+      llmEl.title = `VLM 未连接 (${data.llm.base_url || "自动探测"}): ${data.llm.error || "无响应"}${queueHint}\n点击重新检测`;
     }
 
     const comfyEl = $("status-comfy");
+    comfyEl.style.cursor = "pointer";
     if (data.comfy.ok) {
       comfyEl.dataset.state = data.comfy.model_error ? "error" : "ok";
       comfyEl.textContent = data.comfy.model_error
         ? "ComfyUI 缺少模型"
         : `ComfyUI v${data.comfy.version}`;
+      comfyEl.title = data.comfy.model_error
+        ? `ComfyUI (${data.comfy.url}) 缺少模型: ${data.comfy.model_error}\n点击重新检测`
+        : `已连接: ${data.comfy.url}\n版本: v${data.comfy.version}${queueHint}\n点击重新检测`;
       populateDatalist("unet-list", data.comfy.unets);
       populateDatalist("clip-list", data.comfy.clips);
       populateDatalist("vae-list", data.comfy.vaes);
@@ -107,6 +166,7 @@ async function refreshHealth() {
     } else {
       comfyEl.dataset.state = "error";
       comfyEl.textContent = "ComfyUI 未连接";
+      comfyEl.title = `ComfyUI 未连接 (${data.comfy.url || "自动探测"}): ${data.comfy.error || "无响应"}${queueHint}\n点击重新检测`;
     }
   } catch (err) {
     setMessage(`服务检测失败: ${err.message}`, "", true);
@@ -151,15 +211,19 @@ async function loadConfig() {
   $("cfg-llm-model").value = c.llm_model || "";
   $("cfg-llm-side").value = c.llm_max_image_side || 1024;
   $("cfg-comfy-url").value = c.comfy_url || "";
-  $("cfg-preset").value = c.workflow_preset || "qwen_image_21_lightning";
+  $("cfg-preset").value = c.workflow_preset || "qwen_image_21_hq";
   $("cfg-custom-wf").value = c.custom_workflow_path || "";
   $("cfg-unet").value = c.unet_name || "";
   $("cfg-clip").value = c.clip_name || "";
   $("cfg-vae").value = c.vae_name || "";
   $("cfg-lora").value = c.lora_name || "";
   $("cfg-res").value = c.resolution || 1024;
-  $("cfg-steps").value = c.steps || 4;
-  $("cfg-cfg").value = c.cfg ?? 1.0;
+  $("cfg-steps").value = c.steps || 20;
+  $("cfg-cfg").value = Number.isFinite(Number(c.cfg)) ? c.cfg : 2.8;
+  $("cfg-panel-by-panel").checked = c.panel_by_panel !== false;
+  $("cfg-routing-mode").value = c.routing_mode || "auto";
+  $("cfg-cloud-llm-url").value = c.cloud_llm_base_url || "";
+  $("cfg-cloud-llm-model").value = c.cloud_llm_model || "";
   $("cfg-font-path").value = c.font_path || "";
   $("cfg-output").value = c.output_root || "";
 }
@@ -214,6 +278,14 @@ function renderBookMemory(bm) {
     box.appendChild(block);
   };
 
+  const rating = bm.content_rating && bm.content_rating !== "unknown" ? bm.content_rating : "unknown";
+  const routeLabel = (rating === "adult_r18" || rating === "mature_ecchi")
+    ? "本地无审查栈"
+    : ((state.config?.routing_mode === "local_only" || !state.config?.cloud_llm_base_url) ? "本地栈" : "云端官方 API");
+  addBlock(`分级与路由`, [
+    `content_rating: ${rating} → ${routeLabel}`,
+    `彩页参考: ${(bm.color_reference_pages || []).length} 张`,
+  ]);
   addBlock(
     `篇章 (${(bm.chapters || []).length})`,
     (bm.chapters || []).map((c) => `[${c.chapter_id}] ${c.title} (P${c.start_page + 1}-${c.end_page + 1})`)
@@ -226,7 +298,8 @@ function renderBookMemory(bm) {
     `角色 (${(bm.characters || []).length})`,
     (bm.characters || []).map((c) => {
       const wCount = Object.keys(c.wardrobe_by_scene || {}).length;
-      return `${c.canonical_name} [${(c.chapter_ids || []).join(",")}] · ${wCount} 套场景服装`;
+      const pal = Object.entries(c.canonical_palette || {}).map(([k, v]) => `${k}=${v}`).join(", ");
+      return `${c.canonical_name} [${(c.chapter_ids || []).join(",")}] · ${wCount} 套场景服装${pal ? ` · 官方配色: ${pal}` : ""}`;
     })
   );
   addBlock(
@@ -405,6 +478,11 @@ function selectActivePage(index) {
   const p = state.project;
   if (!p || !p.pages[index]) return;
   state.activeIndex = index;
+  try {
+    sessionStorage.setItem(`mrs_active_${p.project_id}`, String(index));
+  } catch {
+    // Ignore storage errors
+  }
   const pg = p.pages[index];
 
   document.querySelectorAll(".page-item").forEach((el) => {
@@ -540,6 +618,9 @@ function connectEvents() {
   if (state.eventSource) state.eventSource.close();
   const es = new EventSource("/api/events");
   state.eventSource = es;
+  es.onerror = () => {
+    setMessage("服务连接中断，正在自动重连...", "", true);
+  };
   es.onmessage = async (msg) => {
     let evt;
     try {
@@ -548,17 +629,56 @@ function connectEvents() {
       return;
     }
 
-    if (evt.type === "job_started") {
+    if (evt.type === "hello") {
+      if (Array.isArray(evt.recent_logs) && evt.recent_logs.length) {
+        state.harnessLines = evt.recent_logs.slice(-80);
+        const el = $("harness-log");
+        el.textContent = state.harnessLines.join("\n");
+        el.scrollTop = el.scrollHeight;
+      }
+      const j = evt.job;
+      if (j) {
+        $("job-progress").hidden = !j.running;
+        $("btn-cancel-job").hidden = !j.running;
+        if (j.running) {
+          if (j.total) {
+            $("job-progress").max = j.total;
+            $("job-progress").value = j.current || 0;
+          } else {
+            $("job-progress").removeAttribute("value");
+          }
+        }
+        const detail = j.max_step
+          ? `采样步数 ${j.step || 0}/${j.max_step}`
+          : (j.total ? `${j.current || 0}/${j.total}` : "");
+        setMessage(j.error || j.message || "就绪", detail, Boolean(j.error));
+      }
+      scheduleHealthRefresh();
+    } else if (evt.type === "project_opened") {
+      const fresh = await api("/api/project");
+      if (fresh.project) {
+        state.project = fresh.project;
+        state.activeIndex = pickInitialPageIndex(state.project);
+        renderProject();
+      }
+    } else if (evt.type === "job_started") {
       $("job-progress").hidden = false;
       $("btn-cancel-job").hidden = false;
+      appendHarnessLog(`任务启动：${evt.kind || ""}`);
       setMessage("任务执行中...");
+      scheduleHealthRefresh();
     } else if (evt.type === "stage" || evt.type === "page_skipped") {
+      if (evt.message) appendHarnessLog(evt.message);
       setMessage(evt.message || "处理中...", evt.total ? `${evt.current || 0}/${evt.total}` : "");
+      if (evt.stage === "vram_handoff" || evt.stage === "understand" || evt.stage === "render") {
+        scheduleHealthRefresh();
+      }
     } else if (evt.type === "memory_ready") {
       if (state.project && evt.book_memory) {
         state.project.book_memory = evt.book_memory;
         renderBookMemory(evt.book_memory);
       }
+      if (evt.message) appendHarnessLog(evt.message);
       setMessage(evt.message || "全片理解已完成");
     } else if (
       evt.type === "harness_turn" ||
@@ -572,6 +692,7 @@ function connectEvents() {
         setMessage(evt.message);
       }
     } else if (evt.type === "page_update") {
+      if (evt.message) appendHarnessLog(evt.message);
       const pg = state.project?.pages[evt.index];
       if (pg) {
         pg.status = evt.status || pg.status;
@@ -608,7 +729,10 @@ function connectEvents() {
     } else if (evt.type === "job_done") {
       $("job-progress").hidden = true;
       $("btn-cancel-job").hidden = true;
-      setMessage(evt.message || "完成", "", Boolean(evt.error));
+      if (evt.error) appendHarnessLog(`ERROR: ${evt.error}`);
+      else if (evt.message) appendHarnessLog(evt.message);
+      setMessage(evt.error ? evt.error : (evt.message || "完成"), "", Boolean(evt.error));
+      scheduleHealthRefresh();
       if (state.project) {
         const fresh = await api("/api/project");
         if (fresh.project) {
@@ -888,6 +1012,8 @@ function wireEvents() {
   });
 
   $("btn-test-conn").addEventListener("click", () => refreshHealth());
+  $("status-llm").addEventListener("click", () => refreshHealth());
+  $("status-comfy").addEventListener("click", () => refreshHealth());
 
   $("settings-dialog").addEventListener("close", async () => {
     const dialog = $("settings-dialog");
@@ -910,8 +1036,12 @@ function wireEvents() {
           vae_name: $("cfg-vae").value.trim(),
           lora_name: $("cfg-lora").value.trim(),
           resolution: parseInt($("cfg-res").value, 10) || 1024,
-          steps: parseInt($("cfg-steps").value, 10) || 4,
-          cfg: parseFloat($("cfg-cfg").value) || 1.0,
+          steps: parseInt($("cfg-steps").value, 10) || 20,
+          cfg: Number.isFinite(parseFloat($("cfg-cfg").value)) ? parseFloat($("cfg-cfg").value) : 2.8,
+          panel_by_panel: $("cfg-panel-by-panel").checked,
+          routing_mode: $("cfg-routing-mode").value,
+          cloud_llm_base_url: $("cfg-cloud-llm-url").value.trim(),
+          cloud_llm_model: $("cfg-cloud-llm-model").value.trim(),
           font_path: $("cfg-font-path").value.trim(),
           output_root: $("cfg-output").value.trim(),
         }),
@@ -945,7 +1075,13 @@ async function init() {
   const existing = await api("/api/project");
   if (existing.project) {
     state.project = existing.project;
+    state.activeIndex = pickInitialPageIndex(existing.project);
     renderProject();
+  }
+  if (!state.healthTimer) {
+    state.healthTimer = setInterval(() => {
+      if (!document.hidden) refreshHealth();
+    }, 10000);
   }
 }
 

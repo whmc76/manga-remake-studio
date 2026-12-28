@@ -136,6 +136,7 @@ def build_qwen21_workflow(
     negative_prompt: str,
     page_image_name: str,
     ref_image_name: str | None = None,
+    extra_ref_image_names: list[str] | None = None,
     seed: int = 42,
     steps: int = 4,
     cfg: float = 1.0,
@@ -215,6 +216,7 @@ def build_qwen21_workflow(
         "images.image_1": ["6", 0],
     }
 
+    next_slot = 2
     if ref_image_name:
         graph["7"] = {
             "class_type": "LoadImage",
@@ -222,7 +224,23 @@ def build_qwen21_workflow(
                 "image": ref_image_name,
             },
         }
-        encode_inputs["images.image_2"] = ["7", 0]
+        encode_inputs[f"images.image_{next_slot}"] = ["7", 0]
+        next_slot += 1
+
+    extra_node_idx = 20
+    for extra_name in (extra_ref_image_names or []):
+        if not extra_name or next_slot > 16:
+            continue
+        node_id = str(extra_node_idx)
+        extra_node_idx += 1
+        graph[node_id] = {
+            "class_type": "LoadImage",
+            "inputs": {
+                "image": extra_name,
+            },
+        }
+        encode_inputs[f"images.image_{next_slot}"] = [node_id, 0]
+        next_slot += 1
 
     graph["8"] = {
         "class_type": "TextEncodeQwenImage21",
@@ -270,6 +288,7 @@ def build_qwen_edit_plus_workflow(
     negative_prompt: str,
     page_image_name: str,
     ref_image_name: str | None = None,
+    extra_ref_image_names: list[str] | None = None,
     seed: int = 42,
     steps: int = 20,
     cfg: float = 4.0,

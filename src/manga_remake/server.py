@@ -8,9 +8,11 @@ import os
 import subprocess
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import httpx
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -96,10 +98,22 @@ class AppState:
             "max_step": 0,
             "error": "",
         }
+        self.recent_logs: list[str] = []
         self._subscribers: list[asyncio.Queue[dict[str, Any]]] = []
 
+    def _append_log(self, text: str) -> str:
+        ts = datetime.now().strftime("%H:%M:%S")
+        line = f"[{ts}] {text}"
+        self.recent_logs.append(line)
+        if len(self.recent_logs) > 80:
+            self.recent_logs = self.recent_logs[-80:]
+        return line
+
     def emit(self, event: dict[str, Any]) -> None:
-        if event.get("type") in (
+        etype = event.get("type")
+        if etype == "job_started":
+            self._append_log(f"任务启动：{event.get('kind', '')}")
+        elif etype in (
             "stage",
             "page_update",
             "page_skipped",
@@ -114,20 +128,25 @@ class AppState:
                 self.job_info["stage"] = event["stage"]
             if "message" in event:
                 self.job_info["message"] = event["message"]
+                if event["message"]:
+                    self._append_log(str(event["message"]))
             if "current" in event:
                 self.job_info["current"] = event["current"]
             if "total" in event:
                 self.job_info["total"] = event["total"]
-        elif event.get("type") == "comfy_progress":
+        elif etype == "comfy_progress":
             if event.get("event") == "step":
                 self.job_info["step"] = event.get("value", 0)
                 self.job_info["max_step"] = event.get("max", 0)
-        elif event.get("type") == "job_done":
+        elif etype == "job_done":
             self.job_info["running"] = False
-            self.job_info["message"] = event.get("message", "任务完成")
-            self.job_info["error"] = event.get("error", "")
+            msg = str(event.get("message", "任务完成"))
+            err = str(event.get("error", ""))
+            self.job_info["message"] = msg
+            self.job_info["error"] = err
             self.job_info["step"] = 0
             self.job_info["max_step"] = 0
+            self._append_log(err if err else msg)
 
         for queue in list(self._subscribers):
             try:
@@ -225,7 +244,26 @@ def create_app(initial_config: AppConfig | None = None) -> FastAPI:
             model=state.config.llm_model,
         )
         comfy = ComfyUIClient(base_url=state.config.comfy_url)
-        vlm_info, comfy_info = await asyncio.gather(vlm.probe(), comfy.probe())
+        async def _probe_gpu_queue() -> dict[str, Any] | None:
+            try:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(1.0)) as client:
+                    r = await client.get("http://127.0.0.1:30500/gpu/status")
+                    if r.status_code == 200:
+                        data = r.json()
+                        if isinstance(data, dict):
+                            return {
+                                "active": [str(x.get("owner") or "") for x in (data.get("active") or [])],
+                                "queue": [str(x.get("owner") or "") for x in (data.get("queue") or [])],
+                            }
+            except Exception:
+                return None
+            return None
+
+        vlm_info, comfy_info, gpu_queue = await asyncio.gather(
+            vlm.probe(),
+            comfy.probe(),
+            _probe_gpu_queue(),
+        )
         resolved_models = None
         model_error = ""
         if comfy_info["ok"] and state.config.workflow_preset != "custom":
@@ -241,6 +279,7 @@ def create_app(initial_config: AppConfig | None = None) -> FastAPI:
             "llm": vlm_info,
             "comfy": safe_comfy,
             "fonts": probe_fonts(state.config.font_path),
+            "gpu_queue": gpu_queue,
         }
 
     @app.get("/api/config")
@@ -251,7 +290,7 @@ def create_app(initial_config: AppConfig | None = None) -> FastAPI:
     async def api_put_config(payload: dict[str, Any]) -> dict[str, Any]:
         merged = state.config.model_dump()
         for key, value in payload.items():
-            if key == "llm_api_key" and value == "***":
+            if key in ("llm_api_key", "cloud_llm_api_key", "cloud_image_api_key") and value == "***":
                 continue
             if key in merged:
                 merged[key] = value
@@ -278,6 +317,7 @@ def create_app(initial_config: AppConfig | None = None) -> FastAPI:
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         state.manifest = manifest
+        state.emit({"type": "project_opened", "name": manifest.name})
         return {"project": _serialize_manifest(manifest)}
 
     @app.post("/api/projects/upload")
@@ -305,6 +345,7 @@ def create_app(initial_config: AppConfig | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail="上传文件中没有支持的图片或 .cbz/.zip 压缩包。")
         manifest = open_or_create_project(target, state.config.output_root)
         state.manifest = manifest
+        state.emit({"type": "project_opened", "name": manifest.name})
         return {"project": _serialize_manifest(manifest)}
 
     @app.get("/api/project")
@@ -533,7 +574,7 @@ def create_app(initial_config: AppConfig | None = None) -> FastAPI:
 
     @app.get("/api/jobs/status")
     async def api_job_status() -> dict[str, Any]:
-        return state.job_info
+        return {**state.job_info, "recent_logs": list(state.recent_logs)}
 
     @app.get("/api/events")
     async def api_events() -> StreamingResponse:
@@ -542,7 +583,12 @@ def create_app(initial_config: AppConfig | None = None) -> FastAPI:
 
         async def _gen():
             try:
-                yield f"data: {json.dumps({'type': 'hello', 'job': state.job_info}, ensure_ascii=False)}\n\n"
+                hello = {
+                    "type": "hello",
+                    "job": state.job_info,
+                    "recent_logs": list(state.recent_logs),
+                }
+                yield f"data: {json.dumps(hello, ensure_ascii=False)}\n\n"
                 while True:
                     try:
                         evt = await asyncio.wait_for(queue.get(), timeout=15.0)

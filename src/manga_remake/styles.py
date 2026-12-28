@@ -76,15 +76,20 @@ BUILTIN_STYLES: list[StylePreset] = [
             "Convert this manga page into authentic cinematic live-action 35mm movie stills. "
             "Replace all drawn lines, screentones, and ink hatching with real human actors, "
             "realistic skin pores, natural eyes and hair strands, physically accurate fabric weaves, "
-            "and real-world architectural environments shot on anamorphic cinema lenses with natural shallow depth of field."
+            "and real-world architectural environments shot on anamorphic cinema lenses with natural shallow depth of field. "
+            "STRICT SILHOUETTE & PROPORTION LOCK: Trace and preserve each character's exact drawn body silhouette, "
+            "bust/chest volume, waist-to-hip ratio, hip/thigh fullness, shoulder width, and muscular definition "
+            "directly from the source manga panel — never normalize, slim down, or flatten figures into a generic actor prior."
         ),
         negative_prompt=(
             "anime, manga, cartoon, 2D illustration, cel shading, ink outlines, screentone, "
             "comic hatching, plastic skin, doll face, 3D CGI render, deformed anatomy, blurry"
         ),
         casting_hint=(
-            "Natural East Asian live-action actors matching each character's age, build, hair, "
-            "and facial proportions unless the artwork explicitly depicts a different ethnicity."
+            "Natural East Asian live-action actors matching each character's exact drawn age, body silhouette, "
+            "bust/chest volume, waist-to-hip ratio, hip/thigh fullness, shoulder width, muscular definition, hair, "
+            "and facial proportions directly from <image1> — never slim, flatten, or average out their physique "
+            "unless the artwork explicitly depicts a different build or ethnicity."
         ),
         lighting_hint="Natural cinematic lighting, subtle film grain, balanced contrast, realistic shadows.",
     ),
@@ -96,13 +101,20 @@ BUILTIN_STYLES: list[StylePreset] = [
         style_directive=(
             "Transform this manga page into candid Japanese live-action film photography shot on "
             "Fujifilm Pro 400H 35mm film. Realistic Japanese actors, everyday natural expressions, "
-            "authentic interior and street textures, soft daylight, gentle halation, and fine organic film grain."
+            "authentic interior and street textures, soft daylight, gentle halation, and fine organic film grain. "
+            "STRICT SILHOUETTE & PROPORTION LOCK: Trace and preserve each character's exact drawn body silhouette, "
+            "bust/chest volume, waist-to-hip ratio, hip/thigh fullness, shoulder width, and muscular definition "
+            "directly from the source manga — never normalize, slim down, or flatten figures into a generic actor prior."
         ),
         negative_prompt=(
             "manga drawing, anime, heavy ink lines, screentone, oversaturated HDR, neon glow, "
             "plastic skin, 3D render, westernized cosplay look, blurry"
         ),
-        casting_hint="Naturalistic Japanese drama cast with subtle, unpolished everyday styling.",
+        casting_hint=(
+            "Naturalistic Japanese drama cast strictly matching each character's exact drawn silhouette, "
+            "bust/chest volume, waist-to-hip ratio, hip/thigh fullness, shoulder width, and muscle tone from <image1> "
+            "with subtle, unpolished everyday styling — never slim or flatten physiques."
+        ),
         lighting_hint="Soft diffused daylight, muted pastel highlights, gentle warm-green film shadows.",
     ),
     StylePreset(
@@ -147,13 +159,20 @@ BUILTIN_STYLES: list[StylePreset] = [
         style_directive=(
             "Reimagine this manga page in cinematic live-action cyberpunk noir photography. "
             "Realistic human actors, rain-slicked surfaces, reflective neon signage, atmospheric haze, "
-            "high-contrast cyan and magenta practical rim lighting, damp urban fabrics, and 35mm night film grain."
+            "high-contrast cyan and magenta practical rim lighting, damp urban fabrics, and 35mm night film grain. "
+            "STRICT SILHOUETTE & PROPORTION LOCK: Trace and preserve each character's exact drawn body silhouette, "
+            "bust/chest volume, waist-to-hip ratio, hip/thigh fullness, shoulder width, and muscular definition "
+            "directly from the source manga — never normalize, slim down, or flatten figures into a generic actor prior."
         ),
         negative_prompt=(
             "black and white manga, cartoon, flat daylight, screentone, ink hatching, "
             "plastic toy look, washed out colors, blurry"
         ),
-        casting_hint="Grounded live-action cast with moody night-scene makeup and realistic wet hair.",
+        casting_hint=(
+            "Grounded live-action cast matching each character's exact drawn body silhouette, bust/chest volume, "
+            "waist-to-hip ratio, hip/thigh fullness, shoulder width, and muscular definition from <image1>, "
+            "with moody night-scene makeup and realistic wet hair — never slim or flatten physiques."
+        ),
         lighting_hint="Practical neon cyan, amber, and magenta rim lights cutting through dark blue shadows.",
     ),
     StylePreset(
@@ -181,13 +200,20 @@ BUILTIN_STYLES: list[StylePreset] = [
         style_directive=(
             "Convert this manga page into high-end photorealistic 3D CG film frames rendered in a "
             "modern path-traced engine. Physically based materials, subsurface scattering on skin, "
-            "detailed groomed hair strands, realistic cloth micro-textures, and cinematic depth of field."
+            "detailed groomed hair strands, realistic cloth micro-textures, and cinematic depth of field. "
+            "STRICT SILHOUETTE & PROPORTION LOCK: Trace and preserve each character's exact drawn body silhouette, "
+            "bust/chest volume, waist-to-hip ratio, hip/thigh fullness, shoulder width, and muscular definition "
+            "directly from the source manga — never normalize, slim down, or flatten figures into a generic body mesh."
         ),
         negative_prompt=(
             "2D manga, black and white screentone, ink outlines, flat cel shading, low-poly mesh, "
             "glossy plastic mannequin, blurry artifacts"
         ),
-        casting_hint="Stylized-realistic CG characters faithfully reflecting the manga's proportions and expressions.",
+        casting_hint=(
+            "Stylized-realistic CG characters strictly tracing the manga's exact body silhouette, bust/chest volume, "
+            "waist-to-hip ratio, hip/thigh fullness, shoulder width, muscular definition, and expressions from <image1> "
+            "— never slim, flatten, or normalize proportions."
+        ),
         lighting_hint="Path-traced global illumination with crisp specular highlights and soft bounce fill.",
     ),
     StylePreset(
