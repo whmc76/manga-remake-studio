@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# App runtime outputs & caches
+outputs/
+*.cbz
+*.tmp
+.DS_Store
+Thumbs.db

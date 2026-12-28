@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark light">
+  <title>MangaRestyle Studio</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="studio-shell">
+    <header class="topbar">
+      <div class="brand-group">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="brand-title">MangaRestyle</span>
+      </div>
+
+      <form id="open-form" class="open-bar" autocomplete="off">
+        <label class="visually-hidden" for="folder-path">漫画目录或 CBZ 路径</label>
+        <input
+          id="folder-path"
+          name="path"
+          type="text"
+          placeholder="输入本地漫画目录或 .cbz 路径"
+          required
+        >
+        <button type="submit" class="btn-secondary">打开</button>
+        <label class="btn-secondary file-trigger" for="upload-input">
+          <span>上传</span>
+          <input
+            id="upload-input"
+            type="file"
+            accept="image/*,.cbz,.zip"
+            multiple
+            class="visually-hidden"
+          >
+        </label>
+      </form>
+
+      <div class="topbar-actions">
+        <div class="service-status" aria-live="polite">
+          <span id="status-llm" class="status-item" data-state="unknown">VLM 检测中</span>
+          <span id="status-comfy" class="status-item" data-state="unknown">ComfyUI 检测中</span>
+        </div>
+        <button id="btn-export-cbz" type="button" class="btn-secondary" disabled>导出 CBZ</button>
+        <button id="btn-settings" type="button" class="btn-secondary" command="show-modal" commandfor="settings-dialog">设置</button>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <aside class="rail" aria-label="漫画页列表">
+        <div class="rail-header">
+          <h2>页面列表</h2>
+          <span id="page-count" class="muted tabular">0 页</span>
+        </div>
+
+        <div class="range-controls">
+          <label class="visually-hidden" for="range-input">页码范围</label>
+          <input id="range-input" type="text" placeholder="范围如 1-3, 5">
+          <div class="range-actions" role="group" aria-label="批量选择">
+            <button id="btn-select-range" type="button" class="btn-text">选中</button>
+            <button id="btn-select-all" type="button" class="btn-text">全选</button>
+            <button id="btn-select-none" type="button" class="btn-text">清空</button>
+          </div>
+        </div>
+
+        <ul id="page-list" class="page-list" role="listbox" aria-label="漫画缩略图">
+          <li class="empty-hint">打开漫画文件夹或上传图片开始使用。</li>
+        </ul>
+      </aside>
+
+      <main class="stage" aria-label="画面对比舞台">
+        <div class="stage-toolbar">
+          <div class="page-meta">
+            <h1 id="stage-title">未加载项目</h1>
+            <span id="stage-subtitle" class="muted tabular"></span>
+          </div>
+
+          <fieldset class="segmented" aria-label="预览模式">
+            <legend class="visually-hidden">预览模式</legend>
+            <label>
+              <input type="radio" name="view-mode" value="split" checked>
+              <span>卷帘对比</span>
+            </label>
+            <label>
+              <input type="radio" name="view-mode" value="side">
+              <span>并排对比</span>
+            </label>
+            <label>
+              <input type="radio" name="view-mode" value="original">
+              <span>原图</span>
+            </label>
+            <label>
+              <input type="radio" name="view-mode" value="restyled">
+              <span>重绘结果</span>
+            </label>
+          </fieldset>
+        </div>
+
+        <div id="canvas-wrap" class="canvas-wrap" data-mode="split">
+          <div id="empty-stage" class="empty-stage">
+            <p>输入本地漫画目录路径，或点击右上角上传图片 / CBZ 压缩包。</p>
+            <p class="muted">将由本地多模态 LLM 自动分析分镜并驱动 ComfyUI Qwen-Image-2.1 完成风格重绘。</p>
+          </div>
+
+          <div id="compare-split" class="compare-split" hidden>
+            <img id="img-split-before" class="stage-img" alt="原始漫画页">
+            <div id="split-overlay" class="split-overlay">
+              <img id="img-split-after" class="stage-img" alt="重绘后漫画页">
+            </div>
+            <div id="split-handle" class="split-handle" aria-hidden="true"></div>
+            <label class="visually-hidden" for="split-slider">对比滑块位置</label>
+            <input id="split-slider" class="split-slider" type="range" min="0" max="100" value="50">
+          </div>
+
+          <div id="compare-side" class="compare-side" hidden>
+            <figure class="side-figure">
+              <img id="img-side-before" alt="原始漫画页">
+              <figcaption>原图</figcaption>
+            </figure>
+            <figure class="side-figure">
+              <img id="img-side-after" alt="重绘后漫画页">
+              <figcaption>重绘结果</figcaption>
+            </figure>
+          </div>
+
+          <div id="compare-single" class="compare-single" hidden>
+            <img id="img-single" class="stage-img" alt="预览画面">
+          </div>
+        </div>
+
+        <footer class="job-bar" aria-live="polite">
+          <div class="job-copy">
+            <span id="job-message">就绪</span>
+            <span id="job-detail" class="muted tabular"></span>
+          </div>
+          <progress id="job-progress" value="0" max="100" hidden></progress>
+          <button id="btn-cancel-job" type="button" class="btn-secondary" hidden>取消</button>
+        </footer>
+      </main>
+
+      <aside class="inspector" aria-label="风格与任务参数">
+        <section class="panel-section">
+          <h2>目标风格</h2>
+          <label class="field-label" for="style-select">风格预设</label>
+          <select id="style-select"></select>
+          <p id="style-desc" class="muted small"></p>
+
+          <label class="field-label" for="custom-style">补充风格指令（自定义模式必填）</label>
+          <textarea id="custom-style" rows="3" placeholder="例如：复古港片胶片色调，柔和暖光，真实衣物褶皱"></textarea>
+
+          <label class="field-label" for="casting-note">选角与材质备注（可选）</label>
+          <input id="casting-note" type="text" placeholder="例如：现代东亚电影演员，自然妆容">
+        </section>
+
+        <section class="panel-section">
+          <h2>对白框处理</h2>
+          <fieldset class="radio-stack">
+            <legend class="visually-hidden">对白框策略</legend>
+            <label class="radio-row">
+              <input type="radio" name="bubble-policy" value="preserve_bubbles" checked>
+              <span>保留分镜框与对白文字</span>
+            </label>
+            <label class="radio-row">
+              <input type="radio" name="bubble-policy" value="remove_bubbles">
+              <span>去除对白框并补全背景</span>
+            </label>
+          </fieldset>
+        </section>
+
+        <section class="panel-section">
+          <h2>一致性参考图（可选）</h2>
+          <div class="ref-row">
+            <label class="btn-secondary file-trigger" for="ref-upload">
+              <span>上传参考图</span>
+              <input id="ref-upload" type="file" accept="image/*" class="visually-hidden">
+            </label>
+            <button id="btn-clear-ref" type="button" class="btn-text" hidden>清除</button>
+          </div>
+          <img id="ref-preview" class="ref-preview" alt="风格或角色参考图" hidden>
+          <label class="check-row">
+            <input id="use-first-ref" type="checkbox">
+            <span>自动用首张成图作为后续页参考</span>
+          </label>
+        </section>
+
+        <section class="panel-section action-section">
+          <button id="btn-auto" type="button" class="btn-primary" disabled>一键转换选中页</button>
+          <div class="secondary-actions">
+            <button id="btn-analyze" type="button" class="btn-secondary" disabled>仅分析 VLM</button>
+            <button id="btn-render" type="button" class="btn-secondary" disabled>仅渲染 ComfyUI</button>
+          </div>
+          <button id="btn-rerender-current" type="button" class="btn-text" disabled>重新渲染当前页</button>
+          <button id="btn-open-output" type="button" class="btn-text" disabled>打开输出目录</button>
+        </section>
+
+        <details class="panel-disclosure" open>
+          <summary>角色与美术设定集</summary>
+          <div class="disclosure-body">
+            <textarea id="series-bible" rows="5" placeholder="分析前可自动生成，或手动编辑发色、服装、场景色调等设定。"></textarea>
+            <button id="btn-gen-bible" type="button" class="btn-secondary" disabled>从样本页生成设定集</button>
+          </div>
+        </details>
+
+        <details class="panel-disclosure" open>
+          <summary>当前页提示词与种子</summary>
+          <div class="disclosure-body">
+            <p id="page-summary" class="muted small"></p>
+            <label class="field-label" for="page-prompt">编辑提示词（Edit Prompt）</label>
+            <textarea id="page-prompt" rows="6" placeholder="运行 VLM 分析后将自动填充英文重绘指令，也可手动微调。"></textarea>
+            <label class="field-label" for="page-neg">负向提示词（Negative Prompt）</label>
+            <textarea id="page-neg" rows="2"></textarea>
+            <div class="seed-row">
+              <label class="field-label" for="page-seed">随机种子</label>
+              <input id="page-seed" type="number" min="0" step="1" placeholder="自动">
+            </div>
+            <button id="btn-save-prompt" type="button" class="btn-secondary" disabled>保存本页修改</button>
+          </div>
+        </details>
+      </aside>
+    </div>
+  </div>
+
+  <dialog id="settings-dialog" closedby="any" aria-labelledby="settings-title">
+    <form id="settings-form" method="dialog" class="dialog-body">
+      <div class="dialog-header">
+        <h1 id="settings-title">引擎与模型设置</h1>
+        <button type="submit" value="cancel" class="btn-text">关闭</button>
+      </div>
+
+      <div class="settings-grid">
+        <section class="settings-group">
+          <h2>本地多模态 LLM</h2>
+          <label class="field-label" for="cfg-llm-url">API Base URL（留空自动探测）</label>
+          <input id="cfg-llm-url" type="url" placeholder="http://127.0.0.1:30500/v1">
+          <label class="field-label" for="cfg-llm-model">模型 ID（留空自动选首个）</label>
+          <input id="cfg-llm-model" type="text" list="llm-model-list" placeholder="ggg/qwen3.8:27b">
+          <datalist id="llm-model-list"></datalist>
+          <label class="field-label" for="cfg-llm-side">发送给 VLM 的最大边长</label>
+          <input id="cfg-llm-side" type="number" min="256" max="2048" step="64">
+        </section>
+
+        <section class="settings-group">
+          <h2>ComfyUI 与工作流</h2>
+          <label class="field-label" for="cfg-comfy-url">ComfyUI 地址（留空自动探测 8510/8188）</label>
+          <input id="cfg-comfy-url" type="url" placeholder="http://127.0.0.1:8510">
+          <label class="field-label" for="cfg-preset">工作流预设</label>
+          <select id="cfg-preset">
+            <option value="qwen_image_21_lightning">Qwen-Image-2.1 快速（4 步 Lightning LoRA）</option>
+            <option value="qwen_image_21_hq">Qwen-Image-2.1 高画质（20 步无加速 LoRA）</option>
+            <option value="qwen_image_edit_plus">Qwen-Image-Edit 2509 / 2511 兼容模式</option>
+            <option value="custom">自定义 ComfyUI API JSON</option>
+          </select>
+          <label class="field-label" for="cfg-custom-wf">自定义工作流路径（custom 模式）</label>
+          <input id="cfg-custom-wf" type="text" placeholder="C:\path\to\workflow_api.json">
+        </section>
+
+        <section class="settings-group">
+          <h2>Qwen-Image 模型权重（留空自动匹配）</h2>
+          <label class="field-label" for="cfg-unet">Diffusion / UNET</label>
+          <input id="cfg-unet" type="text" list="unet-list" placeholder="自动匹配 qwen-image-2.1*">
+          <datalist id="unet-list"></datalist>
+          <label class="field-label" for="cfg-clip">Text Encoder / CLIP</label>
+          <input id="cfg-clip" type="text" list="clip-list" placeholder="自动匹配 qwen3vl_8b*">
+          <datalist id="clip-list"></datalist>
+          <label class="field-label" for="cfg-vae">VAE</label>
+          <input id="cfg-vae" type="text" list="vae-list" placeholder="自动匹配 qwen_image_2.1_vae*">
+          <datalist id="vae-list"></datalist>
+          <label class="field-label" for="cfg-lora">Lightning LoRA</label>
+          <input id="cfg-lora" type="text" list="lora-list" placeholder="自动匹配 qwen_image_21_lightning*">
+          <datalist id="lora-list"></datalist>
+        </section>
+
+        <section class="settings-group">
+          <h2>采样与输出</h2>
+          <div class="inline-fields">
+            <div>
+              <label class="field-label" for="cfg-res">分辨率基数</label>
+              <input id="cfg-res" type="number" min="256" max="2048" step="32">
+            </div>
+            <div>
+              <label class="field-label" for="cfg-steps">步数</label>
+              <input id="cfg-steps" type="number" min="1" max="80">
+            </div>
+            <div>
+              <label class="field-label" for="cfg-cfg">CFG</label>
+              <input id="cfg-cfg" type="number" min="0" max="20" step="0.1">
+            </div>
+          </div>
+          <label class="field-label" for="cfg-output">输出根目录</label>
+          <input id="cfg-output" type="text">
+        </section>
+      </div>
+
+      <div class="dialog-footer">
+        <button id="btn-test-conn" type="button" class="btn-secondary">重新检测服务</button>
+        <button type="submit" value="save" class="btn-primary">保存设置</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="/app.js" type="module"></script>
+</body>
+</html>
