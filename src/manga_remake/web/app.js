@@ -334,6 +334,7 @@ function renderProject() {
   if (!hasProj) {
     $("page-count").textContent = "0 页";
     $("btn-export-cbz").disabled = true;
+    renderDirectorReadiness();
     return;
   }
 
@@ -366,6 +367,54 @@ function renderProject() {
   renderBookMemory(p.book_memory);
   renderPageList();
   selectActivePage(Math.min(state.activeIndex, p.pages.length - 1));
+}
+
+function renderDirectorReadiness() {
+  const el = $("director-readiness");
+  if (!el) return;
+  const p = state.project;
+  if (!p || !p.pages || !p.pages.length) {
+    el.dataset.state = "pending";
+    el.textContent = "未打开项目";
+    return;
+  }
+  const total = p.pages.length;
+  const scanned = (p.book_memory?.scanned_pages || []).length;
+  const planned = p.pages.filter((pg) => Boolean(pg.edit_prompt && pg.edit_prompt.trim())).length;
+  const done = p.pages.filter((pg) => Boolean(pg.output_url || pg.clean_output_url)).length;
+
+  let bookLabel = "尚未开始";
+  if (planned === total) {
+    el.dataset.state = "ready";
+    bookLabel = "全部完成";
+  } else if (planned > 0 || scanned > 0) {
+    el.dataset.state = "partial";
+    bookLabel = "部分完成";
+  } else {
+    el.dataset.state = "pending";
+  }
+
+  const pg = p.pages[state.activeIndex];
+  let pageLine = "当前页：未选中";
+  if (pg) {
+    const hasPlan = Boolean(pg.edit_prompt && pg.edit_prompt.trim());
+    const hasOut = Boolean(pg.output_url || pg.clean_output_url);
+    const panelsCount = (pg.panel_breakdown || []).length;
+    const planText = hasPlan
+      ? `导演方案已就绪${panelsCount ? `（${panelsCount} 格）` : ""}`
+      : "尚未规划分镜";
+    const outText = hasOut ? "已出图" : "待出图";
+    pageLine = `当前页 ${pg.filename}：${planText} · ${outText}`;
+  }
+
+  el.replaceChildren();
+  const l1 = document.createElement("span");
+  l1.className = "director-readiness-line";
+  l1.textContent = `全本导演方案：${bookLabel}（已理解 ${scanned}/${total} · 已规划 ${planned}/${total} · 已出图 ${done}/${total}）`;
+  const l2 = document.createElement("span");
+  l2.className = "director-readiness-line";
+  l2.textContent = pageLine;
+  el.append(l1, l2);
 }
 
 function renderPageList() {
@@ -537,6 +586,7 @@ function selectActivePage(index) {
   $("page-seed").value = pg.seed != null ? String(pg.seed) : "";
 
   $("layer-toggle").hidden = !pg.clean_output_url;
+  renderDirectorReadiness();
   renderStage();
 }
 
@@ -905,7 +955,11 @@ function wireEvents() {
     triggerJob("/api/jobs/render", { page_indices: getSelectedIndices(), force: false })
   );
   $("btn-rerender-current").addEventListener("click", () =>
-    triggerJob("/api/jobs/render", { page_indices: [state.activeIndex], force: true })
+    triggerJob("/api/jobs/auto", {
+      page_indices: [state.activeIndex],
+      auto_understand: true,
+      force: true,
+    })
   );
 
   $("btn-retypeset-current").addEventListener("click", async () => {
