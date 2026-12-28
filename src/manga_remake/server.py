@@ -1,4 +1,4 @@
-"""FastAPI server exposing REST endpoints, SSE progress stream, and static Web GUI."""
+"""FastAPI server exposing REST endpoints, instant retypeset, SSE stream, and Web GUI."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 
 from .comfy_client import ComfyUIClient
 from .config import AppConfig, load_config, save_config
+from .harness import MangaRemakeHarness
 from .llm_client import LocalVLMClient
 from .pipeline import (
     SUPPORTED_ARCHIVE_EXTS,
@@ -28,7 +29,9 @@ from .pipeline import (
     make_thumbnail,
     open_or_create_project,
 )
-from .styles import BubblePolicy, load_styles
+from .styles import LANGUAGE_OPTIONS, TextMode, load_styles
+from .translator import BubbleItem
+from .typesetter import probe_fonts
 from .workflows import auto_select_models
 
 WEB_DIR = Path(__file__).parent / "web"
@@ -42,9 +45,10 @@ class ProjectSettingsRequest(BaseModel):
     style_preset: str | None = None
     custom_style: str | None = None
     casting_note: str | None = None
-    bubble_policy: BubblePolicy | None = None
-    series_bible: str | None = None
-    use_first_output_as_ref: bool | None = None
+    target_language: str | None = None
+    text_mode: TextMode | None = None
+    manual_notes: str | None = None
+    use_scene_anchor_ref: bool | None = None
 
 
 class UpdatePromptRequest(BaseModel):
@@ -53,10 +57,26 @@ class UpdatePromptRequest(BaseModel):
     seed: int | None = None
 
 
+class UpdateBubblesRequest(BaseModel):
+    bubbles: list[BubbleItem] = Field(default_factory=list)
+
+
+class RetypesetRequest(BaseModel):
+    target_language: str | None = None
+
+
 class JobRequest(BaseModel):
     page_indices: list[int] = Field(default_factory=list)
-    auto_bible: bool = True
+    context_indices: list[int] = Field(default_factory=list)
+    target_language: str | None = None
+    auto_understand: bool = True
     force: bool = False
+
+
+class AgentJobRequest(BaseModel):
+    goal: str = "理解上下文，重制选中页并输出清晰重排结果，最后视觉自检成图。"
+    page_indices: list[int] = Field(default_factory=list)
+    max_turns: int = Field(default=16, ge=2, le=40)
 
 
 class AppState:
@@ -79,7 +99,17 @@ class AppState:
         self._subscribers: list[asyncio.Queue[dict[str, Any]]] = []
 
     def emit(self, event: dict[str, Any]) -> None:
-        if event.get("type") in ("stage", "page_update", "page_skipped"):
+        if event.get("type") in (
+            "stage",
+            "page_update",
+            "page_skipped",
+            "memory_ready",
+            "harness_turn",
+            "harness_tool_call",
+            "harness_tool_result",
+            "harness_compacted",
+            "harness_done",
+        ):
             if "stage" in event:
                 self.job_info["stage"] = event["stage"]
             if "message" in event:
@@ -107,25 +137,46 @@ class AppState:
 
 
 def create_app(initial_config: AppConfig | None = None) -> FastAPI:
-    app = FastAPI(title="MangaRestyle Studio", version="0.1.0")
+    app = FastAPI(title="Manga Remake Studio", version="0.2.0")
     state = AppState()
     if initial_config is not None:
         state.config = initial_config
     app.state.studio = state
 
+    def _serialize_page(p: Any, m: ProjectManifest) -> dict[str, Any]:
+        pd = p.model_dump()
+        idx = p.index
+        ts = int(m.updated_at * 1000)
+        lang = m.target_language
+        pd["thumb_url"] = f"/api/images/source/{idx}?thumb=1"
+        pd["source_url"] = f"/api/images/source/{idx}"
+        clean_ok = bool(p.clean_output_path) and Path(p.clean_output_path).exists()
+        pd["clean_output_url"] = (
+            f"/api/images/output/{idx}?layer=clean&t={ts}" if clean_ok else ""
+        )
+        active_file = p.active_output_for(lang, m.text_mode)
+        if m.text_mode == TextMode.CLEAN_TEXTLESS and clean_ok:
+            pd["output_url"] = pd["clean_output_url"]
+        elif active_file:
+            pd["output_url"] = f"/api/images/output/{idx}?lang={lang}&layer=final&t={ts}"
+        else:
+            pd["output_url"] = ""
+        pd["available_langs"] = [
+            k for k, v in p.final_outputs.items() if v and Path(v).exists()
+        ]
+        return pd
+
     def _serialize_manifest(m: ProjectManifest | None) -> dict[str, Any] | None:
         if m is None:
             return None
         data = m.model_dump()
+        ts = int(m.updated_at * 1000)
         data["reference_image_url"] = (
-            f"/api/images/reference?t={int(m.updated_at)}" if m.reference_image_path and Path(m.reference_image_path).exists() else ""
+            f"/api/images/reference?t={ts}"
+            if m.reference_image_path and Path(m.reference_image_path).exists()
+            else ""
         )
-        for p in data["pages"]:
-            idx = p["index"]
-            p["thumb_url"] = f"/api/images/source/{idx}?thumb=1"
-            p["source_url"] = f"/api/images/source/{idx}"
-            out_ok = bool(p["output_path"]) and Path(p["output_path"]).exists()
-            p["output_url"] = f"/api/images/output/{idx}?t={int(m.updated_at)}" if out_ok else ""
+        data["pages"] = [_serialize_page(p, m) for p in m.pages]
         return data
 
     def _require_manifest() -> ProjectManifest:
@@ -186,7 +237,11 @@ def create_app(initial_config: AppConfig | None = None) -> FastAPI:
         safe_comfy = {k: v for k, v in comfy_info.items() if k != "object_info"}
         safe_comfy["resolved_models"] = resolved_models
         safe_comfy["model_error"] = model_error
-        return {"llm": vlm_info, "comfy": safe_comfy}
+        return {
+            "llm": vlm_info,
+            "comfy": safe_comfy,
+            "fonts": probe_fonts(state.config.font_path),
+        }
 
     @app.get("/api/config")
     async def api_get_config() -> dict[str, Any]:
@@ -207,6 +262,13 @@ def create_app(initial_config: AppConfig | None = None) -> FastAPI:
     @app.get("/api/styles")
     async def api_styles() -> dict[str, Any]:
         return {"styles": [s.model_dump() for s in load_styles()]}
+
+    @app.get("/api/languages")
+    async def api_languages() -> dict[str, Any]:
+        return {
+            "languages": LANGUAGE_OPTIONS,
+            "text_modes": [m.value for m in TextMode],
+        }
 
     @app.post("/api/projects/open")
     async def api_open_project(req: OpenProjectRequest) -> dict[str, Any]:
@@ -258,12 +320,14 @@ def create_app(initial_config: AppConfig | None = None) -> FastAPI:
             m.custom_style = req.custom_style
         if req.casting_note is not None:
             m.casting_note = req.casting_note
-        if req.bubble_policy is not None:
-            m.bubble_policy = req.bubble_policy
-        if req.series_bible is not None:
-            m.series_bible = req.series_bible
-        if req.use_first_output_as_ref is not None:
-            m.use_first_output_as_ref = req.use_first_output_as_ref
+        if req.target_language is not None:
+            m.target_language = req.target_language.strip() or "zh-CN"
+        if req.text_mode is not None:
+            m.text_mode = req.text_mode
+        if req.manual_notes is not None:
+            m.book_memory.manual_notes = req.manual_notes
+        if req.use_scene_anchor_ref is not None:
+            m.use_scene_anchor_ref = req.use_scene_anchor_ref
         m.save()
         return {"project": _serialize_manifest(m)}
 
@@ -301,15 +365,65 @@ def create_app(initial_config: AppConfig | None = None) -> FastAPI:
         if page.edit_prompt and page.status == "pending":
             page.status = "analyzed"
         m.save()
-        return {"page": page.model_dump()}
+        return {"page": _serialize_page(page, m)}
 
-    @app.post("/api/jobs/bible")
-    async def api_job_bible(req: JobRequest) -> dict[str, Any]:
+    @app.put("/api/project/pages/{index}/bubbles")
+    async def api_update_page_bubbles(index: int, req: UpdateBubblesRequest) -> dict[str, Any]:
+        m = _require_manifest()
+        if not (0 <= index < len(m.pages)):
+            raise HTTPException(status_code=404, detail="Page index out of range.")
+        page = m.pages[index]
+        page.bubbles = list(req.bubbles)
+        m.save()
+        return {"page": _serialize_page(page, m)}
+
+    @app.post("/api/project/pages/{index}/retypeset")
+    async def api_retypeset_page(
+        index: int,
+        req: RetypesetRequest | None = None,
+    ) -> dict[str, Any]:
+        m = _require_manifest()
+        if not (0 <= index < len(m.pages)):
+            raise HTTPException(status_code=404, detail="Page index out of range.")
+        lang = (req.target_language if req and req.target_language else m.target_language)
+        pipe = MangaPipeline(state.config, m, emit=state.emit)
+        try:
+            out_file = pipe.retypeset_page(index, target_language=lang)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "page": _serialize_page(m.pages[index], m),
+            "output_path": str(out_file),
+            "elapsed_typeset_s": m.pages[index].elapsed_typeset_s,
+            "target_language": lang,
+        }
+
+    @app.post("/api/jobs/understand")
+    async def api_job_understand(req: JobRequest) -> dict[str, Any]:
         m = _require_manifest()
         pipe = MangaPipeline(state.config, m, emit=state.emit)
         return await _run_job(
-            "bible",
-            lambda _cancel: pipe.generate_series_bible(req.page_indices or None),
+            "understand",
+            lambda cancel: pipe.understand_book(
+                page_indices=req.page_indices or None,
+                cancel_event=cancel,
+                force=req.force,
+            ),
+        )
+
+    @app.post("/api/jobs/translate")
+    async def api_job_translate(req: JobRequest) -> dict[str, Any]:
+        m = _require_manifest()
+        pipe = MangaPipeline(state.config, m, emit=state.emit)
+        return await _run_job(
+            "translate",
+            lambda cancel: pipe.translate_pages(
+                req.page_indices or [0],
+                target_language=req.target_language or m.target_language,
+                cancel_event=cancel,
+                force=req.force,
+                auto_retypeset=True,
+            ),
         )
 
     @app.post("/api/jobs/analyze")
@@ -321,7 +435,8 @@ def create_app(initial_config: AppConfig | None = None) -> FastAPI:
             lambda cancel: pipe.analyze_pages(
                 req.page_indices or [0],
                 cancel_event=cancel,
-                auto_bible=req.auto_bible,
+                auto_understand=req.auto_understand,
+                context_indices=req.context_indices or None,
                 force=req.force,
             ),
         )
@@ -348,10 +463,63 @@ def create_app(initial_config: AppConfig | None = None) -> FastAPI:
             lambda cancel: pipe.auto_convert(
                 req.page_indices or [0],
                 cancel_event=cancel,
-                auto_bible=req.auto_bible,
+                auto_understand=req.auto_understand,
+                context_indices=req.context_indices or None,
                 force=req.force,
             ),
         )
+
+    @app.post("/api/jobs/agent")
+    async def api_job_agent(req: AgentJobRequest) -> dict[str, Any]:
+        m = _require_manifest()
+        pipe = MangaPipeline(state.config, m, emit=state.emit)
+        harness = MangaRemakeHarness(pipe, max_turns=req.max_turns)
+        return await _run_job(
+            "agent",
+            lambda cancel: harness.run(
+                goal=req.goal,
+                target_pages=req.page_indices or None,
+                cancel_event=cancel,
+            ),
+        )
+
+    @app.get("/api/harness/runs")
+    async def api_harness_runs() -> dict[str, Any]:
+        m = _require_manifest()
+        runs_dir = Path(m.output_dir) / "harness_runs"
+        if not runs_dir.exists():
+            return {"runs": []}
+        runs: list[dict[str, Any]] = []
+        for path in sorted(runs_dir.glob("*.jsonl"), reverse=True)[:20]:
+            last_finish: dict[str, Any] = {}
+            start_evt: dict[str, Any] = {}
+            events_count = 0
+            try:
+                for line in path.read_text(encoding="utf-8").splitlines():
+                    if not line.strip():
+                        continue
+                    events_count += 1
+                    obj = json.loads(line)
+                    if obj.get("event") == "start":
+                        start_evt = obj
+                    elif obj.get("event") == "finish":
+                        last_finish = obj
+            except Exception:
+                continue
+            runs.append(
+                {
+                    "run_id": path.stem,
+                    "path": str(path),
+                    "events_count": events_count,
+                    "goal": last_finish.get("goal") or start_evt.get("goal", ""),
+                    "status": last_finish.get("status", "incomplete"),
+                    "turns": last_finish.get("turns", 0),
+                    "tool_calls_count": last_finish.get("tool_calls_count", 0),
+                    "elapsed_s": last_finish.get("elapsed_s", 0.0),
+                    "final_summary": last_finish.get("final_summary", ""),
+                }
+            )
+        return {"runs": runs}
 
     @app.post("/api/jobs/cancel")
     async def api_job_cancel() -> dict[str, Any]:
@@ -401,14 +569,25 @@ def create_app(initial_config: AppConfig | None = None) -> FastAPI:
         return FileResponse(src)
 
     @app.get("/api/images/output/{index}")
-    async def api_output_image(index: int) -> FileResponse:
+    async def api_output_image(
+        index: int,
+        lang: str = Query(default=""),
+        layer: str = Query(default="final"),
+    ) -> FileResponse:
         m = _require_manifest()
         if not (0 <= index < len(m.pages)):
             raise HTTPException(status_code=404, detail="Page index out of range.")
-        out = m.pages[index].output_path
-        if not out or not Path(out).exists():
+        page = m.pages[index]
+        if layer == "clean":
+            chosen = page.clean_output_path
+        else:
+            use_lang = lang or m.target_language
+            chosen = page.final_outputs.get(use_lang, "") or page.active_output_for(
+                use_lang, m.text_mode
+            )
+        if not chosen or not Path(chosen).exists():
             raise HTTPException(status_code=404, detail="Output image not generated yet.")
-        return FileResponse(Path(out), media_type="image/png")
+        return FileResponse(Path(chosen), media_type="image/png")
 
     @app.get("/api/images/reference")
     async def api_reference_image() -> FileResponse:
@@ -418,10 +597,10 @@ def create_app(initial_config: AppConfig | None = None) -> FastAPI:
         return FileResponse(Path(m.reference_image_path))
 
     @app.get("/api/project/export-cbz")
-    async def api_export_cbz() -> FileResponse:
+    async def api_export_cbz(lang: str = Query(default="")) -> FileResponse:
         m = _require_manifest()
         try:
-            cbz = export_project_cbz(m)
+            cbz = export_project_cbz(m, lang=lang or None)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return FileResponse(cbz, media_type="application/vnd.comicbook+zip", filename=cbz.name)

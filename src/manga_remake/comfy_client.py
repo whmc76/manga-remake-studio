@@ -139,6 +139,18 @@ class ComfyUIClient:
         except Exception:
             pass
 
+    async def free_vram(self, base_url: str) -> bool:
+        """Unload all loaded models and clear execution cache in ComfyUI."""
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
+                resp = await client.post(
+                    f"{base_url}/free",
+                    json={"unload_models": True, "free_memory": True},
+                )
+                return resp.status_code == 200
+        except Exception:
+            return False
+
     async def execute_workflow(
         self,
         base_url: str,

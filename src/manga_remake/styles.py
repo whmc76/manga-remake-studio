@@ -1,4 +1,4 @@
-"""Style presets and speech-bubble handling policies."""
+"""Style presets, text/typesetting modes, and target language options."""
 
 from __future__ import annotations
 
@@ -8,14 +8,51 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
-from .config import CONFIG_DIR
+from .config import CONFIG_DIR, LEGACY_CONFIG_DIR
 
 USER_STYLES_FILE = CONFIG_DIR / "styles.json"
+LEGACY_USER_STYLES_FILE = LEGACY_CONFIG_DIR / "styles.json"
 
 
 class BubblePolicy(str, Enum):
+    """Legacy v1 bubble policy kept for v1 manifest migration."""
+
     PRESERVE_BUBBLES = "preserve_bubbles"
     REMOVE_BUBBLES = "remove_bubbles"
+
+
+class TextMode(str, Enum):
+    """Authoritative text & typesetting mode for Manga Remake Studio."""
+
+    TRANSLATE_RETYPESET = "translate_retypeset"
+    PRESERVE_ORIGINAL_BUBBLES = "preserve_original_bubbles"
+    CLEAN_TEXTLESS = "clean_textless"
+
+
+LANGUAGE_OPTIONS: list[dict[str, str]] = [
+    {"code": "keep_original", "label": "保持原语言 / Original", "native": "Original"},
+    {"code": "zh-CN", "label": "简体中文 / Simplified Chinese", "native": "简体中文"},
+    {"code": "zh-TW", "label": "繁體中文 / Traditional Chinese", "native": "繁體中文"},
+    {"code": "en", "label": "English / 英语", "native": "English"},
+    {"code": "ja", "label": "日本語 / 日语", "native": "日本語"},
+    {"code": "ko", "label": "한국어 / 韩语", "native": "한국어"},
+]
+
+LANGUAGE_NAMES: dict[str, str] = {
+    "keep_original": "original language",
+    "zh-CN": "Simplified Chinese (简体中文)",
+    "zh-TW": "Traditional Chinese (繁體中文)",
+    "en": "natural English",
+    "ja": "natural Japanese (日本語)",
+    "ko": "natural Korean (한국어)",
+}
+
+
+def migrate_bubble_policy_to_text_mode(policy: str | BubblePolicy) -> TextMode:
+    val = policy.value if isinstance(policy, BubblePolicy) else str(policy)
+    if val == BubblePolicy.REMOVE_BUBBLES.value:
+        return TextMode.CLEAN_TEXTLESS
+    return TextMode.PRESERVE_ORIGINAL_BUBBLES
 
 
 class StylePreset(BaseModel):
@@ -170,6 +207,8 @@ def load_styles(extra_path: Path | None = None) -> list[StylePreset]:
     """Return built-in presets merged with optional user custom presets."""
     by_id: dict[str, StylePreset] = {s.id: s for s in BUILTIN_STYLES}
     path = extra_path or USER_STYLES_FILE
+    if not path.exists() and extra_path is None and LEGACY_USER_STYLES_FILE.exists():
+        path = LEGACY_USER_STYLES_FILE
     if path.exists():
         raw = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(raw, list):
@@ -186,15 +225,24 @@ def get_style(style_id: str, extra_path: Path | None = None) -> StylePreset:
     raise KeyError(f"Unknown style preset: {style_id}")
 
 
-def bubble_policy_instruction(policy: BubblePolicy) -> str:
-    if policy == BubblePolicy.REMOVE_BUBBLES:
+def text_mode_prompt_instruction(mode: TextMode) -> str:
+    """Return rendering instructions for ComfyUI based on the selected TextMode."""
+    if mode in (TextMode.TRANSLATE_RETYPESET, TextMode.CLEAN_TEXTLESS):
         return (
-            "Remove ALL speech bubbles, narration boxes, captions, and floating sound-effect text, "
-            "seamlessly reconstructing the background, hair, clothing, and scenery behind them as clean "
-            "textless imagery while keeping the panel layout and character composition intact."
+            "Remove ALL speech bubbles, thought bubbles, narration boxes, dialogue captions, "
+            "floating page numbers, and stylized sound-effect text completely. Seamlessly reconstruct "
+            "the hidden background, hair, skin, clothing, and scenery behind every removed bubble so "
+            "the output is a spotless textless artwork with NO leftover white ovals, box outlines, or "
+            "garbled letters. Keep all manga panel borders, white gutters, framing, camera angles, "
+            "poses, and character composition strictly intact."
         )
     return (
         "Preserve all manga panel borders, gutters, speech bubbles, narration boxes, and dialogue text "
         "in their exact original positions with crisp, legible lettering matching the original page, "
         "while fully restyling all artwork inside the panels."
     )
+
+
+def bubble_policy_instruction(policy: BubblePolicy) -> str:
+    """Legacy wrapper delegating to text_mode_prompt_instruction."""
+    return text_mode_prompt_instruction(migrate_bubble_policy_to_text_mode(policy))

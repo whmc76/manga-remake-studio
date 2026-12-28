@@ -1,4 +1,4 @@
-"""Application configuration with JSON persistence and env overrides."""
+"""Application configuration with JSON persistence, legacy fallback, and env overrides."""
 
 from __future__ import annotations
 
@@ -9,8 +9,10 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-CONFIG_DIR = Path.home() / ".manga-restyle"
+CONFIG_DIR = Path.home() / ".manga-remake"
 CONFIG_FILE = CONFIG_DIR / "config.json"
+LEGACY_CONFIG_DIR = Path.home() / ".manga-restyle"
+LEGACY_CONFIG_FILE = LEGACY_CONFIG_DIR / "config.json"
 
 DEFAULT_LLM_PROBE_URLS = (
     "http://127.0.0.1:30500/v1",
@@ -60,6 +62,15 @@ class AppConfig(BaseModel):
     llm_temperature: float = Field(default=0.4, ge=0.0, le=2.0)
     llm_timeout_seconds: int = Field(default=240, ge=15, le=1800)
 
+    understand_chunk_size: int = Field(default=2, ge=1, le=8)
+    understand_max_side: int = Field(default=1024, ge=384, le=1536)
+    context_window: int = Field(default=3, ge=1, le=6)
+
+    font_path: str = Field(
+        default="",
+        description="Optional custom TrueType/OpenType font path for typesetting (empty = auto-detect).",
+    )
+
     comfy_url: str = Field(
         default="",
         description="ComfyUI server URL (empty = auto-probe 8510 and 8188).",
@@ -86,32 +97,37 @@ class AppConfig(BaseModel):
     base_seed: int = Field(default=42, ge=0)
 
     output_root: str = Field(
-        default_factory=lambda: str(Path.home() / "MangaRestyleOutputs"),
-        description="Directory where converted project outputs and manifests are saved.",
+        default_factory=lambda: str(Path.home() / "MangaRemakeOutputs"),
+        description="Directory where remade project outputs and manifests are saved.",
     )
 
     def public_dict(self) -> dict:
         """Return config dict with secret API key masked."""
         data = self.model_dump()
         data["llm_api_key_set"] = bool(self.llm_api_key and self.llm_api_key != "local")
-        data["llm_api_key"] = "local" if self.llm_api_key == "local" else ("***" if self.llm_api_key else "")
+        data["llm_api_key"] = (
+            "local" if self.llm_api_key == "local" else ("***" if self.llm_api_key else "")
+        )
         return data
 
 
 def _apply_env_overrides(data: dict) -> dict:
     env_map = {
-        "MANGA_RESTYLE_LLM_BASE_URL": ("llm_base_url", str),
-        "MANGA_RESTYLE_LLM_API_KEY": ("llm_api_key", str),
-        "MANGA_RESTYLE_LLM_MODEL": ("llm_model", str),
-        "MANGA_RESTYLE_COMFY_URL": ("comfy_url", str),
-        "MANGA_RESTYLE_WORKFLOW_PRESET": ("workflow_preset", str),
-        "MANGA_RESTYLE_OUTPUT_ROOT": ("output_root", str),
-        "MANGA_RESTYLE_RESOLUTION": ("resolution", int),
-        "MANGA_RESTYLE_STEPS": ("steps", int),
-        "MANGA_RESTYLE_CFG": ("cfg", float),
+        "LLM_BASE_URL": ("llm_base_url", str),
+        "LLM_API_KEY": ("llm_api_key", str),
+        "LLM_MODEL": ("llm_model", str),
+        "COMFY_URL": ("comfy_url", str),
+        "WORKFLOW_PRESET": ("workflow_preset", str),
+        "OUTPUT_ROOT": ("output_root", str),
+        "RESOLUTION": ("resolution", int),
+        "STEPS": ("steps", int),
+        "CFG": ("cfg", float),
+        "FONT_PATH": ("font_path", str),
     }
-    for env_key, (field, caster) in env_map.items():
-        val = os.environ.get(env_key)
+    for suffix, (field, caster) in env_map.items():
+        val = os.environ.get(f"MANGA_REMAKE_{suffix}")
+        if val is None or val == "":
+            val = os.environ.get(f"MANGA_RESTYLE_{suffix}")
         if val is not None and val != "":
             data[field] = caster(val)
     return data
@@ -122,6 +138,8 @@ def load_config(config_path: Path | None = None) -> AppConfig:
     data: dict = {}
     if path.exists():
         data = json.loads(path.read_text(encoding="utf-8"))
+    elif config_path is None and LEGACY_CONFIG_FILE.exists():
+        data = json.loads(LEGACY_CONFIG_FILE.read_text(encoding="utf-8"))
     data = _apply_env_overrides(data)
     return AppConfig.model_validate(data)
 

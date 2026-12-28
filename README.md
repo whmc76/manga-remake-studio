@@ -1,40 +1,46 @@
-# MangaRestyle Studio
+# Manga Remake Studio
 
-一个完全本地运行的开源漫画风格重绘工作台：使用 **本地多模态 LLM（Qwen4 / Qwen3.8 或任意 OpenAI 兼容 VLM）** 自动理解漫画分镜、角色与对白，并驱动 **ComfyUI 开源图片编辑模型（原生支持 Qwen-Image-2.1，兼容 Qwen-Image-Edit 2509/2511 与自定义 API 工作流）**，将黑白或彩色漫画自动重绘为电影级真人写实、日系胶片写真、全彩动画、厚涂油画、赛博朋克等任意指定风格。
+一个完全本地运行的开源漫画全片重制工作台与轻量化 **Agent Harness**：以 **多轮工具调用（Tool-Calling）与上下文记忆压缩** 驱动本地多模态 LLM（Qwen4 / Qwen3.8 或任意 OpenAI 兼容 VLM），统筹 **全片 Map-Reduce 理解记忆**、**多语言上下文翻译与清晰矢量级排版层**、以及 **ComfyUI Qwen-Image-2.1 同场景锚定视觉重绘**，实现「一次 GPU 渲染干净无字底图，多语言毫秒级切换与清晰排版导出」。
 
-An open-source, fully local studio that pairs a **local multimodal LLM** (Qwen4, Qwen3.8, or any OpenAI-compatible VLM) with **ComfyUI open-source image-editing models** (natively targeting **Qwen-Image-2.1**, with pluggable Qwen-Image-Edit 2509/2511 and custom API workflows) to restyle manga pages into cinematic live-action photography or any target aesthetic through a clean Web GUI and CLI.
+An open-source, fully local **Manga Remake Studio** powered by a **lightweight multi-turn tool-calling agent harness** (minimal ReAct loop, typed `ToolRegistry`, reactive context compaction & image pruning, durable `BookMemory`, multimodal visual self-verification, and JSONL execution traces — inspired by minimalist open-source harnesses such as OpenHarness, Pi-agent, and smolagents).
 
-## 核心特性 / Features
-
-- **VLM 驱动跨页一致性 / VLM-Driven Series Bible**: 自动抽取封面与代表页生成角色外观设定集（发色、瞳色、服装、色调与时代背景），确保黑白漫画转真人/彩漫时前后页角色一致。
-- **原生 ComfyUI Qwen-Image-2.1 工作流 / Native Qwen-Image-2.1 Graph**: 内置基于 `TextEncodeQwenImage21` 与 `QwenImage21Cache` 的 API 图构建器，支持 4 步 Lightning LoRA 快速模式和 20 步 HQ 模式，并从 `/object_info` 自动校验与匹配本机权重文件名。
-- **对白框策略可控 / Bubble & Text Policy**: 支持「保留分镜框与对白文字」或「去除对白框并无缝重绘无字电影感画面」。
-- **单卡友好串行调度 / Single-GPU Sequential Execution**: 先串行完成 VLM 分镜规划，再串行提交 ComfyUI 渲染，避免显存争抢；兼容本机 FIFO GPU 租约协调服务。
-- **断点续跑与机器可读清单 / Resumable Contract-First Manifest**: 每页分析与渲染结果实时原子写入 `project_manifest.json`，重新打开同一漫画目录自动恢复进度与成图。
-- **零构建现代 Web GUI / Studio Web Workbench**: 原生三栏暗色工作台（缩略图轨、交互式前后对比卷帘、风格与设定检查器），支持键盘切页、批量选页、实时进度 SSE、上传文件或 CBZ、以及一键导出 CBZ。
-
-## 架构 / Architecture
+## 核心架构 / Architecture
 
 ```text
 Manga Folder / CBZ / Upload
           │
           ▼
-  ┌───────────────┐      1. Analyze (Sequential)      ┌──────────────────────────┐
-  │ MangaRestyle  │ ────────────────────────────────► │ Local VLM (OpenAI API)   │
-  │  FastAPI +    │ ◄──────────────────────────────── │ Qwen4 / Qwen3.8 / Ollama │
-  │  Manifest     │     Series Bible + Edit Prompts   └──────────────────────────┘
-  └───────┬───────┘
-          │              2. Render (Sequential)       ┌──────────────────────────┐
-          └─────────────────────────────────────────► │ ComfyUI (/prompt + /ws)  │
-                                                      │ Qwen-Image-2.1 / Custom  │
-                                                      └──────────────────────────┘
+┌──────────────────────────────────────────────────────────────────────┐
+│              Lightweight Agent Harness (ReAct Tool Loop)             │
+│  • 12 typed tools (overview, memory, inspect_image, plan, translate, │
+│    render_page_gpu, retypeset_page_cpu, update_*, finish_task)      │
+│  • ContextManager: image pruning + reactive compaction + JSONL trace │
+│  • Closed-loop visual self-verification via inspect_page_image       │
+└───────┬───────────────────────────────┬──────────────────────┬───────┘
+        │                               │                      │
+        ▼                               ▼                      ▼
+  1. BookMemory                 2. Clean Base Render     3. Crisp Typesetter
+  Map-Reduce Scan               ComfyUI Qwen-Image-2.1   2x Supersampled Pillow
+  • Chapter isolation           • Single-GPU sequential  • Vertical CJK & Horizontal EN
+  • Scene-scoped wardrobes      • Same-scene anchoring   • Tall-to-horizontal rebalancing
+  • Bilingual glossary          • Zero ghost text base   • Instant CPU retypeset (<0.1s)
 ```
+
+## 核心特性 / Features
+
+- **轻量化多轮 Agent Harness (`src/manga_remake/harness/`)**: 零重型框架依赖，基于原生 OpenAI `tool_calls`（并兼容纯文本 JSON 工具调用回退），内置 `ToolRegistry`、`ContextManager`（自动裁剪旧图像节省 KV-cache、超预算反应式压缩历史上下文、严格保持 tool_call/tool 配对）、持久 JSONL 轨迹（`harness_runs/*.jsonl`）与重渲染次数熔断保护。
+- **三阶段显存卸载与 GPU 协作移交 (`gpu_lease.py` + `pipeline.py`)**: 严格按「**Phase 1: VLM 批量规划与翻译 → 卸载 LLM 显存 → Phase 2: 申请协作式 GPU 租约并由 ComfyUI 热显存批量作图 → `POST /free` 显式卸载显存 → Phase 3: VLM 介入视觉审核与局部修复**」调度，单卡不爆显存、零重复加载模型（无协调器时自动无感退化为直连模式）。
+- **无审查 / Heretic 本地模型优先 (`llm_client.py` + `builders.py`)**: 未显式指定模型时，VLM 与 ComfyUI `CLIPLoader` 均自动优先匹配 `heretic` / `abliterated` / `uncensored` 变体（如 `qwen3vl_8b_int8_convrot_heretic.safetensors`），忠实还原泳装/运动服/成人漫画原作视觉事实，避免过度拒绝或改衣。
+- **全片理解与篇章隔离记忆 (`memory.py`)**: Map 阶段按 4 页滚动批扫描（区分 `cover / frontispiece / story / credits`，强制记录真实服装剪裁、地面材质与同页转场），Reduce 阶段合成权威 `BookMemory`（章节边界、按 `chapter_ids` 严格隔离的角色、按 `scene_id` 隔离的服装映射、多语言术语表 `glossary`）。
+- **底图重绘与多语言清晰排版彻底解耦 (`translator.py` + `typesetter.py`)**: ComfyUI 只生成一次干净无字底图（`pages_clean/`），确定性 2x 超采样 Pillow 排版引擎按目标语言输出清晰锐利气泡与文字（`pages_final/<lang>/`）。支持中文/日文竖排、英文/韩文自动断词换行与窄竖框横向重平衡，Web GUI 修改译文后 **0.1 秒内无 GPU 即时重排**。
+- **同场景视觉锚定 + 统一清单 v2 (`pipeline.py`)**: 仅沿用同一 `scene_id` 正文页作为 ComfyUI `<image2>` 参考，严禁使用封面/彩插；`ProjectManifest` v2 自动迁移旧 v1 清单并兼容读取 `~/.manga-restyle/config.json`。
+- **零构建现代 Web GUI (`web/`)**: 三栏暗色工作台（缩略图轨、图层/语言/卷帘对比舞台、Agent Harness + 记忆 + 气泡译文检查器），支持原生 `<dialog closedby="any">` 与移动端 `390×844` 无水平溢出。
 
 ## 快速安装 / Installation
 
 ```bash
-git clone <your-repo-url> manga-restyle
-cd manga-restyle
+git clone <your-repo-url> manga-remake-studio
+cd manga-remake-studio
 
 # 推荐使用 uv / Recommended with uv
 uv venv
@@ -50,9 +56,9 @@ pip install -e ".[dev]"
 
 ### 1. 本地多模态 LLM（Qwen4 / Qwen3.8 / Ollama）
 
-任意兼容 OpenAI `/v1/chat/completions`（支持 `image_url`）的本地服务均可接入：
+任意兼容 OpenAI `/v1/chat/completions`（支持 `image_url`）的本地服务均可接入（推荐支持原生 `tool_calls`）：
 
-- **本机公共推理服务 (`local-inference`)**: 默认自动探测 `http://127.0.0.1:30500/v1`（当前服务 `ggg/qwen3.8:27b`）。
+- **本机公共推理服务 (`local-inference`)**: 默认自动探测 `http://127.0.0.1:30500/v1`（当前服务 `ggg/qwen3.8:27b`，已验证原生 `tool_calls`）。
 - **直接用 `llama-server` 启动 Qwen4-35B-A3B 多模态**:
   ```powershell
   llama-server.exe `
@@ -61,7 +67,6 @@ pip install -e ".[dev]"
     --ctx-size 32768 --n-gpu-layers 999 --flash-attn on `
     --host 127.0.0.1 --port 8080
   ```
-- **Ollama / LM Studio**: 启动后分别对应 `http://127.0.0.1:11434/v1` 或 `http://127.0.0.1:1234/v1`。
 
 ### 2. ComfyUI Qwen-Image-2.1 权重表
 
@@ -72,45 +77,47 @@ pip install -e ".[dev]"
 | `VAELoader` | `models/vae/` | `qwen_image_2.1_vae_bf16.safetensors` |
 | `LoraLoaderModelOnly` (可选 4 步加速) | `models/loras/` | `Qwen/qwen_image_21_lightning_v2_rl_4steps_lora_rank64.safetensors` |
 
-需要 ComfyUI 支持 `TextEncodeQwenImage21` 与 `QwenImage21Cache` 节点（例如 ComfyUI v0.48+）。本机正式运行入口为 `http://127.0.0.1:8510`，默认自动探测 `8510` 与 `8188`。
+需要 ComfyUI v0.48+（支持 `TextEncodeQwenImage21` Autogrow 点号键 `images.image_1` / `images.image_2` 与 `QwenImage21Cache`）。本机默认探测 `http://127.0.0.1:8510` 与 `8188`。
 
 ## 使用方法 / Usage
 
-### 环境自检 / Doctor
-
 ```bash
-manga-restyle doctor
-```
+# 1. 环境自检（VLM + ComfyUI + 模型 + CJK 字体）
+manga-remake doctor
 
-### 启动 Web GUI / Launch Web Studio
+# 2. 启动 Web Studio
+manga-remake serve --host 127.0.0.1 --port 7868
 
-```bash
-manga-restyle serve --host 127.0.0.1 --port 7868
-```
+# 3. 全片 / 章节范围 Map-Reduce 理解（生成 BookMemory 与双语术语表）
+manga-remake understand "C:\path\to\manga" --pages 1-8
 
-打开浏览器访问 `http://127.0.0.1:7868`：
-1. 输入本地漫画目录或 `.cbz` 路径点击「打开」，或直接上传图片/压缩包。
-2. 在右侧选择目标风格（如「电影级真人写实」）、对白框处理策略，可选上传参考图（`<image2>`）。
-3. 勾选页码范围（例如 `1-3`）并点击「一键转换选中页」。
-4. 在中央舞台拖动卷帘对比原图与重绘结果，可微调任意页的提示词与种子后单独重绘，完成后点击「导出 CBZ」。
-
-### 命令行批处理 / CLI Batch Run
-
-```bash
-manga-restyle run "C:\path\to\manga" \
+# 4. 启动轻量化多轮 Agent Harness 自动导演（含视觉自检）
+manga-remake agent "C:\path\to\manga" \
   --style cinematic_live_action \
-  --pages 1-3 \
-  --bubble-policy preserve_bubbles
+  --lang zh-CN \
+  --pages 3-4 \
+  --context-pages 1-8 \
+  --goal "完成分镜规划、中英双语气泡翻译、渲染干净无字底图、即时重排双语版本并视觉自检"
+
+# 5. 确定性 CLI 批处理
+manga-remake run "C:\path\to\manga" \
+  --style cinematic_live_action \
+  --lang zh-CN \
+  --text-mode translate_retypeset \
+  --context-pages 1-8 \
+  --pages 3-4
+
+# 6. 基于同一套无字底图毫秒级切换语言（零 GPU 重绘）
+manga-remake translate "C:\path\to\manga" --lang en --pages 3-4 --retypeset
+manga-remake retypeset "C:\path\to\manga" --lang en --pages 3-4
 ```
 
-## 自定义 ComfyUI 工作流 / Custom API Workflow
+## 字体自动探测 / Cross-Platform Fonts
 
-在设置弹窗中选择 `custom` 并指定一份 ComfyUI 导出的 API 格式 JSON，支持的占位符：
-- `{{PROMPT}}` — VLM 生成的编辑提示词
-- `{{NEGATIVE_PROMPT}}` — 负向提示词
-- `{{IMAGE_1}}` — 当前漫画页上传到 ComfyUI 后的文件名
-- `{{IMAGE_2}}` — 可选参考图文件名
-- `{{SEED}}` / `{{STEPS}}` / `{{CFG}}` / `{{RESOLUTION}}` — 采样参数
+`typesetter.py` 会按优先级自动探测跨平台 CJK/Latin 字体（支持设置页或 `MANGA_REMAKE_FONT` 自定义覆盖）：
+1. 用户配置 `font_path` / 环境变量 `MANGA_REMAKE_FONT`
+2. `~/.manga-remake/fonts/`、`~/.manga-localizer-studio/fonts/`、`~/.local/share/fonts/`
+3. Windows（`msyhbd.ttc` / `simhei.ttf` / `msyh.ttc`）、macOS（`PingFang.ttc` / `Hiragino Sans GB.ttc`）、Linux（`NotoSansCJK-Bold.ttc` / `wqy-zenhei.ttc`）
 
 ## License
 

@@ -1,0 +1,269 @@
+"""Structured speech-bubble detection and glossary-consistent multilingual translation."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+from .llm_client import LocalVLMClient, encode_image_for_vlm
+from .memory import ContextSlice
+from .styles import LANGUAGE_NAMES
+
+BubbleType = Literal["speech", "thought", "narration", "sfx"]
+TextOrientation = Literal["vertical", "horizontal"]
+
+
+class BubbleItem(BaseModel):
+    """Normalized dialogue bubble with multilingual cached translations."""
+
+    id: str
+    bbox: list[float]  # Normalized [x1, y1, x2, y2] in [0.0, 1.0]
+    bubble_type: BubbleType = "speech"
+    orientation: TextOrientation = "vertical"
+    speaker: str = ""
+    source_text: str = ""
+    translations: dict[str, str] = Field(default_factory=dict)
+    render: bool = True
+
+    def text_for_language(self, lang: str) -> str:
+        if not lang or lang == "keep_original":
+            return self.source_text.strip()
+        return (self.translations.get(lang) or self.source_text).strip()
+
+
+def normalize_bbox(raw_bbox: Any) -> list[float] | None:
+    """Normalize [x1, y1, x2, y2] from either 0..1000 or 0..1 coordinates into clamped [0..1]."""
+    if not isinstance(raw_bbox, (list, tuple)) or len(raw_bbox) != 4:
+        return None
+    try:
+        vals = [float(v) for v in raw_bbox]
+    except (TypeError, ValueError):
+        return None
+
+    scale = 1000.0 if max(abs(v) for v in vals) > 1.5 else 1.0
+    x1, y1, x2, y2 = (max(0.0, min(1.0, v / scale)) for v in vals)
+    if x2 < x1:
+        x1, x2 = x2, x1
+    if y2 < y1:
+        y1, y2 = y2, y1
+
+    w = x2 - x1
+    h = y2 - y1
+    area = w * h
+    if w < 0.015 or h < 0.015 or area > 0.28:
+        return None
+    return [round(x1, 4), round(y1, 4), round(x2, 4), round(y2, 4)]
+
+
+def _bbox_iou(a: list[float], b: list[float]) -> float:
+    ix1 = max(a[0], b[0])
+    iy1 = max(a[1], b[1])
+    ix2 = min(a[2], b[2])
+    iy2 = min(a[3], b[3])
+    iw = max(0.0, ix2 - ix1)
+    ih = max(0.0, iy2 - iy1)
+    inter = iw * ih
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(1e-9, (a[2] - a[0]) * (a[3] - a[1]))
+    area_b = max(1e-9, (b[2] - b[0]) * (b[3] - b[1]))
+    return inter / (area_a + area_b - inter)
+
+
+def clean_bubbles(raw_items: list[dict[str, Any]], target_language: str) -> list[BubbleItem]:
+    """Validate, normalize coordinates, deduplicate overlaps, and assign clean IDs."""
+    cleaned: list[BubbleItem] = []
+    for idx, raw in enumerate(raw_items):
+        if not isinstance(raw, dict):
+            continue
+        bbox = normalize_bbox(raw.get("bbox_1000") or raw.get("bbox"))
+        if bbox is None:
+            continue
+        source_text = str(raw.get("source_text", "")).strip()
+        if not source_text:
+            continue
+
+        btype_raw = str(raw.get("bubble_type", "speech")).strip().lower()
+        btype: BubbleType = (
+            btype_raw if btype_raw in ("speech", "thought", "narration", "sfx") else "speech"  # type: ignore[assignment]
+        )
+        ori_raw = str(raw.get("orientation", "")).strip().lower()
+        if ori_raw in ("vertical", "horizontal"):
+            ori: TextOrientation = ori_raw  # type: ignore[assignment]
+        else:
+            w = bbox[2] - bbox[0]
+            h = bbox[3] - bbox[1]
+            ori = "vertical" if h > w * 1.1 else "horizontal"
+
+        if any(_bbox_iou(bbox, prev.bbox) > 0.72 for prev in cleaned):
+            continue
+
+        translations: dict[str, str] = {}
+        raw_trans = raw.get("translations")
+        if isinstance(raw_trans, dict):
+            for k, v in raw_trans.items():
+                if str(k).strip() and str(v).strip():
+                    translations[str(k).strip()] = str(v).strip()
+
+        single_tr = str(raw.get("translated_text", "")).strip()
+        if target_language and target_language != "keep_original" and single_tr:
+            translations[target_language] = single_tr
+
+        render_flag = raw.get("render")
+        if isinstance(render_flag, bool):
+            should_render = render_flag
+        else:
+            should_render = btype != "sfx"
+
+        bid = str(raw.get("id") or f"b{idx + 1}").strip()
+        if any(prev.id == bid for prev in cleaned):
+            bid = f"b{len(cleaned) + 1}"
+
+        cleaned.append(
+            BubbleItem(
+                id=bid,
+                bbox=bbox,
+                bubble_type=btype,
+                orientation=ori,
+                speaker=str(raw.get("speaker", "")).strip(),
+                source_text=source_text,
+                translations=translations,
+                render=should_render,
+            )
+        )
+    return cleaned
+
+
+async def extract_and_translate_bubbles(
+    vlm: LocalVLMClient,
+    page_path: Path,
+    context_slice: ContextSlice,
+    target_language: str = "zh-CN",
+) -> list[BubbleItem]:
+    """Detect speech/thought/narration bubbles with bbox_1000 and translate in one VLM pass."""
+    lang_label = LANGUAGE_NAMES.get(target_language, target_language)
+    context_text = context_slice.to_prompt_text(target_language)
+    need_translation = bool(target_language and target_language != "keep_original")
+
+    system_prompt = (
+        "You are a precision manga letterer, OCR specialist, and literary translator. "
+        "Detect EVERY dialogue speech bubble, thought bubble, and narration box on this manga page "
+        "in standard Japanese manga reading order (top-to-bottom, right-to-left). "
+        "CRITICAL COORDINATE FORMAT: Output `bbox_1000: [x1, y1, x2, y2]` on a 0..1000 integer scale "
+        "matching the outer boundary of each speech bubble/narration box (NOT just a single line of text!). "
+        "Exclude pure decorative background art or logos. For hand-drawn sound effects (SFX), only include "
+        "if clearly readable and mark `bubble_type: \"sfx\"`. "
+        "Respond strictly with a single valid JSON object."
+    )
+
+    translate_clause = (
+        f"Translate each bubble naturally into {lang_label}, strictly respecting the glossary terms, "
+        f"character gender/pronouns, and speech style from the context slice below. "
+        f"Store the result in `translations.{target_language}`."
+        if need_translation
+        else "Keep the original dialogue verbatim (no translation required; omit `translated_text`)."
+    )
+
+    user_prompt = (
+        f"{translate_clause}\n"
+        f"{f'\nBookMemory & Context Slice:\n{context_text}\n' if context_text else ''}\n"
+        "Return JSON with exact schema:\n"
+        "{\n"
+        '  "bubbles": [\n'
+        "    {\n"
+        '      "id": "b1",\n'
+        '      "bbox_1000": [780, 560, 880, 740],\n'
+        '      "bubble_type": "speech | thought | narration | sfx",\n'
+        '      "orientation": "vertical | horizontal",\n'
+        '      "speaker": "character name or narrator",\n'
+        '      "source_text": "exact transcribed text from this bubble (single clean string, no artificial linebreaks)",\n'
+        f'      "translated_text": "natural translation in {lang_label if need_translation else "same language"}"\n'
+        "    }\n"
+        "  ]\n"
+        "}"
+    )
+
+    high_res_side = min(max(vlm.max_image_side, 1280), 1536)
+    uri = encode_image_for_vlm(page_path, max_side=high_res_side, quality=92)
+    raw = await vlm.chat_json(
+        [
+            {"role": "system", "content": system_prompt},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": user_prompt},
+                    {"type": "image_url", "image_url": {"url": uri}},
+                ],
+            },
+        ],
+        max_tokens=2400,
+        temperature=0.2,
+    )
+    items = raw.get("bubbles") or []
+    return clean_bubbles(items, target_language=target_language)
+
+
+async def translate_existing_bubbles(
+    vlm: LocalVLMClient,
+    bubbles: list[BubbleItem],
+    context_slice: ContextSlice,
+    target_language: str,
+) -> list[BubbleItem]:
+    """Fast text-only contextual translation for already-detected bubbles (no image re-upload)."""
+    if not bubbles:
+        return []
+    if not target_language or target_language == "keep_original":
+        return [b.model_copy() for b in bubbles]
+
+    lang_label = LANGUAGE_NAMES.get(target_language, target_language)
+    context_text = context_slice.to_prompt_text(target_language)
+    lines_payload = [
+        {
+            "id": b.id,
+            "bubble_type": b.bubble_type,
+            "speaker": b.speaker,
+            "source_text": b.source_text,
+            "existing_zh": b.translations.get("zh-CN", ""),
+        }
+        for b in bubbles
+        if b.source_text.strip()
+    ]
+
+    system_prompt = (
+        f"You are a professional manga translator translating dialogue into {lang_label}. "
+        "Keep every line concise, natural, idiomatic, and suitable to fit inside a manga speech bubble. "
+        "STRICTLY obey the terminology glossary, character pronouns, and speech styles provided. "
+        "Respond strictly with a single valid JSON object."
+    )
+    user_prompt = (
+        f"{f'Context & Glossary:\n{context_text}\n\n' if context_text else ''}"
+        f"Translate these bubbles into {lang_label}:\n"
+        f"{json.dumps(lines_payload, ensure_ascii=False, indent=2)}\n\n"
+        "Return JSON with exact schema:\n"
+        "{\n"
+        '  "translations": {\n'
+        '    "b1": "translated line..."\n'
+        "  }\n"
+        "}"
+    )
+
+    raw = await vlm.chat_json(
+        [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        max_tokens=1800,
+        temperature=0.25,
+    )
+    tr_map = raw.get("translations") or {}
+    updated: list[BubbleItem] = []
+    for b in bubbles:
+        copy_b = b.model_copy(deep=True)
+        new_text = str(tr_map.get(b.id, "")).strip() if isinstance(tr_map, dict) else ""
+        if new_text:
+            copy_b.translations[target_language] = new_text
+        updated.append(copy_b)
+    return updated

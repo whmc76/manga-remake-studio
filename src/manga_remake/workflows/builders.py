@@ -81,9 +81,18 @@ def auto_select_models(object_info: dict[str, Any], config: AppConfig) -> Resolv
         clip = _validate_exact(config.clip_name, clips, "CLIP / text_encoder")
     else:
         patterns = (
-            ("qwen3vl_8b", "qwen3_vl_8b", "qwen_2.5_vl_7b", "qwen2.5_vl")
+            (
+                "qwen3vl_8b_int8_convrot_heretic",
+                "heretic",
+                "abliterated",
+                "uncensored",
+                "qwen3vl_8b",
+                "qwen3_vl_8b",
+                "qwen_2.5_vl_7b",
+                "qwen2.5_vl",
+            )
             if is_qwen21
-            else ("qwen_2.5_vl_7b", "qwen3vl_8b", "qwen2.5_vl")
+            else ("qwen_2.5_vl_7b", "heretic", "qwen3vl_8b", "qwen2.5_vl")
         )
         clip = _pick_first_matching(clips, patterns)
         if not clip:
@@ -138,7 +147,7 @@ def build_qwen21_workflow(
     cache_device: str = "auto",
     cache_dtype: str = "default",
     use_cache_node: bool = True,
-    filename_prefix: str = "manga_restyle",
+    filename_prefix: str = "manga_remake",
 ) -> dict[str, Any]:
     """Build the verified ComfyUI API graph for Qwen-Image-2.1 (TextEncodeQwenImage21)."""
     if resolution % 32 != 0:
@@ -267,7 +276,7 @@ def build_qwen_edit_plus_workflow(
     sampler_name: str = "euler",
     scheduler: str = "simple",
     lora_strength: float = 1.0,
-    filename_prefix: str = "manga_restyle",
+    filename_prefix: str = "manga_remake",
 ) -> dict[str, Any]:
     """Fallback builder for Qwen-Image-Edit 2509/2511 using TextEncodeQwenImageEditPlus."""
     graph: dict[str, Any] = {

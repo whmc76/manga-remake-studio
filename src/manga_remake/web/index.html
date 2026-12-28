@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="dark light">
-  <title>MangaRestyle Studio</title>
+  <title>Manga Remake Studio</title>
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
@@ -12,7 +12,7 @@
     <header class="topbar">
       <div class="brand-group">
         <span class="brand-mark" aria-hidden="true"></span>
-        <span class="brand-title">MangaRestyle</span>
+        <span class="brand-title">Manga Remake Studio</span>
       </div>
 
       <form id="open-form" class="open-bar" autocomplete="off">
@@ -56,7 +56,7 @@
 
         <div class="range-controls">
           <label class="visually-hidden" for="range-input">页码范围</label>
-          <input id="range-input" type="text" placeholder="范围如 1-3, 5">
+          <input id="range-input" type="text" placeholder="范围如 3-4, 5">
           <div class="range-actions" role="group" aria-label="批量选择">
             <button id="btn-select-range" type="button" class="btn-text">选中</button>
             <button id="btn-select-all" type="button" class="btn-text">全选</button>
@@ -76,31 +76,45 @@
             <span id="stage-subtitle" class="muted tabular"></span>
           </div>
 
-          <fieldset class="segmented" aria-label="预览模式">
-            <legend class="visually-hidden">预览模式</legend>
-            <label>
-              <input type="radio" name="view-mode" value="split" checked>
-              <span>卷帘对比</span>
-            </label>
-            <label>
-              <input type="radio" name="view-mode" value="side">
-              <span>并排对比</span>
-            </label>
-            <label>
-              <input type="radio" name="view-mode" value="original">
-              <span>原图</span>
-            </label>
-            <label>
-              <input type="radio" name="view-mode" value="restyled">
-              <span>重绘结果</span>
-            </label>
-          </fieldset>
+          <div class="toolbar-right">
+            <fieldset id="layer-toggle" class="segmented" aria-label="输出图层" hidden>
+              <legend class="visually-hidden">输出图层</legend>
+              <label>
+                <input type="radio" name="output-layer" value="final" checked>
+                <span>最终成图</span>
+              </label>
+              <label>
+                <input type="radio" name="output-layer" value="clean">
+                <span>无字底图</span>
+              </label>
+            </fieldset>
+
+            <fieldset class="segmented" aria-label="预览模式">
+              <legend class="visually-hidden">预览模式</legend>
+              <label>
+                <input type="radio" name="view-mode" value="split" checked>
+                <span>卷帘对比</span>
+              </label>
+              <label>
+                <input type="radio" name="view-mode" value="side">
+                <span>并排对比</span>
+              </label>
+              <label>
+                <input type="radio" name="view-mode" value="original">
+                <span>原图</span>
+              </label>
+              <label>
+                <input type="radio" name="view-mode" value="restyled">
+                <span>重绘结果</span>
+              </label>
+            </fieldset>
+          </div>
         </div>
 
         <div id="canvas-wrap" class="canvas-wrap" data-mode="split">
           <div id="empty-stage" class="empty-stage">
             <p>输入本地漫画目录路径，或点击右上角上传图片 / CBZ 压缩包。</p>
-            <p class="muted">将由本地多模态 LLM 自动分析分镜并驱动 ComfyUI Qwen-Image-2.1 完成风格重绘。</p>
+            <p class="muted">由轻量化多轮 Agent Harness 统筹全片记忆、分镜规划、多语言清晰重排与 ComfyUI Qwen-Image-2.1 视觉重制。</p>
           </div>
 
           <div id="compare-split" class="compare-split" hidden>
@@ -120,7 +134,7 @@
             </figure>
             <figure class="side-figure">
               <img id="img-side-after" alt="重绘后漫画页">
-              <figcaption>重绘结果</figcaption>
+              <figcaption>重制结果</figcaption>
             </figure>
           </div>
 
@@ -139,37 +153,56 @@
         </footer>
       </main>
 
-      <aside class="inspector" aria-label="风格与任务参数">
+      <aside class="inspector" aria-label="工作台检查器">
+        <details class="panel-disclosure" open>
+          <summary>Agent Harness 多轮导演</summary>
+          <div class="disclosure-body">
+            <label class="field-label" for="agent-goal">导演目标指令</label>
+            <textarea id="agent-goal" rows="2" placeholder="理解上下文，重制选中页并输出中英双语清晰重排，视觉自检成图。"></textarea>
+            <button id="btn-run-agent" type="button" class="btn-primary" disabled>启动 Agent 自动导演</button>
+            <div id="harness-log" class="harness-log muted small" aria-live="polite">等待启动 Agent 会话…</div>
+          </div>
+        </details>
+
         <section class="panel-section">
-          <h2>目标风格</h2>
+          <h2>目标语言与排版模式</h2>
+          <label class="field-label" for="target-language">目标语言</label>
+          <select id="target-language"></select>
+
+          <fieldset class="radio-stack">
+            <legend class="visually-hidden">排版策略</legend>
+            <label class="radio-row">
+              <input type="radio" name="text-mode" value="translate_retypeset" checked>
+              <span>多语言重排（无字底图 + 清晰文字层）</span>
+            </label>
+            <label class="radio-row">
+              <input type="radio" name="text-mode" value="preserve_original_bubbles">
+              <span>保留原气泡文字</span>
+            </label>
+            <label class="radio-row">
+              <input type="radio" name="text-mode" value="clean_textless">
+              <span>纯无字画册版</span>
+            </label>
+          </fieldset>
+
+          <div class="secondary-actions">
+            <button id="btn-translate" type="button" class="btn-secondary" disabled>仅翻译选中页</button>
+            <button id="btn-retypeset-current" type="button" class="btn-secondary" disabled>即时重排当前页</button>
+          </div>
+        </section>
+
+        <section class="panel-section">
+          <h2>目标风格与锚定</h2>
           <label class="field-label" for="style-select">风格预设</label>
           <select id="style-select"></select>
           <p id="style-desc" class="muted small"></p>
 
           <label class="field-label" for="custom-style">补充风格指令（自定义模式必填）</label>
-          <textarea id="custom-style" rows="3" placeholder="例如：复古港片胶片色调，柔和暖光，真实衣物褶皱"></textarea>
+          <textarea id="custom-style" rows="2" placeholder="例如：35mm 电影胶片色调，自然光影"></textarea>
 
           <label class="field-label" for="casting-note">选角与材质备注（可选）</label>
-          <input id="casting-note" type="text" placeholder="例如：现代东亚电影演员，自然妆容">
-        </section>
+          <input id="casting-note" type="text" placeholder="例如：东亚电影演员，自然妆容">
 
-        <section class="panel-section">
-          <h2>对白框处理</h2>
-          <fieldset class="radio-stack">
-            <legend class="visually-hidden">对白框策略</legend>
-            <label class="radio-row">
-              <input type="radio" name="bubble-policy" value="preserve_bubbles" checked>
-              <span>保留分镜框与对白文字</span>
-            </label>
-            <label class="radio-row">
-              <input type="radio" name="bubble-policy" value="remove_bubbles">
-              <span>去除对白框并补全背景</span>
-            </label>
-          </fieldset>
-        </section>
-
-        <section class="panel-section">
-          <h2>一致性参考图（可选）</h2>
           <div class="ref-row">
             <label class="btn-secondary file-trigger" for="ref-upload">
               <span>上传参考图</span>
@@ -179,35 +212,53 @@
           </div>
           <img id="ref-preview" class="ref-preview" alt="风格或角色参考图" hidden>
           <label class="check-row">
-            <input id="use-first-ref" type="checkbox">
-            <span>自动用首张成图作为后续页参考</span>
+            <input id="use-scene-anchor" type="checkbox" checked>
+            <span>同场景视觉锚定（绝不使用封面）</span>
           </label>
         </section>
 
         <section class="panel-section action-section">
-          <button id="btn-auto" type="button" class="btn-primary" disabled>一键转换选中页</button>
+          <button id="btn-auto" type="button" class="btn-secondary" disabled>一键重制选中页</button>
           <div class="secondary-actions">
-            <button id="btn-analyze" type="button" class="btn-secondary" disabled>仅分析 VLM</button>
-            <button id="btn-render" type="button" class="btn-secondary" disabled>仅渲染 ComfyUI</button>
+            <button id="btn-analyze" type="button" class="btn-secondary" disabled>仅规划分镜</button>
+            <button id="btn-render" type="button" class="btn-secondary" disabled>仅 GPU 渲染</button>
           </div>
-          <button id="btn-rerender-current" type="button" class="btn-text" disabled>重新渲染当前页</button>
-          <button id="btn-open-output" type="button" class="btn-text" disabled>打开输出目录</button>
+          <div class="secondary-actions">
+            <button id="btn-rerender-current" type="button" class="btn-text" disabled>重渲当前页</button>
+            <button id="btn-open-output" type="button" class="btn-text" disabled>打开输出目录</button>
+          </div>
         </section>
 
         <details class="panel-disclosure" open>
-          <summary>角色与美术设定集</summary>
+          <summary>全片理解与上下文记忆</summary>
           <div class="disclosure-body">
-            <textarea id="series-bible" rows="5" placeholder="分析前可自动生成，或手动编辑发色、服装、场景色调等设定。"></textarea>
-            <button id="btn-gen-bible" type="button" class="btn-secondary" disabled>从样本页生成设定集</button>
+            <div class="inline-action-row">
+              <label class="visually-hidden" for="understand-range">扫描范围</label>
+              <input id="understand-range" type="text" placeholder="范围如 1-8 或 all" value="1-8">
+              <button id="btn-understand" type="button" class="btn-secondary" disabled>理解扫描</button>
+            </div>
+            <div id="memory-preview" class="memory-preview muted small">尚未执行全片理解扫描。</div>
+            <label class="field-label" for="manual-notes">手动覆写备注</label>
+            <textarea id="manual-notes" rows="3" placeholder="可补充术语翻译、服装或场景强制要求。"></textarea>
           </div>
         </details>
 
         <details class="panel-disclosure" open>
+          <summary>当前页分镜与气泡译文</summary>
+          <div class="disclosure-body">
+            <div id="page-badges" class="badge-row"></div>
+            <p id="page-summary" class="muted small"></p>
+            <div id="panel-breakdown" class="panel-breakdown muted small"></div>
+            <div id="bubble-editor" class="bubble-editor"></div>
+            <button id="btn-save-bubbles-retypeset" type="button" class="btn-secondary" disabled>保存译文并即时重排</button>
+          </div>
+        </details>
+
+        <details class="panel-disclosure">
           <summary>当前页提示词与种子</summary>
           <div class="disclosure-body">
-            <p id="page-summary" class="muted small"></p>
             <label class="field-label" for="page-prompt">编辑提示词（Edit Prompt）</label>
-            <textarea id="page-prompt" rows="6" placeholder="运行 VLM 分析后将自动填充英文重绘指令，也可手动微调。"></textarea>
+            <textarea id="page-prompt" rows="5" placeholder="运行分镜规划后将自动填充英文重绘指令。"></textarea>
             <label class="field-label" for="page-neg">负向提示词（Negative Prompt）</label>
             <textarea id="page-neg" rows="2"></textarea>
             <div class="seed-row">
@@ -272,7 +323,7 @@
         </section>
 
         <section class="settings-group">
-          <h2>采样与输出</h2>
+          <h2>采样、排版字体与输出</h2>
           <div class="inline-fields">
             <div>
               <label class="field-label" for="cfg-res">分辨率基数</label>
@@ -287,6 +338,8 @@
               <input id="cfg-cfg" type="number" min="0" max="20" step="0.1">
             </div>
           </div>
+          <label class="field-label" for="cfg-font-path">自定义排版字体路径（留空自动探测系统 CJK 字体）</label>
+          <input id="cfg-font-path" type="text" placeholder="自动探测 NotoSansCJK / 微软雅黑 / PingFang">
           <label class="field-label" for="cfg-output">输出根目录</label>
           <input id="cfg-output" type="text">
         </section>

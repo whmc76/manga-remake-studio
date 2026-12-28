@@ -1,19 +1,23 @@
 const state = {
   styles: [],
+  languages: [],
   config: null,
   project: null,
   activeIndex: 0,
   selected: new Set(),
   viewMode: "split",
+  outputLayer: "final",
   eventSource: null,
+  harnessLines: [],
 };
 
 const $ = (id) => document.getElementById(id);
 
 const STATUS_LABELS = {
   pending: "待处理",
-  analyzing: "分析中",
-  analyzed: "已分析",
+  analyzing: "规划中",
+  analyzed: "已规划",
+  translating: "翻译中",
   rendering: "渲染中",
   done: "已完成",
   error: "失败",
@@ -55,6 +59,16 @@ function setMessage(text, detail = "", isError = false) {
   $("job-message").textContent = text;
   $("job-message").style.color = isError ? "var(--err)" : "";
   $("job-detail").textContent = detail;
+}
+
+function appendHarnessLog(line) {
+  state.harnessLines.push(line);
+  if (state.harnessLines.length > 60) {
+    state.harnessLines.shift();
+  }
+  const el = $("harness-log");
+  el.textContent = state.harnessLines.join("\n");
+  el.scrollTop = el.scrollHeight;
 }
 
 function populateDatalist(id, items) {
@@ -99,18 +113,29 @@ async function refreshHealth() {
   }
 }
 
-async function loadStyles() {
-  const data = await api("/api/styles");
-  state.styles = data.styles || [];
-  const select = $("style-select");
-  select.replaceChildren();
+async function loadStylesAndLanguages() {
+  const [stData, lgData] = await Promise.all([api("/api/styles"), api("/api/languages")]);
+  state.styles = stData.styles || [];
+  const styleSelect = $("style-select");
+  styleSelect.replaceChildren();
   for (const s of state.styles) {
     const opt = document.createElement("option");
     opt.value = s.id;
     opt.textContent = `${s.name_zh} / ${s.name_en}`;
-    select.appendChild(opt);
+    styleSelect.appendChild(opt);
   }
   updateStyleDescription();
+
+  state.languages = lgData.languages || [];
+  const langSelect = $("target-language");
+  langSelect.replaceChildren();
+  for (const lg of state.languages) {
+    const opt = document.createElement("option");
+    opt.value = lg.code;
+    opt.textContent = lg.label;
+    langSelect.appendChild(opt);
+  }
+  langSelect.value = "zh-CN";
 }
 
 function updateStyleDescription() {
@@ -135,6 +160,7 @@ async function loadConfig() {
   $("cfg-res").value = c.resolution || 1024;
   $("cfg-steps").value = c.steps || 4;
   $("cfg-cfg").value = c.cfg ?? 1.0;
+  $("cfg-font-path").value = c.font_path || "";
   $("cfg-output").value = c.output_root || "";
 }
 
@@ -163,17 +189,73 @@ function parseRangeSpec(spec, total) {
   return Array.from(out).sort((a, b) => a - b);
 }
 
+function renderBookMemory(bm) {
+  const box = $("memory-preview");
+  box.replaceChildren();
+  if (!bm || (!(bm.chapters || []).length && !(bm.glossary || []).length && !(bm.scenes || []).length)) {
+    box.textContent = "尚未执行全片理解扫描。";
+    return;
+  }
+
+  const addBlock = (heading, lines) => {
+    if (!lines.length) return;
+    const block = document.createElement("div");
+    block.className = "mem-block";
+    const h = document.createElement("div");
+    h.className = "mem-heading";
+    h.textContent = heading;
+    block.appendChild(h);
+    for (const ln of lines) {
+      const d = document.createElement("div");
+      d.className = "mem-line";
+      d.textContent = ln;
+      block.appendChild(d);
+    }
+    box.appendChild(block);
+  };
+
+  addBlock(
+    `篇章 (${(bm.chapters || []).length})`,
+    (bm.chapters || []).map((c) => `[${c.chapter_id}] ${c.title} (P${c.start_page + 1}-${c.end_page + 1})`)
+  );
+  addBlock(
+    `场景 (${(bm.scenes || []).length})`,
+    (bm.scenes || []).map((s) => `[${s.scene_id}] ${s.indoor_or_outdoor} · ${s.location} (P${s.start_page + 1}-${s.end_page + 1})`)
+  );
+  addBlock(
+    `角色 (${(bm.characters || []).length})`,
+    (bm.characters || []).map((c) => {
+      const wCount = Object.keys(c.wardrobe_by_scene || {}).length;
+      return `${c.canonical_name} [${(c.chapter_ids || []).join(",")}] · ${wCount} 套场景服装`;
+    })
+  );
+  addBlock(
+    `术语表 (${(bm.glossary || []).length})`,
+    (bm.glossary || []).slice(0, 12).map((g) => {
+      const tr = Object.entries(g.translations || {}).map(([k, v]) => `${k}:${v}`).join(" / ");
+      return `${g.source_term} → ${tr}`;
+    })
+  );
+}
+
 function renderProject() {
   const p = state.project;
   const hasProj = Boolean(p && p.pages && p.pages.length);
 
-  $("btn-auto").disabled = !hasProj;
-  $("btn-analyze").disabled = !hasProj;
-  $("btn-render").disabled = !hasProj;
-  $("btn-gen-bible").disabled = !hasProj;
-  $("btn-rerender-current").disabled = !hasProj;
-  $("btn-save-prompt").disabled = !hasProj;
-  $("btn-open-output").disabled = !hasProj;
+  for (const id of [
+    "btn-auto",
+    "btn-analyze",
+    "btn-render",
+    "btn-translate",
+    "btn-understand",
+    "btn-run-agent",
+    "btn-retypeset-current",
+    "btn-rerender-current",
+    "btn-save-prompt",
+    "btn-open-output",
+  ]) {
+    $(id).disabled = !hasProj;
+  }
 
   if (!hasProj) {
     $("page-count").textContent = "0 页";
@@ -186,11 +268,12 @@ function renderProject() {
   updateStyleDescription();
   $("custom-style").value = p.custom_style || "";
   $("casting-note").value = p.casting_note || "";
-  $("series-bible").value = p.series_bible || "";
-  $("use-first-ref").checked = Boolean(p.use_first_output_as_ref);
+  $("target-language").value = p.target_language || "zh-CN";
+  $("manual-notes").value = p.book_memory?.manual_notes || "";
+  $("use-scene-anchor").checked = Boolean(p.use_scene_anchor_ref);
 
-  const policyInput = document.querySelector(`input[name="bubble-policy"][value="${p.bubble_policy}"]`);
-  if (policyInput) policyInput.checked = true;
+  const modeInput = document.querySelector(`input[name="text-mode"][value="${p.text_mode}"]`);
+  if (modeInput) modeInput.checked = true;
 
   const refImg = $("ref-preview");
   if (p.reference_image_url) {
@@ -202,10 +285,11 @@ function renderProject() {
     $("btn-clear-ref").hidden = true;
   }
 
-  const doneCount = p.pages.filter((pg) => Boolean(pg.output_url)).length;
+  const doneCount = p.pages.filter((pg) => Boolean(pg.output_url || pg.clean_output_url)).length;
   $("btn-export-cbz").disabled = doneCount === 0;
   $("page-count").textContent = `${p.pages.length} 页 · ${doneCount} 完成`;
 
+  renderBookMemory(p.book_memory);
   renderPageList();
   selectActivePage(Math.min(state.activeIndex, p.pages.length - 1));
 }
@@ -236,8 +320,8 @@ function renderPageList() {
     const img = document.createElement("img");
     img.className = "page-thumb";
     img.loading = "lazy";
-    img.width = 48;
-    img.height = 64;
+    img.width = 44;
+    img.height = 59;
     img.src = pg.thumb_url;
     img.alt = pg.filename;
 
@@ -251,7 +335,8 @@ function renderPageList() {
     const st = document.createElement("div");
     st.className = "page-state";
     st.dataset.status = pg.status;
-    st.textContent = STATUS_LABELS[pg.status] || pg.status;
+    const roleTag = pg.page_role && pg.page_role !== "story" ? ` · ${pg.page_role}` : "";
+    st.textContent = `${STATUS_LABELS[pg.status] || pg.status}${roleTag}`;
 
     info.append(name, st);
     li.append(cb, img, info);
@@ -266,7 +351,53 @@ function updatePageListItem(pg) {
   const st = el.querySelector(".page-state");
   if (st) {
     st.dataset.status = pg.status;
-    st.textContent = STATUS_LABELS[pg.status] || pg.status;
+    const roleTag = pg.page_role && pg.page_role !== "story" ? ` · ${pg.page_role}` : "";
+    st.textContent = `${STATUS_LABELS[pg.status] || pg.status}${roleTag}`;
+  }
+}
+
+function renderBubbleEditor(pg) {
+  const box = $("bubble-editor");
+  box.replaceChildren();
+  const lang = state.project?.target_language || "zh-CN";
+  const bubbles = pg.bubbles || [];
+  $("btn-save-bubbles-retypeset").disabled = !bubbles.length;
+  if (!bubbles.length) {
+    const empty = document.createElement("div");
+    empty.className = "muted small";
+    empty.textContent = "本页尚未提取对白气泡。";
+    box.appendChild(empty);
+    return;
+  }
+
+  for (const b of bubbles) {
+    const card = document.createElement("div");
+    card.className = "bubble-card";
+    card.dataset.bubbleId = b.id;
+
+    const head = document.createElement("div");
+    head.className = "bubble-head";
+    const label = document.createElement("span");
+    label.textContent = `${b.id} · ${b.bubble_type} · ${b.orientation}`;
+    const toggle = document.createElement("input");
+    toggle.type = "checkbox";
+    toggle.checked = b.render !== false;
+    toggle.title = "是否绘制此气泡";
+    toggle.className = "bubble-render-flag";
+    head.append(label, toggle);
+
+    const src = document.createElement("div");
+    src.className = "bubble-src";
+    src.textContent = b.source_text;
+
+    const input = document.createElement("textarea");
+    input.rows = 2;
+    input.className = "bubble-tr-input";
+    input.value = lang === "keep_original" ? b.source_text : (b.translations?.[lang] || "");
+    input.placeholder = `输入 ${lang} 译文…`;
+
+    card.append(head, src, input);
+    box.appendChild(card);
   }
 }
 
@@ -281,15 +412,59 @@ function selectActivePage(index) {
   });
 
   $("stage-title").textContent = pg.filename;
-  $("stage-subtitle").textContent = `${index + 1} / ${p.pages.length} · ${pg.width}×${pg.height}`;
+  const langLabel = p.target_language || "zh-CN";
+  const avail = (pg.available_langs || []).join(", ");
+  $("stage-subtitle").textContent = `${index + 1}/${p.pages.length} · ${pg.width}×${pg.height} · ${langLabel}${avail ? ` [${avail}]` : ""}`;
+
+  const badges = $("page-badges");
+  badges.replaceChildren();
+  if (pg.page_role) {
+    const b1 = document.createElement("span");
+    b1.className = "badge";
+    b1.textContent = pg.page_role;
+    badges.appendChild(b1);
+  }
+  if (pg.scene_id) {
+    const b2 = document.createElement("span");
+    b2.className = "badge";
+    b2.textContent = pg.scene_id;
+    badges.appendChild(b2);
+  }
+  if (pg.elapsed_typeset_s) {
+    const b3 = document.createElement("span");
+    b3.className = "badge tabular";
+    b3.textContent = `重排 ${pg.elapsed_typeset_s}s`;
+    badges.appendChild(b3);
+  }
+
   $("page-summary").textContent = pg.error
     ? `错误：${pg.error}`
-    : pg.scene_summary || "尚未分析本页内容。";
+    : pg.scene_summary || "尚未规划本页分镜。";
+
+  const pb = $("panel-breakdown");
+  pb.replaceChildren();
+  for (const panel of pg.panel_breakdown || []) {
+    const div = document.createElement("div");
+    div.className = "panel-card";
+    div.textContent = `格 ${panel.panel_index} [${panel.indoor_or_outdoor}] ${panel.location} · ${(panel.characters_and_outfits || []).join("; ")}`;
+    pb.appendChild(div);
+  }
+
+  renderBubbleEditor(pg);
   $("page-prompt").value = pg.edit_prompt || "";
   $("page-neg").value = pg.negative_prompt || "";
   $("page-seed").value = pg.seed != null ? String(pg.seed) : "";
 
+  $("layer-toggle").hidden = !pg.clean_output_url;
   renderStage();
+}
+
+function activeOutputUrl(pg) {
+  if (!pg) return "";
+  if (state.outputLayer === "clean" && pg.clean_output_url) {
+    return pg.clean_output_url;
+  }
+  return pg.output_url || pg.clean_output_url || "";
 }
 
 function renderStage() {
@@ -301,24 +476,25 @@ function renderStage() {
   $("compare-single").hidden = true;
   if (!pg) return;
 
-  const hasOut = Boolean(pg.output_url);
+  const outUrl = activeOutputUrl(pg);
+  const hasOut = Boolean(outUrl);
   if (state.viewMode === "split" && hasOut) {
     $("compare-split").hidden = false;
     $("img-split-before").src = pg.source_url;
-    $("img-split-after").src = pg.output_url;
+    $("img-split-after").src = outUrl;
   } else if (state.viewMode === "side" && hasOut) {
     $("compare-side").hidden = false;
     $("img-side-before").src = pg.source_url;
-    $("img-side-after").src = pg.output_url;
+    $("img-side-after").src = outUrl;
   } else {
     $("compare-single").hidden = false;
-    $("img-single").src = state.viewMode === "restyled" && hasOut ? pg.output_url : pg.source_url;
+    $("img-single").src = state.viewMode === "restyled" && hasOut ? outUrl : pg.source_url;
   }
 }
 
 async function saveProjectSettings() {
   if (!state.project) return;
-  const policy = document.querySelector('input[name="bubble-policy"]:checked')?.value || "preserve_bubbles";
+  const textMode = document.querySelector('input[name="text-mode"]:checked')?.value || "translate_retypeset";
   const data = await api("/api/project/settings", {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
@@ -326,9 +502,10 @@ async function saveProjectSettings() {
       style_preset: $("style-select").value,
       custom_style: $("custom-style").value,
       casting_note: $("casting-note").value,
-      bubble_policy: policy,
-      series_bible: $("series-bible").value,
-      use_first_output_as_ref: $("use-first-ref").checked,
+      target_language: $("target-language").value,
+      text_mode: textMode,
+      manual_notes: $("manual-notes").value,
+      use_scene_anchor_ref: $("use-scene-anchor").checked,
     }),
   });
   state.project = data.project;
@@ -341,17 +518,16 @@ function getSelectedIndices() {
   return state.project ? [state.activeIndex] : [];
 }
 
-async function triggerJob(endpoint, { force = false, autoBible = true, indices = null } = {}) {
+async function triggerJob(endpoint, bodyObj = {}) {
   try {
     await saveProjectSettings();
-    const target = indices || getSelectedIndices();
     $("job-progress").hidden = false;
     $("job-progress").removeAttribute("value");
     $("btn-cancel-job").hidden = false;
     await api(endpoint, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ page_indices: target, auto_bible: autoBible, force }),
+      body: JSON.stringify(bodyObj),
     });
   } catch (err) {
     $("job-progress").hidden = true;
@@ -378,25 +554,46 @@ function connectEvents() {
       setMessage("任务执行中...");
     } else if (evt.type === "stage" || evt.type === "page_skipped") {
       setMessage(evt.message || "处理中...", evt.total ? `${evt.current || 0}/${evt.total}` : "");
-    } else if (evt.type === "bible_ready") {
-      $("series-bible").value = evt.series_bible || "";
-      if (state.project) state.project.series_bible = evt.series_bible || "";
-      setMessage(evt.message || "角色设定集已生成");
+    } else if (evt.type === "memory_ready") {
+      if (state.project && evt.book_memory) {
+        state.project.book_memory = evt.book_memory;
+        renderBookMemory(evt.book_memory);
+      }
+      setMessage(evt.message || "全片理解已完成");
+    } else if (
+      evt.type === "harness_turn" ||
+      evt.type === "harness_tool_call" ||
+      evt.type === "harness_tool_result" ||
+      evt.type === "harness_compacted" ||
+      evt.type === "harness_done"
+    ) {
+      if (evt.message) {
+        appendHarnessLog(evt.message);
+        setMessage(evt.message);
+      }
     } else if (evt.type === "page_update") {
       const pg = state.project?.pages[evt.index];
       if (pg) {
         pg.status = evt.status || pg.status;
+        if (evt.page_role !== undefined) pg.page_role = evt.page_role;
+        if (evt.scene_id !== undefined) pg.scene_id = evt.scene_id;
         if (evt.scene_summary !== undefined) pg.scene_summary = evt.scene_summary;
+        if (evt.panel_breakdown !== undefined) pg.panel_breakdown = evt.panel_breakdown;
+        if (evt.bubbles !== undefined) pg.bubbles = evt.bubbles;
         if (evt.edit_prompt !== undefined) pg.edit_prompt = evt.edit_prompt;
         if (evt.negative_prompt !== undefined) pg.negative_prompt = evt.negative_prompt;
         if (evt.seed !== undefined) pg.seed = evt.seed;
         if (evt.error !== undefined) pg.error = evt.error;
+        if (evt.elapsed_typeset_s !== undefined) pg.elapsed_typeset_s = evt.elapsed_typeset_s;
         if (evt.output_ready) {
-          pg.output_url = `/api/images/output/${evt.index}?t=${Date.now()}`;
+          const lang = state.project.target_language || "zh-CN";
+          const ts = Date.now();
+          pg.output_url = `/api/images/output/${evt.index}?lang=${encodeURIComponent(lang)}&layer=final&t=${ts}`;
+          pg.clean_output_url = `/api/images/output/${evt.index}?layer=clean&t=${ts}`;
         }
         updatePageListItem(pg);
         if (evt.index === state.activeIndex) selectActivePage(evt.index);
-        const doneCount = state.project.pages.filter((x) => Boolean(x.output_url)).length;
+        const doneCount = state.project.pages.filter((x) => Boolean(x.output_url || x.clean_output_url)).length;
         $("page-count").textContent = `${state.project.pages.length} 页 · ${doneCount} 完成`;
         $("btn-export-cbz").disabled = doneCount === 0;
       }
@@ -407,8 +604,7 @@ function connectEvents() {
       }
       setMessage(evt.message || "", evt.total ? `${evt.current || 0}/${evt.total}` : "", evt.status === "error");
     } else if (evt.type === "comfy_progress" && evt.event === "step") {
-      const detail = evt.max ? `采样步数 ${evt.value}/${evt.max}` : "";
-      $("job-detail").textContent = detail;
+      $("job-detail").textContent = evt.max ? `采样步数 ${evt.value}/${evt.max}` : "";
     } else if (evt.type === "job_done") {
       $("job-progress").hidden = true;
       $("btn-cancel-job").hidden = true;
@@ -473,13 +669,11 @@ function wireEvents() {
     renderPageList();
     setMessage(`已选中 ${indices.length} 页`);
   });
-
   $("btn-select-all").addEventListener("click", () => {
     if (!state.project) return;
     state.selected = new Set(state.project.pages.map((p) => p.index));
     renderPageList();
   });
-
   $("btn-select-none").addEventListener("click", () => {
     state.selected.clear();
     renderPageList();
@@ -493,6 +687,13 @@ function wireEvents() {
     });
   });
 
+  document.querySelectorAll('input[name="output-layer"]').forEach((radio) => {
+    radio.addEventListener("change", () => {
+      state.outputLayer = radio.value;
+      renderStage();
+    });
+  });
+
   $("split-slider").addEventListener("input", (e) => {
     $("compare-split").style.setProperty("--split-pos", `${e.target.value}%`);
   });
@@ -501,13 +702,21 @@ function wireEvents() {
     updateStyleDescription();
     saveProjectSettings().catch(() => {});
   });
-
+  $("target-language").addEventListener("change", async () => {
+    try {
+      await saveProjectSettings();
+      renderProject();
+      setMessage(`已切换目标语言：${$("target-language").value}`);
+    } catch (err) {
+      setMessage(`切换语言失败：${err.message}`, "", true);
+    }
+  });
   $("custom-style").addEventListener("change", () => saveProjectSettings().catch(() => {}));
   $("casting-note").addEventListener("change", () => saveProjectSettings().catch(() => {}));
-  $("series-bible").addEventListener("change", () => saveProjectSettings().catch(() => {}));
-  $("use-first-ref").addEventListener("change", () => saveProjectSettings().catch(() => {}));
-  document.querySelectorAll('input[name="bubble-policy"]').forEach((r) => {
-    r.addEventListener("change", () => saveProjectSettings().catch(() => {}));
+  $("manual-notes").addEventListener("change", () => saveProjectSettings().catch(() => {}));
+  $("use-scene-anchor").addEventListener("change", () => saveProjectSettings().catch(() => {}));
+  document.querySelectorAll('input[name="text-mode"]').forEach((r) => {
+    r.addEventListener("change", () => saveProjectSettings().then(renderProject).catch(() => {}));
   });
 
   $("ref-upload").addEventListener("change", async (e) => {
@@ -534,15 +743,102 @@ function wireEvents() {
     renderProject();
   });
 
-  $("btn-auto").addEventListener("click", () => triggerJob("/api/jobs/auto", { autoBible: true }));
-  $("btn-analyze").addEventListener("click", () => triggerJob("/api/jobs/analyze", { autoBible: false, force: true }));
-  $("btn-render").addEventListener("click", () => triggerJob("/api/jobs/render", { autoBible: false, force: false }));
+  $("btn-run-agent").addEventListener("click", () => {
+    state.harnessLines = [];
+    const goal =
+      $("agent-goal").value.trim() ||
+      "理解上下文，重制选中页并输出清晰重排结果，最后调用 inspect_page_image 视觉自检。";
+    triggerJob("/api/jobs/agent", {
+      goal,
+      page_indices: getSelectedIndices(),
+      max_turns: 18,
+    });
+  });
+
+  $("btn-understand").addEventListener("click", () => {
+    if (!state.project) return;
+    const rangeIndices = parseRangeSpec($("understand-range").value, state.project.pages.length);
+    triggerJob("/api/jobs/understand", { page_indices: rangeIndices, force: false });
+  });
+
+  $("btn-auto").addEventListener("click", () =>
+    triggerJob("/api/jobs/auto", { page_indices: getSelectedIndices(), auto_understand: true })
+  );
+  $("btn-analyze").addEventListener("click", () =>
+    triggerJob("/api/jobs/analyze", { page_indices: getSelectedIndices(), auto_understand: false, force: true })
+  );
+  $("btn-translate").addEventListener("click", () =>
+    triggerJob("/api/jobs/translate", {
+      page_indices: getSelectedIndices(),
+      target_language: $("target-language").value,
+      force: false,
+    })
+  );
+  $("btn-render").addEventListener("click", () =>
+    triggerJob("/api/jobs/render", { page_indices: getSelectedIndices(), force: false })
+  );
   $("btn-rerender-current").addEventListener("click", () =>
-    triggerJob("/api/jobs/render", { autoBible: false, force: true, indices: [state.activeIndex] })
+    triggerJob("/api/jobs/render", { page_indices: [state.activeIndex], force: true })
   );
-  $("btn-gen-bible").addEventListener("click", () =>
-    triggerJob("/api/jobs/bible", { autoBible: false })
-  );
+
+  $("btn-retypeset-current").addEventListener("click", async () => {
+    if (!state.project) return;
+    try {
+      await saveProjectSettings();
+      const lang = $("target-language").value;
+      const res = await api(`/api/project/pages/${state.activeIndex}/retypeset`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ target_language: lang }),
+      });
+      state.project.pages[state.activeIndex] = res.page;
+      state.outputLayer = "final";
+      selectActivePage(state.activeIndex);
+      setMessage(`已无 GPU 即时重排 (${lang})`, `${res.elapsed_typeset_s}s`);
+    } catch (err) {
+      setMessage(`即时重排失败：${err.message}`, "", true);
+    }
+  });
+
+  $("btn-save-bubbles-retypeset").addEventListener("click", async () => {
+    if (!state.project) return;
+    const pg = state.project.pages[state.activeIndex];
+    const lang = $("target-language").value;
+    const updated = (pg.bubbles || []).map((b) => ({
+      ...b,
+      translations: { ...(b.translations || {}) },
+    }));
+    const byId = new Map(updated.map((b) => [b.id, b]));
+    for (const card of document.querySelectorAll("#bubble-editor .bubble-card")) {
+      const b = byId.get(card.dataset.bubbleId);
+      if (!b) continue;
+      const input = card.querySelector(".bubble-tr-input");
+      const flag = card.querySelector(".bubble-render-flag");
+      if (flag) b.render = flag.checked;
+      if (input) {
+        if (lang === "keep_original") b.source_text = input.value;
+        else b.translations[lang] = input.value;
+      }
+    }
+    try {
+      await api(`/api/project/pages/${state.activeIndex}/bubbles`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ bubbles: updated }),
+      });
+      const res = await api(`/api/project/pages/${state.activeIndex}/retypeset`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ target_language: lang }),
+      });
+      state.project.pages[state.activeIndex] = res.page;
+      state.outputLayer = "final";
+      selectActivePage(state.activeIndex);
+      setMessage(`已保存译文并即时重排 (${lang})`, `${res.elapsed_typeset_s}s`);
+    } catch (err) {
+      setMessage(`保存重排失败：${err.message}`, "", true);
+    }
+  });
 
   $("btn-cancel-job").addEventListener("click", async () => {
     await api("/api/jobs/cancel", { method: "POST" });
@@ -562,8 +858,8 @@ function wireEvents() {
           seed: seedVal ? parseInt(seedVal, 10) : null,
         }),
       });
-      Object.assign(state.project.pages[state.activeIndex], data.page);
-      updatePageListItem(state.project.pages[state.activeIndex]);
+      state.project.pages[state.activeIndex] = data.page;
+      updatePageListItem(data.page);
       setMessage("已保存当前页提示词");
     } catch (err) {
       setMessage(`保存失败：${err.message}`, "", true);
@@ -571,7 +867,9 @@ function wireEvents() {
   });
 
   $("btn-export-cbz").addEventListener("click", () => {
-    window.location.href = "/api/project/export-cbz";
+    const mode = document.querySelector('input[name="text-mode"]:checked')?.value;
+    const lang = mode === "clean_textless" ? "clean" : $("target-language").value;
+    window.location.href = `/api/project/export-cbz?lang=${encodeURIComponent(lang)}`;
   });
 
   $("btn-open-output").addEventListener("click", async () => {
@@ -614,6 +912,7 @@ function wireEvents() {
           resolution: parseInt($("cfg-res").value, 10) || 1024,
           steps: parseInt($("cfg-steps").value, 10) || 4,
           cfg: parseFloat($("cfg-cfg").value) || 1.0,
+          font_path: $("cfg-font-path").value.trim(),
           output_root: $("cfg-output").value.trim(),
         }),
       });
@@ -642,7 +941,7 @@ async function init() {
   setupDialogLightDismissFallback();
   wireEvents();
   connectEvents();
-  await Promise.all([loadStyles(), loadConfig(), refreshHealth()]);
+  await Promise.all([loadStylesAndLanguages(), loadConfig(), refreshHealth()]);
   const existing = await api("/api/project");
   if (existing.project) {
     state.project = existing.project;
