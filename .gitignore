@@ -13,6 +13,7 @@ venv/
 
 # App runtime outputs & caches
 outputs/
+.manga-remake/
 *.cbz
 *.tmp
 .DS_Store

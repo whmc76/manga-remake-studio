@@ -374,3 +374,60 @@ def test_api_character_override_panel_patch_and_audit_endpoints(tmp_path: Path, 
     r = client.get("/api/project/pages/0/audit")
     assert r.status_code == 200
     assert r.json()["gate"]["passed"] is True
+
+
+def test_defaults_stay_inside_project_folder() -> None:
+    from manga_remake.config import CONFIG_DIR, default_output_root, default_project_root
+
+    proj = default_project_root().resolve()
+    out = Path(AppConfig().output_root).resolve()
+    cfg_dir = CONFIG_DIR.resolve()
+    assert out == (proj / "outputs").resolve()
+    assert out == default_output_root().resolve()
+    assert cfg_dir == (proj / ".manga-remake").resolve()
+    assert Path.home().resolve() not in out.parents
+    assert Path.home().resolve() not in cfg_dir.parents
+
+
+@pytest.mark.asyncio
+async def test_local_vlm_probe_falls_back_from_dead_loopback_port() -> None:
+    import httpx
+
+    seen_urls: list[str] = []
+
+    class FakeResp:
+        def __init__(self, status_code: int, body: dict) -> None:
+            self.status_code = status_code
+            self._body = body
+
+        def json(self) -> dict:
+            return self._body
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url: str, headers=None):
+            seen_urls.append(url)
+            if ":30500/" in url:
+                return FakeResp(200, {"data": [{"id": "ggg/qwen3.8:27b"}]})
+            raise httpx.ConnectError("refused")
+
+    with patch("manga_remake.llm_client.httpx.AsyncClient", FakeAsyncClient):
+        local_client = LocalVLMClient(base_url="http://127.0.0.1:8088/v1", model="qwen4-35b-heretic-v3")
+        info = await local_client.probe()
+        assert info["ok"] is True
+        assert info["base_url"] == "http://127.0.0.1:30500/v1"
+        assert info["active_model"] == "ggg/qwen3.8:27b"
+
+        seen_urls.clear()
+        remote_client = LocalVLMClient(base_url="https://api.example.com/v1", model="remote-m")
+        r_info = await remote_client.probe()
+        assert r_info["ok"] is False
+        assert seen_urls == ["https://api.example.com/v1/models"]

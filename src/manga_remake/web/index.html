@@ -154,82 +154,86 @@
       </main>
 
       <aside class="inspector" aria-label="工作台检查器">
-        <details class="panel-disclosure" open>
-          <summary>Agent Harness 多轮导演</summary>
+        <section class="panel-section action-section">
+          <button id="btn-run-agent" type="button" class="btn-primary" disabled>启动 Agent 自动导演</button>
+          <button id="btn-auto" type="button" class="btn-secondary" disabled>一键自动转换</button>
+          <div id="harness-log" class="harness-log muted small" aria-live="polite">等待启动 Agent 会话…</div>
+        </section>
+
+        <details class="panel-disclosure">
+          <summary>导演指令与高级分步</summary>
           <div class="disclosure-body">
             <label class="field-label" for="agent-goal">导演目标指令</label>
             <textarea id="agent-goal" rows="2" placeholder="理解上下文，重制选中页并输出中英双语清晰重排，视觉自检成图。"></textarea>
-            <button id="btn-run-agent" type="button" class="btn-primary" disabled>启动 Agent 自动导演</button>
-            <div id="harness-log" class="harness-log muted small" aria-live="polite">等待启动 Agent 会话…</div>
+            <div class="secondary-actions">
+              <button id="btn-analyze" type="button" class="btn-secondary" disabled>仅规划分镜</button>
+              <button id="btn-render" type="button" class="btn-secondary" disabled>仅 GPU 渲染</button>
+            </div>
+            <div class="secondary-actions">
+              <button id="btn-rerender-current" type="button" class="btn-text" disabled>重渲当前页</button>
+              <button id="btn-open-output" type="button" class="btn-text" disabled>打开输出目录</button>
+            </div>
           </div>
         </details>
 
-        <section class="panel-section">
-          <h2>目标语言与排版模式</h2>
-          <label class="field-label" for="target-language">目标语言</label>
-          <select id="target-language"></select>
+        <details class="panel-disclosure">
+          <summary>目标语言与排版模式</summary>
+          <div class="disclosure-body">
+            <label class="field-label" for="target-language">目标语言</label>
+            <select id="target-language"></select>
 
-          <fieldset class="radio-stack">
-            <legend class="visually-hidden">排版策略</legend>
-            <label class="radio-row">
-              <input type="radio" name="text-mode" value="translate_retypeset" checked>
-              <span>多语言重排（无字底图 + 清晰文字层）</span>
-            </label>
-            <label class="radio-row">
-              <input type="radio" name="text-mode" value="preserve_original_bubbles">
-              <span>保留原气泡文字</span>
-            </label>
-            <label class="radio-row">
-              <input type="radio" name="text-mode" value="clean_textless">
-              <span>纯无字画册版</span>
-            </label>
-          </fieldset>
+            <fieldset class="radio-stack">
+              <legend class="visually-hidden">排版策略</legend>
+              <label class="radio-row">
+                <input type="radio" name="text-mode" value="translate_retypeset" checked>
+                <span>多语言重排（无字底图 + 清晰文字层）</span>
+              </label>
+              <label class="radio-row">
+                <input type="radio" name="text-mode" value="preserve_original_bubbles">
+                <span>保留原气泡文字</span>
+              </label>
+              <label class="radio-row">
+                <input type="radio" name="text-mode" value="clean_textless">
+                <span>纯无字画册版</span>
+              </label>
+            </fieldset>
 
-          <div class="secondary-actions">
-            <button id="btn-translate" type="button" class="btn-secondary" disabled>仅翻译选中页</button>
-            <button id="btn-retypeset-current" type="button" class="btn-secondary" disabled>即时重排当前页</button>
+            <div class="secondary-actions">
+              <button id="btn-translate" type="button" class="btn-secondary" disabled>仅翻译选中页</button>
+              <button id="btn-retypeset-current" type="button" class="btn-secondary" disabled>即时重排当前页</button>
+            </div>
           </div>
-        </section>
+        </details>
 
-        <section class="panel-section">
-          <h2>目标风格与锚定</h2>
-          <label class="field-label" for="style-select">风格预设</label>
-          <select id="style-select"></select>
-          <p id="style-desc" class="muted small"></p>
+        <details class="panel-disclosure">
+          <summary>目标风格与锚定</summary>
+          <div class="disclosure-body">
+            <label class="field-label" for="style-select">风格预设</label>
+            <select id="style-select"></select>
+            <p id="style-desc" class="muted small"></p>
 
-          <label class="field-label" for="custom-style">补充风格指令（自定义模式必填）</label>
-          <textarea id="custom-style" rows="2" placeholder="例如：35mm 电影胶片色调，自然光影"></textarea>
+            <label class="field-label" for="custom-style">补充风格指令（自定义模式必填）</label>
+            <textarea id="custom-style" rows="2" placeholder="例如：35mm 电影胶片色调，自然光影"></textarea>
 
-          <label class="field-label" for="casting-note">选角与材质备注（可选）</label>
-          <input id="casting-note" type="text" placeholder="例如：东亚电影演员，自然妆容">
+            <label class="field-label" for="casting-note">选角与材质备注（可选）</label>
+            <input id="casting-note" type="text" placeholder="例如：东亚电影演员，自然妆容">
 
-          <div class="ref-row">
-            <label class="btn-secondary file-trigger" for="ref-upload">
-              <span>上传参考图</span>
-              <input id="ref-upload" type="file" accept="image/*" class="visually-hidden">
+            <div class="ref-row">
+              <label class="btn-secondary file-trigger" for="ref-upload">
+                <span>上传参考图</span>
+                <input id="ref-upload" type="file" accept="image/*" class="visually-hidden">
+              </label>
+              <button id="btn-clear-ref" type="button" class="btn-text" hidden>清除</button>
+            </div>
+            <img id="ref-preview" class="ref-preview" alt="风格或角色参考图" hidden>
+            <label class="check-row">
+              <input id="use-scene-anchor" type="checkbox" checked>
+              <span>同场景视觉锚定（绝不使用封面）</span>
             </label>
-            <button id="btn-clear-ref" type="button" class="btn-text" hidden>清除</button>
           </div>
-          <img id="ref-preview" class="ref-preview" alt="风格或角色参考图" hidden>
-          <label class="check-row">
-            <input id="use-scene-anchor" type="checkbox" checked>
-            <span>同场景视觉锚定（绝不使用封面）</span>
-          </label>
-        </section>
+        </details>
 
-        <section class="panel-section action-section">
-          <button id="btn-auto" type="button" class="btn-secondary" disabled>一键重制选中页</button>
-          <div class="secondary-actions">
-            <button id="btn-analyze" type="button" class="btn-secondary" disabled>仅规划分镜</button>
-            <button id="btn-render" type="button" class="btn-secondary" disabled>仅 GPU 渲染</button>
-          </div>
-          <div class="secondary-actions">
-            <button id="btn-rerender-current" type="button" class="btn-text" disabled>重渲当前页</button>
-            <button id="btn-open-output" type="button" class="btn-text" disabled>打开输出目录</button>
-          </div>
-        </section>
-
-        <details class="panel-disclosure" open>
+        <details class="panel-disclosure">
           <summary>全片理解与上下文记忆</summary>
           <div class="disclosure-body">
             <div class="inline-action-row">
@@ -243,7 +247,7 @@
           </div>
         </details>
 
-        <details class="panel-disclosure" open>
+        <details class="panel-disclosure">
           <summary>当前页分镜与气泡译文</summary>
           <div class="disclosure-body">
             <div id="page-badges" class="badge-row"></div>

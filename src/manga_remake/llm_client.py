@@ -277,11 +277,17 @@ class LocalVLMClient:
 
     async def probe(self) -> dict:
         """Discover a working OpenAI-compatible endpoint and list available models."""
-        candidates = (
-            [self.configured_base_url]
-            if self.configured_base_url
-            else list(DEFAULT_LLM_PROBE_URLS)
-        )
+        if self.configured_base_url:
+            low_url = self.configured_base_url.lower()
+            is_loopback = "://127.0.0.1" in low_url or "://localhost" in low_url
+            if is_loopback:
+                candidates = [self.configured_base_url] + [
+                    u for u in DEFAULT_LLM_PROBE_URLS if u != self.configured_base_url
+                ]
+            else:
+                candidates = [self.configured_base_url]
+        else:
+            candidates = list(DEFAULT_LLM_PROBE_URLS)
         errors: list[str] = []
         async with httpx.AsyncClient(timeout=httpx.Timeout(4.0)) as client:
             for url in candidates:

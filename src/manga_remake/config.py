@@ -9,8 +9,21 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-CONFIG_DIR = Path.home() / ".manga-remake"
+def default_project_root() -> Path:
+    """Resolve the active Manga Remake Studio project folder (keeps runtime data off C: drive)."""
+    candidate = Path(__file__).resolve().parents[2]
+    if (candidate / "pyproject.toml").exists():
+        return candidate
+    return Path.cwd()
+
+
+def default_output_root() -> Path:
+    return default_project_root() / "outputs"
+
+
+CONFIG_DIR = default_project_root() / ".manga-remake"
 CONFIG_FILE = CONFIG_DIR / "config.json"
+LEGACY_HOME_CONFIG_FILE = Path.home() / ".manga-remake" / "config.json"
 LEGACY_CONFIG_DIR = Path.home() / ".manga-restyle"
 LEGACY_CONFIG_FILE = LEGACY_CONFIG_DIR / "config.json"
 
@@ -116,7 +129,7 @@ class AppConfig(BaseModel):
     base_seed: int = Field(default=42, ge=0)
 
     output_root: str = Field(
-        default_factory=lambda: str(Path.home() / "MangaRemakeOutputs"),
+        default_factory=lambda: str(default_output_root()),
         description="Directory where remade project outputs and manifests are saved.",
     )
 
@@ -159,10 +172,23 @@ def _apply_env_overrides(data: dict) -> dict:
 def load_config(config_path: Path | None = None) -> AppConfig:
     path = config_path or CONFIG_FILE
     data: dict = {}
+    used_legacy = False
     if path.exists():
         data = json.loads(path.read_text(encoding="utf-8"))
+    elif config_path is None and LEGACY_HOME_CONFIG_FILE.exists():
+        data = json.loads(LEGACY_HOME_CONFIG_FILE.read_text(encoding="utf-8"))
+        used_legacy = True
     elif config_path is None and LEGACY_CONFIG_FILE.exists():
         data = json.loads(LEGACY_CONFIG_FILE.read_text(encoding="utf-8"))
+        used_legacy = True
+    if used_legacy:
+        out_val = str(data.get("output_root", "") or "")
+        home_old = (
+            str(Path.home() / "MangaRemakeOutputs").lower(),
+            str(Path.home() / "MangaRestyleOutputs").lower(),
+        )
+        if not out_val or out_val.rstrip("\\/").lower() in home_old:
+            data["output_root"] = str(default_output_root())
     data = _apply_env_overrides(data)
     return AppConfig.model_validate(data)
 
