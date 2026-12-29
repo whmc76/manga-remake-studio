@@ -1,21 +1,107 @@
-MIT License
+CyberDeklan Non-Commercial Share-Alike License v1.0
 
-Copyright (c) 2026 MangaRestyle Studio Contributors
+Copyright (c) 2026 CyberDeklan
+Original Author: CyberDeklan
+Original Repository: https://github.com/whmc76/manga-remake-studio
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+1. Definitions
+   - "Software" means the source code, documentation, scripts, UI assets, and
+     accompanying files contained in this repository and any official releases
+     of Manga Remake Studio published by CyberDeklan.
+   - "Licensor" means CyberDeklan, the original author and copyright holder of
+     the Software.
+   - "Non-Commercial Use" means any use, study, modification, or redistribution
+     that is NOT primarily intended for or directed toward commercial advantage,
+     direct or indirect monetary compensation, business revenue, or competitive
+     market replacement.
+   - "Commercial Use" means selling, sublicensing for a fee, charging for access
+     to, operating a paid or ad-supported SaaS/API/hosted service using,
+     bundling into a commercial product or service, or otherwise exploiting the
+     Software or any Derivative Work for direct or indirect commercial gain.
+   - "Derivative Work" means any work based on, adapted from, modified from, or
+     incorporating a substantial portion of the Software, in source or binary
+     form.
+   - "Network Service" means providing remote users access to the functionality
+     of the Software or a Derivative Work over a computer network (including web
+     applications, APIs, cloud deployments, or hosted bots).
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+2. Permitted Non-Commercial Use
+   Subject to full compliance with Sections 3, 4, and 5 of this License, Licensor
+   grants you a worldwide, royalty-free, non-exclusive, revocable license to:
+   - View, download, copy, and run the Software for personal, academic,
+     educational, research, and other Non-Commercial Use;
+   - Modify the Software and create Derivative Works for Non-Commercial Use; and
+   - Redistribute exact copies or Derivative Works solely for Non-Commercial Use.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+3. Mandatory Original Author Attribution
+   Every copy, redistribution, Derivative Work, public demonstration,
+   documentation page, user interface, or deployed Network Service based on the
+   Software must prominently retain and display:
+   - The copyright notice: "Copyright (c) 2026 CyberDeklan";
+   - Clear attribution crediting "CyberDeklan" as the original author;
+   - A link to the original repository:
+     https://github.com/whmc76/manga-remake-studio; and
+   - A copy of this License (and clearly marked notices stating any changes you
+     made to the Software).
+   You may not remove, obscure, alter, or misrepresent the original authorship,
+   and you may not imply that CyberDeklan endorses your modifications or
+   deployment without prior written permission.
+
+4. Prohibition on Commercial Use
+   Any Commercial Use of the Software or any Derivative Work is strictly
+   prohibited without prior written authorization (a separate commercial license)
+   from CyberDeklan. Prohibited activities include, without limitation:
+   - Selling copies, packages, templates, or hosted access to the Software;
+   - Operating paid, freemium, subscription, credit-based, or ad-supported
+     SaaS, web platforms, APIs, or cloud-hosted services built on the Software;
+   - Bundling, embedding, or white-labeling the Software in a commercial
+     product, studio pipeline sold to clients, or paid toolset; and
+   - Removing attribution or offering paid services primarily to circumvent this
+     restriction.
+
+5. Share-Alike & Network Copyleft
+   - If you distribute any modified version or Derivative Work of the Software
+     (strictly for Non-Commercial Use), you must license the entire Derivative
+     Work under this exact same License and make its complete corresponding
+     source code publicly available at no charge, with original author
+     attribution to CyberDeklan preserved.
+   - If you operate a publicly accessible non-commercial Network Service using a
+     modified version or Derivative Work of the Software, you must prominently
+     offer all users interacting with that service free, unrestricted access to
+     the complete corresponding source code of that modified version under this
+     exact same License, while preserving original author attribution to
+     CyberDeklan.
+
+6. No Additional Restrictions & Automatic Termination
+   - You may not impose further legal or technical restrictions that prevent
+     recipients from exercising the non-commercial rights granted under this
+     License, nor relicense the Software or Derivative Works under a different
+     license (including MIT, Apache, GPL, or proprietary terms).
+   - Your rights under this License terminate automatically and immediately if
+     you violate any term of this License. Upon termination, you must cease all
+     use, distribution, and operation of the Software and any Derivative Works.
+
+7. Disclaimer of Warranty & Limitation of Liability
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE, TITLE, AND NON-INFRINGEMENT. IN NO EVENT
+   SHALL CYBERDEKLAN OR ANY CONTRIBUTORS BE LIABLE FOR ANY CLAIM, DAMAGES, OR
+   OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE,
+   ARISING FROM, OUT OF, OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+   DEALINGS IN THE SOFTWARE.
+
+8. Commercial Licensing & Permissions
+   To request a commercial license, written waiver, or enterprise authorization,
+   please contact CyberDeklan via the original repository:
+   https://github.com/whmc76/manga-remake-studio
+
+---
+
+中文摘要（仅供参考，法律效力以英文条款为准）
+
+- 版权与原作者：Copyright (c) 2026 CyberDeklan（原作者：CyberDeklan，原仓库：https://github.com/whmc76/manga-remake-studio）。
+- 允许范围（有限开源）：仅允许个人学习、学术研究、教育及其他**非商业用途**下查看、使用、修改与非商业再分发。
+- 必须保留原作者署名：任何副本、衍生修改、展示页面、文档或对外网络服务均须显著保留 `Copyright (c) 2026 CyberDeklan`、原作者署名 `CyberDeklan`、原仓库链接及本协议全文，不得删除、隐藏或冒充原作者。
+- 禁止商用：未经 CyberDeklan 事前书面授权，严禁任何形式的商业使用（包括出售、收费或含广告的 SaaS/API/托管服务、集成进商业产品或对外付费交付等）。
+- 同协议开源与网络传染：任何对外分发的修改版/衍生作品，以及基于修改版对外提供访问的非商业网络服务，均须按**本协议原样**免费公开完整对应源码并继续保留原作者署名。
+- 违约终止与免责：违反任一条款即自动终止授权；本软件按“原样”提供，原作者不承担任何担保或赔偿责任。

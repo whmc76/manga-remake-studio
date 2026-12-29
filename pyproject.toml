@@ -5,7 +5,8 @@ build-backend = "hatchling.build"
 [project]
 name = "manga-remake-studio"
 version = "0.2.0"
-description = "Open-source studio driving local multimodal LLMs (Qwen4/Qwen3.8) and ComfyUI image-editing models (Qwen-Image-2.1) with whole-book memory, multilingual contextual translation + crisp typesetting, and scene-anchored visual remaking."
+description = "Local-first manga remake studio by CyberDeklan (Non-Commercial Share-Alike) driving multimodal LLMs (Qwen4/Qwen3.8) and ComfyUI (Qwen-Image-2.1) with whole-book memory, multilingual contextual translation + crisp typesetting, and scene-anchored visual remaking."
+authors = [{ name = "CyberDeklan" }]
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
@@ -27,6 +28,11 @@ dev = [
 
 [project.scripts]
 manga-remake = "manga_remake.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/whmc76/manga-remake-studio"
+Repository = "https://github.com/whmc76/manga-remake-studio"
+Issues = "https://github.com/whmc76/manga-remake-studio/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/manga_remake"]

@@ -1,8 +1,10 @@
 # Manga Remake Studio
 
-一个完全本地运行的开源漫画全片重制工作台与轻量化 **Agent Harness**：以 **多轮工具调用（Tool-Calling）与上下文记忆压缩** 驱动本地多模态 LLM（Qwen4 / Qwen3.8 或任意 OpenAI 兼容 VLM），统筹 **全片 Map-Reduce 理解记忆**、**多语言上下文翻译与清晰矢量级排版层**、以及 **ComfyUI Qwen-Image-2.1 同场景锚定视觉重绘**，实现「一次 GPU 渲染干净无字底图，多语言毫秒级切换与清晰排版导出」。
+> **Author / 原作者**：CyberDeklan · **License / 协议**：[CyberDeklan Non-Commercial Share-Alike License v1.0](LICENSE)（有限开源：仅限非商业使用，须保留原作者署名，衍生及网络服务须同协议公开源码）
 
-An open-source, fully local **Manga Remake Studio** powered by a **lightweight multi-turn tool-calling agent harness** (minimal ReAct loop, typed `ToolRegistry`, reactive context compaction & image pruning, durable `BookMemory`, multimodal visual self-verification, and JSONL execution traces — inspired by minimalist open-source harnesses such as OpenHarness, Pi-agent, and smolagents).
+一个完全本地运行的有限开源（非商业）漫画全片重制工作台与轻量化 **Agent Harness**：以 **多轮工具调用（Tool-Calling）与上下文记忆压缩** 驱动本地多模态 LLM（Qwen4 / Qwen3.8 或任意 OpenAI 兼容 VLM），统筹 **全片 Map-Reduce 理解记忆**、**多语言上下文翻译与清晰矢量级排版层**、以及 **ComfyUI Qwen-Image-2.1 同场景锚定视觉重绘**，实现「一次 GPU 渲染干净无字底图，多语言毫秒级切换与清晰排版导出」。
+
+A source-available (non-commercial), fully local **Manga Remake Studio** powered by a **lightweight multi-turn tool-calling agent harness** (minimal ReAct loop, typed `ToolRegistry`, reactive context compaction & image pruning, durable `BookMemory`, multimodal visual self-verification, and JSONL execution traces — inspired by minimalist open-source harnesses such as OpenHarness, Pi-agent, and smolagents).
 
 ## 核心架构 / Architecture
 
@@ -41,7 +43,7 @@ Manga Folder / CBZ / Upload
 ## 快速安装 / Installation
 
 ```bash
-git clone <your-repo-url> manga-remake-studio
+git clone https://github.com/whmc76/manga-remake-studio.git
 cd manga-remake-studio
 
 # 推荐使用 uv / Recommended with uv
@@ -64,10 +66,10 @@ pip install -e ".[dev]"
 - **Qwen4-35B-A3B + Heretic-v3 无审查 LoRA（推荐零降级本地方案，需 `llama.cpp >= b13758` 支持 `qwen4` pre-tokenizer）**:
   ```powershell
   # 需 llama.cpp b13758+（较旧的 b11960/b12900 会报错 unknown pre-tokenizer type: 'qwen4'）
-  E:\WorkSpace\local-inference\bin-b13758-cuda-13.5-x64\llama-server.exe `
-    --model "E:\WorkSpace\models\LLM\unsloth\Qwen4-35B-A3B-GGUF\UD-IQ4_XS\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf" `
-    --lora "E:\WorkSpace\models\LLM\unsloth\Qwen4-35B-A3B-GGUF\lora\Qwen4-35B-A3B-Uncensored-Heretic-v3-LoRA.gguf" `
-    --mmproj "E:\WorkSpace\models\LLM\unsloth\Qwen4-35B-A3B-GGUF\mmproj-F16.gguf" `
+  path\to\llama-server.exe `
+    --model "path\to\Qwen4-35B-A3B-GGUF\UD-IQ4_XS\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf" `
+    --lora "path\to\Qwen4-35B-A3B-GGUF\lora\Qwen4-35B-A3B-Uncensored-Heretic-v3-LoRA.gguf" `
+    --mmproj "path\to\Qwen4-35B-A3B-GGUF\mmproj-F16.gguf" `
     --ctx-size 32768 --n-gpu-layers 999 --flash-attn on --reasoning-budget 0 --jinja `
     --host 127.0.0.1 --port 8080
   ```
@@ -123,6 +125,12 @@ manga-remake retypeset "C:\path\to\manga" --lang en --pages 3-4
 2. `~/.manga-remake/fonts/`、`~/.manga-localizer-studio/fonts/`、`~/.local/share/fonts/`
 3. Windows（`msyhbd.ttc` / `simhei.ttf` / `msyh.ttc`）、macOS（`PingFang.ttc` / `Hiragino Sans GB.ttc`）、Linux（`NotoSansCJK-Bold.ttc` / `wqy-zenhei.ttc`）
 
-## License
+## 协议与署名 / License & Attribution
 
-MIT License. See [LICENSE](LICENSE).
+- **原作者 / Original Author**：**CyberDeklan**
+- **协议 / License**：[CyberDeklan Non-Commercial Share-Alike License v1.0](LICENSE)（Copyright (c) 2026 CyberDeklan）
+- **保留署名 / Attribution Required**：任何副本、衍生修改、展示页面、文档或对外网络服务均须显著保留原作者署名 **CyberDeklan** 及原仓库链接（https://github.com/whmc76/manga-remake-studio）。
+- **不可商用 / Non-Commercial Only**：未经 **CyberDeklan** 事前书面授权，严禁任何形式的商业使用、付费转售、广告变现或商业 SaaS / API 托管服务。
+- **同协议开源与网络传染 / Share-Alike & Network Copyleft**：所有对外分发的修改版/衍生作品，以及基于修改版对外提供访问的非商业网络服务，均须按本协议原样免费公开完整对应源码并保留原作者署名。
+
+如需商业授权，请通过原仓库联系原作者 **CyberDeklan**。
