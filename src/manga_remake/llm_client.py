@@ -155,14 +155,14 @@ def _coerce_transition(raw_t: Any) -> str:
 
 
 def _normalize_bubble_boxes(raw_boxes: Any) -> list[list[float]]:
-    from .text_regions import normalize_bbox_shared
+    from .text_regions import box_iou, normalize_bbox_shared
 
     out: list[list[float]] = []
     if not isinstance(raw_boxes, list):
         return out
     for item in raw_boxes:
         norm = normalize_bbox_shared(item, min_w=0.012, min_h=0.012, max_area=0.35)
-        if norm is not None:
+        if norm is not None and not any(box_iou(norm, prev) >= 0.85 for prev in out):
             out.append(norm)
     return out
 
@@ -1590,6 +1590,8 @@ class LocalVLMClient:
             "2. List visible `dialogue_read` and normalized `bubble_boxes` [[x1,y1,x2,y2], ...] (0..1).\n"
             "3. For `panel_breakdown`, output one object per supplied region index describing only what is visibly drawn in that region.\n"
             "   Use `char_id: null, resolution: 'unknown'` for any unresolved figure; never invent registry IDs.\n"
+            "   Inspect drawn face, build, and clothing per crop first; never bind an off-screen character merely mentioned in dialogue to a visible figure whose appearance or gender differs.\n"
+            "   Cross-check visible dialogue for explicit setting facts (e.g., an outdoor sport or place named in dialogue overrides an ambiguous monochrome background).\n"
             "4. Put evidenced color notes in `color_decisions` without changing drawn garment cuts.\n"
             "5. Write concise `edit_prompt` faithful to `<image1>` and the requested target style.\n"
             "6. Write `negative_prompt` without contradicting visible elements.\n\n"

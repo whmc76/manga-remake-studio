@@ -347,7 +347,7 @@ def test_v1_to_v2_manifest_migration_and_legacy_config(tmp_path: Path) -> None:
         ],
     }
     m = ProjectManifest.model_validate(v1_data)
-    assert m.schema_version == 3
+    assert m.schema_version == 4
     assert m.text_mode == TextMode.CLEAN_TEXTLESS
     assert m.book_memory.manual_notes == "Keep hair short."
     assert m.use_scene_anchor_ref is True

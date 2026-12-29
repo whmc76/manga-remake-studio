@@ -392,7 +392,7 @@ class PageRecord(BaseModel):
 
 
 class ProjectManifest(BaseModel):
-    schema_version: int = 3
+    schema_version: int = CURRENT_SCHEMA_VERSION
     project_id: str
     name: str
     source_dir: str
@@ -433,7 +433,7 @@ class ProjectManifest(BaseModel):
 
         migrated = dict(data)
         is_v1 = (raw_ver is not None and int(raw_ver) < 2) or has_legacy_keys
-        migrated["schema_version"] = 3
+        migrated["schema_version"] = CURRENT_SCHEMA_VERSION
 
         if not is_v1:
             return migrated

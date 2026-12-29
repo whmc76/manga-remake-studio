@@ -1090,3 +1090,21 @@ async def test_v4_mandatory_final_page_composite_audit_runs(tmp_path: Path) -> N
     assert p.page_audit is not None and p.page_audit.verdict == "pass"
     st_live, _ = evaluate_page_verification(p, m, lang="zh-CN")
     assert st_live == "verified"
+
+
+def test_v4_schema_version_and_bubble_box_dedup(tmp_path: Path) -> None:
+    from manga_remake.llm_client import _normalize_bubble_boxes
+
+    _manga, _out, m = _make_project(tmp_path, ["001.jpg"])
+    assert m.schema_version == CURRENT_SCHEMA_VERSION == 4
+
+    deduped = _normalize_bubble_boxes(
+        [
+            [0.775, 0.485, 0.975, 0.625],
+            [0.775, 0.485, 0.975, 0.625],
+            [0.778, 0.486, 0.974, 0.624],
+            [0.05, 0.05, 0.20, 0.20],
+        ]
+    )
+    assert len(deduped) == 2
+    assert deduped[1] == [0.05, 0.05, 0.2, 0.2]
