@@ -484,9 +484,9 @@ def build_manga_tools(
         pg = m.pages[idx]
         layer_key = layer.strip().lower()
         if layer_key == "source":
-            from ..panels import crop_panel, detect_manga_panels
+            from ..panels import crop_panel
 
-            layout = detect_manga_panels(Path(pg.source_path))
+            layout = pipeline.get_page_layout(idx).as_detected_panels()
             dp = next((d for d in layout if d.panel_index == p_idx), None)
             if dp is None:
                 return ToolResult(ok=False, summary=f"Panel {p_idx} not found on page {idx}.")

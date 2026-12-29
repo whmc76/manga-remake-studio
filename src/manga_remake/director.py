@@ -316,11 +316,28 @@ def validate_director_plan(
             )
         )
 
-    # Layout 1:1 validation applies when multi-panel layout is active.
+    # Layout 1:1 AND geometry-drift validation applies whenever multi-panel layout or stored plan_layout_hash is active.
+    from .artifacts import compute_layout_hash
+
+    plan_lh = str(getattr(page, "plan_layout_hash", "") or "")
+    if plan_lh and layout:
+        cur_lh = compute_layout_hash(layout)
+        if cur_lh != plan_lh:
+            issues.append(
+                GateIssue(
+                    page_index=page_idx,
+                    code="LAYOUT_DRIFT",
+                    expected=f"layout_hash={plan_lh}",
+                    actual=f"layout_hash={cur_lh}",
+                    repair="plan_page",
+                )
+            )
+            return GateReport(passed=False, issues=issues)
+
     if len(layout) >= 2:
         expected_indices = [int(getattr(dp, "panel_index", i + 1)) for i, dp in enumerate(layout)]
         actual_indices = [int(p.panel_index) for p in panels]
-        if len(panels) != len(layout) or actual_indices != expected_indices:
+        if len(panels) != len(layout) or sorted(actual_indices) != sorted(expected_indices):
             issues.append(
                 GateIssue(
                     page_index=page_idx,
@@ -331,6 +348,24 @@ def validate_director_plan(
                 )
             )
             return GateReport(passed=False, issues=issues)
+        # Also verify geometry region_id matches if both carry region_id!
+        dp_by_idx = {int(getattr(dp, "panel_index", i + 1)): dp for i, dp in enumerate(layout)}
+        for pm in panels:
+            dp = dp_by_idx.get(int(pm.panel_index))
+            dp_rid = str(getattr(dp, "region_id", "") or "") if dp is not None else ""
+            pm_rid = str(getattr(pm, "region_id", "") or "")
+            if dp_rid and pm_rid and dp_rid != pm_rid:
+                issues.append(
+                    GateIssue(
+                        page_index=page_idx,
+                        panel_index=int(pm.panel_index),
+                        code="LAYOUT_DRIFT",
+                        expected=f"region_id={dp_rid}",
+                        actual=f"region_id={pm_rid}",
+                        repair="plan_page",
+                    )
+                )
+                return GateReport(passed=False, issues=issues)
 
     # Semantic validation for every declared panel (both multi-panel and full-page story plans).
     for p_meta in panels:

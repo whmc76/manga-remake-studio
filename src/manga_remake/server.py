@@ -719,9 +719,10 @@ def create_app(initial_config: AppConfig | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Page index out of range.")
         page = m.pages[index]
         if layer == "source":
-            from .panels import crop_panel, detect_manga_panels
+            from .panels import crop_panel
 
-            layout = detect_manga_panels(Path(page.source_path))
+            pipe_lay = MangaPipeline(state.config, m, emit=state.emit)
+            layout = pipe_lay.get_page_layout(index).as_detected_panels()
             dp = next((d for d in layout if d.panel_index == panel_index), None)
             if dp is None:
                 raise HTTPException(status_code=404, detail="Panel not found.")

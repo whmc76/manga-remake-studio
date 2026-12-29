@@ -21,9 +21,11 @@ from pydantic import BaseModel, Field, model_validator
 from .artifacts import (
     VerificationStamp,
     VerifiedAnchor,
+    canonical_json_hash,
     compute_layout_hash,
     compute_memory_dependency_hash,
     compute_plan_hash,
+    content_upload_name,
     evaluate_page_verification,
     is_anchor_valid,
     make_anchor_key,
@@ -96,7 +98,7 @@ from .workflows import (
 
 SUPPORTED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
 SUPPORTED_ARCHIVE_EXTS = {".cbz", ".zip"}
-CURRENT_SCHEMA_VERSION = 3
+CURRENT_SCHEMA_VERSION = 4
 
 PageStatus = Literal[
     "pending",
@@ -328,9 +330,12 @@ class PageRecord(BaseModel):
     panel_artifacts: dict[int, PanelArtifact] = Field(default_factory=dict)
     panel_audits: dict[int, PanelAudit] = Field(default_factory=dict)
     layout: PageLayout | None = None
+    approved_layout: PageLayout | None = None
     plan_revision: str = ""
+    plan_layout_hash: str = ""
     plan_memory_revision: str = ""
     render_memory_revision: str = ""
+    clean_render_spec_hash: str = ""
     gate_blocked: bool = False
     gate_issues: list[dict[str, Any]] = Field(default_factory=list)
     color_decisions: dict[str, str] = Field(default_factory=dict)
@@ -873,6 +878,54 @@ class MangaPipeline:
                         )
                     )
         return detect_page_layout(src_path, confirmed_overlays=overlays)
+
+    def get_page_layout(self, page_index: int, *, refresh: bool = False) -> PageLayout:
+        """Single authoritative geometry-locked PageLayout shared by plan, render, preview, audit, and repair."""
+        if not (0 <= page_index < len(self.manifest.pages)):
+            raise IndexError(f"Page index out of range: {page_index}")
+        page = self.manifest.pages[page_index]
+        src_path = Path(page.source_path)
+        if not src_path.exists():
+            return PageLayout(source_sha256=page.sha256 or "", image_width=page.width, image_height=page.height)
+        if page.page_role in NON_STORY_ROLES or not self.config.panel_by_panel:
+            return PageLayout(
+                source_sha256=page.sha256 or sha256_file(src_path),
+                image_width=page.width,
+                image_height=page.height,
+            )
+        cur_sha = page.sha256 or sha256_file(src_path)
+        page.sha256 = cur_sha
+        from .panels import DETECTOR_VERSION
+
+        if (
+            not refresh
+            and page.approved_layout is not None
+            and page.approved_layout.source_sha256 == cur_sha
+            and page.approved_layout.detector_version == DETECTOR_VERSION
+            and page.approved_layout.render_groups
+        ):
+            return page.approved_layout
+        lay = self._detect_page_layout_with_overlays(src_path, page)
+        lay.source_sha256 = cur_sha
+        page.layout = lay
+        page.approved_layout = lay
+        return lay
+
+    def _clean_render_signature(self, page: PageRecord, layout: list[DetectedPanel]) -> str:
+        """Deterministic signature governing whether an existing clean_output_path may be reused."""
+        return canonical_json_hash(
+            {
+                "source_sha256": page.sha256 or "",
+                "plan_hash": compute_plan_hash(page),
+                "layout_hash": compute_layout_hash(layout),
+                "style_preset": self.manifest.style_preset,
+                "custom_style": self.manifest.custom_style,
+                "workflow_preset": self.config.workflow_preset,
+                "resolution": int(self.config.resolution),
+                "text_mode": self.manifest.text_mode.value,
+            },
+            length=24,
+        )
 
     def _active_vlm_for(self, force_local: bool = False) -> LocalVLMClient:
         decision = resolve_route(
@@ -1597,7 +1650,13 @@ class MangaPipeline:
         same_lang = languages_match(detected_src, lang) or is_zh_variant_pair(detected_src, lang)
         return same_lang, detected_src
 
-    def _apply_page_plan(self, page: PageRecord, plan: Any, elapsed_s: float) -> None:
+    def _apply_page_plan(
+        self,
+        page: PageRecord,
+        plan: Any,
+        elapsed_s: float,
+        layout: list[DetectedPanel] | None = None,
+    ) -> None:
         """Apply a Gate-approved plan while keeping BookMemory page_role & chapter_id authoritative."""
         page.elapsed_vlm_s = round(elapsed_s, 2)
         bm = self.manifest.book_memory
@@ -1636,6 +1695,7 @@ class MangaPipeline:
         page.gate_blocked = False
         page.gate_issues = []
         page.plan_memory_revision = bm.understanding_revision
+        page.plan_layout_hash = compute_layout_hash(layout) if layout else (page.plan_layout_hash or "full_page")
         page.plan_revision = compute_plan_hash(page)
         _invalidate_page_verification(page)
         page.status = (
@@ -1654,7 +1714,7 @@ class MangaPipeline:
     ) -> tuple[PageRecord, GateReport]:
         """Apply candidate plan onto an isolated draft copy and run the deterministic Pre-Render Gate."""
         draft = page.model_copy(deep=True)
-        self._apply_page_plan(draft, plan, 0.0)
+        self._apply_page_plan(draft, plan, 0.0, layout=layout)
         gate = validate_director_plan(
             self.manifest.book_memory,
             draft,
@@ -1753,9 +1813,12 @@ class MangaPipeline:
                     message=f"跳过已锁定页面 {page.filename} 🔒",
                 )
                 continue
-            stale_plan = bool(cur_rev and page.plan_memory_revision and page.plan_memory_revision != cur_rev)
+            stale_mem = bool(cur_rev and page.plan_memory_revision != cur_rev)
+            cur_lay = self.get_page_layout(idx).as_detected_panels() if (self.config.panel_by_panel and page.page_role not in NON_STORY_ROLES) else []
+            cur_lh = compute_layout_hash(cur_lay) if cur_lay else "full_page"
+            stale_lay = bool(page.plan_layout_hash and page.plan_layout_hash != cur_lh)
             is_blocked = bool(page.gate_blocked or page.status == "blocked")
-            if page.edit_prompt and not force and not stale_plan and not is_blocked:
+            if page.edit_prompt and not force and not stale_mem and not stale_lay and not is_blocked:
                 self._emit_status(
                     type="page_skipped",
                     stage="analyze",
@@ -1829,7 +1892,7 @@ class MangaPipeline:
                     window=self.config.context_window,
                 )
                 detected_panels = (
-                    self._detect_page_layout_with_overlays(src_path, page).as_detected_panels()
+                    self.get_page_layout(idx).as_detected_panels()
                     if (self.config.panel_by_panel and auth_role not in NON_STORY_ROLES)
                     else []
                 )
@@ -1907,7 +1970,7 @@ class MangaPipeline:
                     )
                     return
 
-                self._apply_page_plan(page, plan, time.monotonic() - t0)
+                self._apply_page_plan(page, plan, time.monotonic() - t0, layout=detected_panels)
                 self.manifest.save()
                 self._emit_status(
                     type="page_update",
@@ -1951,7 +2014,7 @@ class MangaPipeline:
             pg = self.manifest.pages[idx]
             src_path = Path(pg.source_path)
             dps = (
-                self._detect_page_layout_with_overlays(src_path, pg).as_detected_panels()
+                self.get_page_layout(idx).as_detected_panels()
                 if (self.config.panel_by_panel and pg.page_role not in NON_STORY_ROLES)
                 else []
             )
@@ -2321,17 +2384,28 @@ class MangaPipeline:
         text_mode = self.manifest.text_mode
         lang = self.manifest.target_language
 
-        # Fast-path: if every unlocked page already has a clean base and we're not forcing GPU rerender,
-        # re-typeset on CPU without even probing ComfyUI!
+        def _can_reuse_clean(pg_obj: PageRecord) -> bool:
+            if not pg_obj.clean_output_path or not Path(pg_obj.clean_output_path).exists():
+                return False
+            if not pg_obj.clean_render_spec_hash:
+                return False
+            lay_p = (
+                self.get_page_layout(pg_obj.index).as_detected_panels()
+                if (
+                    self.config.panel_by_panel
+                    and pg_obj.page_role not in NON_STORY_ROLES
+                    and text_mode != TextMode.PRESERVE_ORIGINAL_BUBBLES
+                )
+                else []
+            )
+            return pg_obj.clean_render_spec_hash == self._clean_render_signature(pg_obj, lay_p)
+
+        # Fast-path: ONLY reuse clean bases whose render spec signature matches current plan/layout/style!
         if text_mode == TextMode.TRANSLATE_RETYPESET and not force:
             needs_gpu = [
                 i
                 for i in indices
-                if not self.manifest.pages[i].locked
-                and not (
-                    self.manifest.pages[i].clean_output_path
-                    and Path(self.manifest.pages[i].clean_output_path).exists()
-                )
+                if not self.manifest.pages[i].locked and not _can_reuse_clean(self.manifest.pages[i])
             ]
             if not needs_gpu:
                 for pos, idx in enumerate(indices, start=1):
@@ -2404,7 +2478,7 @@ class MangaPipeline:
             if self.manifest.reference_image_path and Path(self.manifest.reference_image_path).exists():
                 ref_p = Path(self.manifest.reference_image_path)
                 uploaded_ref_name = await self.comfy.upload_image(
-                    comfy_url, ref_p, f"ref_{self.manifest.project_id}_{ref_p.name}"
+                    comfy_url, ref_p, content_upload_name("ref", ref_p, ref_p.suffix or ".png")
                 )
 
             for pos, idx in enumerate(indices, start=1):
@@ -2425,9 +2499,8 @@ class MangaPipeline:
 
                 if (
                     text_mode in (TextMode.TRANSLATE_RETYPESET, TextMode.CLEAN_TEXTLESS)
-                    and page.clean_output_path
-                    and Path(page.clean_output_path).exists()
                     and not force
+                    and _can_reuse_clean(page)
                 ):
                     if text_mode == TextMode.TRANSLATE_RETYPESET:
                         self.retypeset_page(idx, target_language=lang)
@@ -2515,7 +2588,7 @@ class MangaPipeline:
                         and page.page_role not in NON_STORY_ROLES
                         and text_mode != TextMode.PRESERVE_ORIGINAL_BUBBLES
                     ):
-                        detected_panels = self._detect_page_layout_with_overlays(src_path, page).as_detected_panels()
+                        detected_panels = self.get_page_layout(idx).as_detected_panels()
 
                     if len(detected_panels) >= 2:
                         # Pre-Render Director Gate — block structurally invalid/conflicting plans before ANY GPU call.
@@ -2526,14 +2599,16 @@ class MangaPipeline:
                             backend=backend_caps,
                         )
                         if not gate.passed:
-                            page.status = "error"
+                            page.status = "blocked"
+                            page.gate_blocked = True
+                            page.gate_issues = [i.model_dump() for i in gate.blocking_issues()]
                             page.error = gate.summary_text()
                             self.manifest.save()
                             self._emit_status(
                                 type="page_update",
                                 stage="gate",
                                 index=idx,
-                                status="error",
+                                status="blocked",
                                 current=pos,
                                 total=len(indices),
                                 error=page.error,
@@ -2542,40 +2617,31 @@ class MangaPipeline:
                             )
                             continue
 
-                        anchors_dir = Path(self.manifest.output_dir) / "anchors"
-                        anchors_dir.mkdir(parents=True, exist_ok=True)
                         page_panel_dir = panel_cache_dir / f"{idx:04d}_{Path(page.filename).stem}"
                         page_panel_dir.mkdir(parents=True, exist_ok=True)
                         ch_prefix = page.chapter_id or "default"
                         uploaded_cache: dict[str, str] = {}
                         layout_hash = compute_layout_hash(detected_panels)
                         plan_hash = compute_plan_hash(page)
+                        meta_by_panel_idx = {int(pm.panel_index): pm for pm in (page.panel_breakdown or [])}
 
-                        async def _upload_cached(local_path_str: str, remote_name: str) -> str | None:
+                        async def _upload_cached(local_path_str: str, prefix: str) -> str | None:
                             if not local_path_str or not Path(local_path_str).exists():
                                 return None
+                            lp = Path(local_path_str)
                             if local_path_str not in uploaded_cache:
                                 uploaded_cache[local_path_str] = await self.comfy.upload_image(
-                                    comfy_url, Path(local_path_str), remote_name
+                                    comfy_url, lp, content_upload_name(prefix, lp, lp.suffix or ".png")
                                 )
                             return uploaded_cache[local_path_str]
 
                         rendered_pairs: list[tuple[DetectedPanel, bytes]] = []
-                        panel_anchors: dict[str, str] = {}
-                        panel_anchor_shas: dict[str, str] = {}
-                        panel_anchor_actors: dict[str, list[str]] = {}
-                        panel_anchor_meta: dict[str, PanelDetail | None] = {}
-                        panel_anchor_bbox: dict[str, list[int]] = {}
                         src_sha = page.sha256 or _sha256_file(src_path)
                         page.sha256 = src_sha
                         for p_i, dp in enumerate(detected_panels):
                             if cancel_event and cancel_event.is_set():
                                 raise asyncio.CancelledError("Rendering cancelled.")
-                            p_meta = (
-                                page.panel_breakdown[p_i]
-                                if p_i < len(page.panel_breakdown)
-                                else None
-                            )
+                            p_meta = meta_by_panel_idx.get(int(dp.panel_index))
                             p_prompt = (
                                 p_meta.edit_prompt.strip()
                                 if (p_meta and p_meta.edit_prompt.strip())
@@ -2588,129 +2654,47 @@ class MangaPipeline:
                                 if p_meta
                                 else page.negative_prompt
                             )
-                            p_neg = apply_panel_gender_negatives(p_neg, p_meta)
                             disabled_for_panel = set(gate.disabled_anchors.get(dp.panel_index, []))
-                            panel_char_key = (
-                                ""
-                                if "character_anchor" in disabled_for_panel
-                                else resolve_panel_character_anchor_key(
-                                    ch_prefix, p_meta, self.manifest.book_memory
-                                )
-                            )
-                            cur_actor_ids = [
-                                a.char_id for a in (p_meta.actors if p_meta else []) if a.char_id
-                            ]
                             p_crop = crop_panel(src_path, dp)
                             up_panel = await self.comfy.upload_image(
                                 comfy_url,
                                 p_crop,
-                                f"panel_{self.manifest.project_id}_{idx:04d}_p{dp.panel_index}.png",
+                                content_upload_name(f"panel_{idx:04d}_p{dp.panel_index}", p_crop),
                             )
-                            scene_key = ""
-                            trans_kind = "start"
-                            if p_meta:
-                                trans_kind = str(p_meta.transition_from_prev or "start")
-                                if p_meta.scene_id and p_meta.scene_id.strip():
-                                    raw_sk = p_meta.scene_id.strip().lower()
-                                elif p_meta.scene_group and p_meta.scene_group.strip():
-                                    raw_sk = p_meta.scene_group.strip().lower()
-                                else:
-                                    raw_sk = f"{p_meta.indoor_or_outdoor}:{(p_meta.location or '').lower().split(',')[0].strip()}"
-                                scene_key = re.sub(r"[^\w:\-]+", "_", raw_sk).strip("_")
-                            global_scene_key = f"{ch_prefix}:{scene_key}" if scene_key else ""
-                            allow_scene_anchor = trans_kind not in ("hard_scene_cut", "time_skip")
 
-                            scene_ref_up: str | None = None
+                            # v4: ZERO automatic within-page or cross-page full-panel <image2> scene propagation!
+                            # Only allow: (a) explicit user style ref, OR (b) approved VerifiedAnchor(kind="character")
+                            # for single-character, confirmed-identity panels.
                             char_ref_up: str | None = None
                             refs_meta: list[RenderReference] = []
-                            if self.manifest.use_scene_anchor_ref and not uploaded_ref_name:
-                                if allow_scene_anchor:
-                                    if (
-                                        scene_key
-                                        and scene_key in panel_anchors
-                                        and is_scene_anchor_compatible(
-                                            panel_anchor_bbox.get(scene_key),
-                                            list(dp.bbox),
-                                            panel_anchor_meta.get(scene_key),
-                                            p_meta,
-                                            panel_anchor_actors.get(scene_key, []),
-                                            cur_actor_ids,
-                                        )
-                                    ):
-                                        scene_ref_up = panel_anchors[scene_key]
+                            panel_char_key = (
+                                ""
+                                if (
+                                    uploaded_ref_name
+                                    or "character_anchor" in disabled_for_panel
+                                    or not self.manifest.use_scene_anchor_ref
+                                )
+                                else resolve_panel_character_anchor_key(
+                                    ch_prefix, p_meta, self.manifest.book_memory
+                                )
+                            )
+                            if (
+                                panel_char_key
+                                and p_meta is not None
+                                and len([a for a in (p_meta.actors or []) if a.char_id]) == 1
+                            ):
+                                c_va = self.manifest.verified_anchors.get(panel_char_key)
+                                if c_va is not None and c_va.kind == "character" and is_anchor_valid(c_va):
+                                    char_ref_up = await _upload_cached(c_va.snapshot_path, "canchor")
+                                    if char_ref_up:
                                         refs_meta.append(
                                             RenderReference(
-                                                role="scene",
-                                                key=f"page:{idx}:scene:{scene_key}",
-                                                path="",
-                                                sha256=panel_anchor_shas.get(scene_key, ""),
+                                                role="char",
+                                                key=panel_char_key,
+                                                path=c_va.snapshot_path,
+                                                sha256=c_va.image_sha256,
                                             )
                                         )
-                                    elif (
-                                        global_scene_key
-                                        and is_scene_anchor_compatible(
-                                            None,
-                                            list(dp.bbox),
-                                            None,
-                                            p_meta,
-                                            self.manifest.scene_anchor_actors.get(global_scene_key, []),
-                                            cur_actor_ids,
-                                        )
-                                    ):
-                                        s_va_key = make_anchor_key(ch_prefix, scene_key)
-                                        s_va = self.manifest.verified_anchors.get(s_va_key)
-                                        s_local = ""
-                                        s_sha = ""
-                                        if s_va is not None and is_anchor_valid(s_va):
-                                            s_local = s_va.snapshot_path
-                                            s_sha = s_va.image_sha256
-                                        elif global_scene_key in self.manifest.verified_scene_anchors:
-                                            cand_p = self.manifest.verified_scene_anchors[global_scene_key]
-                                            if Path(cand_p).exists():
-                                                s_local = cand_p
-                                                s_sha = sha256_file(Path(cand_p))
-                                        if s_local:
-                                            s_slug = re.sub(r"[^\w]+", "_", global_scene_key).strip("_")
-                                            scene_ref_up = await _upload_cached(
-                                                s_local,
-                                                f"sanchor_{self.manifest.project_id}_{s_slug}.png",
-                                            )
-                                            if scene_ref_up:
-                                                refs_meta.append(
-                                                    RenderReference(
-                                                        role="scene",
-                                                        key=global_scene_key,
-                                                        path=s_local,
-                                                        sha256=s_sha,
-                                                    )
-                                                )
-                                if panel_char_key:
-                                    c_va = self.manifest.verified_anchors.get(panel_char_key)
-                                    c_local = ""
-                                    c_sha = ""
-                                    if c_va is not None and is_anchor_valid(c_va):
-                                        c_local = c_va.snapshot_path
-                                        c_sha = c_va.image_sha256
-                                    elif panel_char_key in self.manifest.verified_character_anchors:
-                                        cand_c = self.manifest.verified_character_anchors[panel_char_key]
-                                        if Path(cand_c).exists():
-                                            c_local = cand_c
-                                            c_sha = sha256_file(Path(cand_c))
-                                    if c_local:
-                                        c_slug = re.sub(r"[^\w]+", "_", panel_char_key).strip("_")
-                                        char_ref_up = await _upload_cached(
-                                            c_local,
-                                            f"canchor_{self.manifest.project_id}_{c_slug}.png",
-                                        )
-                                        if char_ref_up:
-                                            refs_meta.append(
-                                                RenderReference(
-                                                    role="char",
-                                                    key=panel_char_key,
-                                                    path=c_local,
-                                                    sha256=c_sha,
-                                                )
-                                            )
                             elif uploaded_ref_name and self.manifest.reference_image_path and Path(self.manifest.reference_image_path).exists():
                                 refs_meta.append(
                                     RenderReference(
@@ -2721,26 +2705,15 @@ class MangaPipeline:
                                     )
                                 )
 
-                            active_ref = uploaded_ref_name
-                            extra_refs: list[str] = []
-                            same_role = ""
-                            if not active_ref:
-                                if scene_ref_up and char_ref_up and scene_ref_up != char_ref_up:
-                                    active_ref = scene_ref_up
-                                    extra_refs = [char_ref_up]
-                                elif scene_ref_up:
-                                    active_ref = scene_ref_up
-                                    same_role = "scene"
-                                elif char_ref_up:
-                                    active_ref = char_ref_up
-                                    same_role = "char"
+                            active_ref = uploaded_ref_name or char_ref_up
+                            same_role = "char" if (char_ref_up and not uploaded_ref_name) else ""
 
                             bound_prompt = compile_panel_prompt(
                                 p_prompt,
                                 panel=p_meta,
                                 memory=self.manifest.book_memory,
-                                has_scene_anchor=bool(scene_ref_up and not uploaded_ref_name),
-                                has_char_anchor=bool(extra_refs),
+                                has_scene_anchor=False,
+                                has_char_anchor=False,
                                 same_role_as_image2=same_role,
                                 backend=backend_caps,
                                 erase_sfx=(text_mode != TextMode.PRESERVE_ORIGINAL_BUBBLES),
@@ -2748,7 +2721,7 @@ class MangaPipeline:
                             )
                             spec = compile_render_spec(
                                 source_hash=src_sha,
-                                region_id=f"p{dp.panel_index:02d}",
+                                region_id=str(getattr(dp, "region_id", "") or f"p{dp.panel_index:02d}"),
                                 layout_hash=layout_hash,
                                 plan_hash=plan_hash,
                                 prompt=bound_prompt,
@@ -2778,7 +2751,6 @@ class MangaPipeline:
                                     spec,
                                     page_image_name=up_panel,
                                     ref_image_name=active_ref,
-                                    extra_ref_image_names=extra_refs or None,
                                 ),
                                 on_progress=_on_prog,
                                 cancel_event=cancel_event,
@@ -2800,18 +2772,6 @@ class MangaPipeline:
                                 seed=seed + p_i,
                                 audit_status="pending",
                             )
-
-                            # Track within-page scene continuity safely (non-closeup shots only).
-                            if scene_key and scene_key not in panel_anchors and not _panel_is_closeup(p_meta):
-                                panel_anchors[scene_key] = await self.comfy.upload_image(
-                                    comfy_url,
-                                    p_bytes,
-                                    f"panchor_{self.manifest.project_id}_{idx:04d}_p{dp.panel_index}.png",
-                                )
-                                panel_anchor_shas[scene_key] = p_sha
-                                panel_anchor_actors[scene_key] = list(cur_actor_ids)
-                                panel_anchor_meta[scene_key] = p_meta
-                                panel_anchor_bbox[scene_key] = list(dp.bbox)
                             # Save candidate anchors ONLY (never auto-promote unaudited renders into verified_*_anchors!).
                             if page.page_role not in NON_STORY_ROLES and global_scene_key:
                                 if global_scene_key not in self.manifest.scene_anchors:
@@ -2839,6 +2799,7 @@ class MangaPipeline:
                         clean_file = clean_dir / f"{idx:04d}_{stem}.png"
                         composite_panels_to_page(src_path, rendered_pairs, clean_file)
                         page.clean_output_path = str(clean_file)
+                        page.clean_render_spec_hash = self._clean_render_signature(page, detected_panels)
                         if text_mode == TextMode.CLEAN_TEXTLESS:
                             page.output_path = str(clean_file)
                         else:
@@ -2871,7 +2832,7 @@ class MangaPipeline:
                             continue
 
                         uploaded_page = await self.comfy.upload_image(
-                            comfy_url, src_path, f"page_{self.manifest.project_id}_{idx:04d}.png"
+                            comfy_url, src_path, content_upload_name(f"page_{idx:04d}", src_path, src_path.suffix or ".png")
                         )
                         active_ref = uploaded_ref_name
                         full_res = (
@@ -2944,6 +2905,7 @@ class MangaPipeline:
                             tmp_file.write_bytes(img_bytes)
                             os.replace(tmp_file, clean_file)
                             page.clean_output_path = str(clean_file)
+                            page.clean_render_spec_hash = self._clean_render_signature(page, detected_panels)
                             if text_mode == TextMode.CLEAN_TEXTLESS:
                                 page.output_path = str(clean_file)
                             else:
@@ -3110,7 +3072,7 @@ class MangaPipeline:
             raise IndexError(f"Page index out of range: {page_index}")
         page = self.manifest.pages[page_index]
         layout = (
-            self._detect_page_layout_with_overlays(Path(page.source_path), page).as_detected_panels()
+            self.get_page_layout(page_index).as_detected_panels()
             if (self.config.panel_by_panel and page.page_role not in NON_STORY_ROLES)
             else []
         )
@@ -3149,7 +3111,7 @@ class MangaPipeline:
         any_failed = False
 
         if page.panel_artifacts:
-            layout = self._detect_page_layout_with_overlays(src_path, page).as_detected_panels()
+            layout = self.get_page_layout(page_index).as_detected_panels()
             layout_by_idx = {dp.panel_index: dp for dp in layout}
             expected_ids = sorted(layout_by_idx.keys()) if layout else sorted(page.panel_artifacts.keys())
             wanted = sorted(set(int(x) for x in panel_indices)) if panel_indices else sorted(page.panel_artifacts.keys())
@@ -3374,7 +3336,7 @@ class MangaPipeline:
             raise ValueError("Single-panel repair is not supported in preserve_original_bubbles mode.")
 
         src_path = Path(page.source_path)
-        detected_panels = self._detect_page_layout_with_overlays(src_path, page).as_detected_panels()
+        detected_panels = self.get_page_layout(page_index).as_detected_panels()
         if len(detected_panels) < 2:
             raise ValueError("Page does not have multiple panels for single-panel repair.")
 
@@ -3437,32 +3399,31 @@ class MangaPipeline:
                 p_meta = meta_by_idx.get(dp.panel_index)
                 p_prompt = (p_meta.edit_prompt.strip() if p_meta else "") or page.edit_prompt
                 p_neg = sanitize_negative_prompt(page.negative_prompt, [p_meta]) if p_meta else page.negative_prompt
-                p_neg = apply_panel_gender_negatives(p_neg, p_meta)
                 disabled_for_panel = set(gate.disabled_anchors.get(dp.panel_index, []))
                 panel_char_key = (
                     ""
-                    if "character_anchor" in disabled_for_panel
+                    if ("character_anchor" in disabled_for_panel or not self.manifest.use_scene_anchor_ref)
                     else resolve_panel_character_anchor_key(ch_prefix, p_meta, self.manifest.book_memory)
                 )
                 active_ref: str | None = None
                 refs_meta: list[RenderReference] = []
                 if (
-                    self.manifest.use_scene_anchor_ref
-                    and panel_char_key
-                    and panel_char_key in self.manifest.verified_character_anchors
+                    panel_char_key
+                    and p_meta is not None
+                    and len([a for a in (p_meta.actors or []) if a.char_id]) == 1
                 ):
-                    c_path = Path(self.manifest.verified_character_anchors[panel_char_key])
                     va = self.manifest.verified_anchors.get(panel_char_key)
-                    if c_path.exists() and (va is None or is_anchor_valid(va)):
+                    if va is not None and va.kind == "character" and is_anchor_valid(va):
+                        c_path = Path(va.snapshot_path)
                         active_ref = await self.comfy.upload_image(
-                            comfy_url, c_path, f"rchar_{self.manifest.project_id}_{dp.panel_index}.png"
+                            comfy_url, c_path, content_upload_name(f"rchar_{dp.panel_index}", c_path, c_path.suffix or ".png")
                         )
                         refs_meta.append(
                             RenderReference(
                                 role="char",
                                 key=panel_char_key,
-                                path=str(c_path),
-                                sha256=va.image_sha256 if va else sha256_file(c_path),
+                                path=va.snapshot_path,
+                                sha256=va.image_sha256,
                             )
                         )
                 bound_prompt = compile_panel_prompt(
@@ -3478,7 +3439,7 @@ class MangaPipeline:
                 )
                 p_crop = crop_panel(src_path, dp)
                 up_panel = await self.comfy.upload_image(
-                    comfy_url, p_crop, f"repair_{self.manifest.project_id}_{page_index:04d}_p{dp.panel_index}.png"
+                    comfy_url, p_crop, content_upload_name(f"repair_{page_index:04d}_p{dp.panel_index}", p_crop)
                 )
                 prev_art = page.panel_artifacts.get(dp.panel_index)
                 next_repairs = (prev_art.repair_count + 1) if prev_art else 1
@@ -4004,7 +3965,7 @@ class MangaPipeline:
         panel_bboxes: list[list[int]] = []
         if src_path.exists():
             try:
-                panel_bboxes = [list(dp.bbox) for dp in self._detect_page_layout_with_overlays(src_path, page).as_detected_panels()]
+                panel_bboxes = [list(dp.bbox) for dp in self.get_page_layout(page_index).as_detected_panels()]
             except Exception:
                 panel_bboxes = []
 
@@ -4117,7 +4078,7 @@ class MangaPipeline:
             and page.page_role not in NON_STORY_ROLES
             and text_mode != TextMode.PRESERVE_ORIGINAL_BUBBLES
         ):
-            detected_panels = self._detect_page_layout_with_overlays(src_path, page).as_detected_panels()
+            detected_panels = self.get_page_layout(page_index).as_detected_panels()
 
         # Gate check BEFORE any ComfyUI call (candidate generation cannot bypass Gate!).
         gate = validate_director_plan(self.manifest.book_memory, page, detected_panels, backend=backend_caps)
