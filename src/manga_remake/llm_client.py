@@ -38,7 +38,19 @@ from .styles import StylePreset, TextMode, text_mode_prompt_instruction
 
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
-_VALID_ROLES = {"cover", "frontispiece", "chapter_title", "story", "credits", "extra", "blank"}
+_VALID_ROLES = {
+    "cover",
+    "frontispiece",
+    "chapter_title",
+    "story",
+    "afterword",
+    "credits",
+    "colophon",
+    "advertisement",
+    "extra",
+    "blank",
+    "unknown",
+}
 _VALID_ENV = {"outdoor", "indoor", "mixed", "unknown"}
 _VALID_TRANSITIONS = {
     "start",
@@ -323,7 +335,9 @@ def _parse_page_plan_dict(
 
 
 def _coerce_role(raw: Any) -> PageRole:
-    val = str(raw or "story").strip().lower().replace("-", "_").replace(" ", "_")
+    val = str(raw or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if not val:
+        return "unknown"
     if val in _VALID_ROLES:
         return val  # type: ignore[return-value]
     if "cover" in val or "jacket" in val:
@@ -332,13 +346,21 @@ def _coerce_role(raw: Any) -> PageRole:
         return "frontispiece"
     if "title" in val or "toc" in val or "contents" in val:
         return "chapter_title"
-    if "credit" in val or "colophon" in val or "afterword" in val:
+    if "afterword" in val or "後記" in val or "后记" in val:
+        return "afterword"
+    if "colophon" in val or "版权" in val or "版權" in val or "奥付" in val:
+        return "colophon"
+    if "credit" in val:
         return "credits"
+    if val in ("ad", "advert", "advertisement", "promo") or "公告" in val or "広告" in val:
+        return "advertisement"
     if "blank" in val:
         return "blank"
     if "extra" in val or "bonus" in val or "omake" in val:
         return "extra"
-    return "story"
+    if val == "story":
+        return "story"
+    return "unknown"
 
 
 def _coerce_env(raw: Any) -> str:
@@ -839,8 +861,11 @@ class LocalVLMClient:
         system_prompt = (
             "You are a forensic manga archivist performing an objective, evidence-only inventory. "
             "Record ONLY visible facts and verbatim dialogue; separate visible people from people merely mentioned. "
-            "Classify covers, frontispieces, chapter titles, credits, and extras strictly as non-story roles. "
-            "Never guess gender, age, or identity without visual or dialogue evidence; preserve 'unknown' when ambiguous. "
+            "CRITICAL: Separate school/organization/team names from character names ('School X's Person Y' is ONE person, NOT two). "
+            "Treat floating katakana/hiragana/symbols/burst diamonds near skin strictly as SFX (NEVER as tattoos or body marks). "
+            "Distinguish dark computer/phone screens with icons/filenames from bright white walls or photo boards. "
+            "Classify covers, frontispieces, chapter titles, afterwords, credits, colophons, ads, and extras strictly as non-story roles. "
+            "Never guess gender, age, or identity without direct visual or dialogue evidence; flag contradictions instead of forcing 'female' or 'male'. "
             "On pages marked [COLOR PAGE], record observed colors and trim per visible subject/story inside "
             "`color_palette_observations` without inventing unshown garments or merging separate stories. "
             "Respond strictly with a single valid JSON object."

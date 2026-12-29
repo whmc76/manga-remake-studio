@@ -15,15 +15,30 @@ PageRole = Literal[
     "frontispiece",
     "chapter_title",
     "story",
+    "afterword",
     "credits",
+    "colophon",
+    "advertisement",
     "extra",
     "blank",
+    "unknown",
 ]
 
 NON_STORY_ROLES: frozenset[str] = frozenset(
-    {"cover", "frontispiece", "chapter_title", "credits", "extra", "blank"}
+    {
+        "cover",
+        "frontispiece",
+        "chapter_title",
+        "afterword",
+        "credits",
+        "colophon",
+        "advertisement",
+        "extra",
+        "blank",
+        "unknown",
+    }
 )
-UNDERSTANDING_VERSION = 1
+UNDERSTANDING_VERSION = 2
 
 EnvironmentKind = Literal["outdoor", "indoor", "mixed", "unknown"]
 TransitionKind = Literal[
@@ -697,7 +712,11 @@ class BookMemory(BaseModel):
                     or (p_note.scene_hint if p_note else "")
                 )
                 last_panel: dict[str, Any] | None = None
-                p_panels = list(getattr(p_rec, "panel_breakdown", []) or []) if p_rec else []
+                p_panels = (
+                    list(getattr(p_rec, "panel_breakdown", []) or [])
+                    if (p_rec and is_ver_or_lock)
+                    else []
+                )
                 if p_panels:
                     lp = p_panels[-1]
                     last_panel = {
@@ -870,34 +889,12 @@ _MALE_PANEL_ANTI_FEM_TOKENS = (
 
 
 def apply_panel_gender_negatives(base_neg: str, panel: PanelDetail | None) -> str:
-    """Enforce anti-feminization negatives on solo-male panels and fix female anti-aging tokens."""
-    if panel is None or panel.subject_gender != "male":
-        return base_neg
+    """v4: Retired blind gender negative-prompt bans (kept as clean pass-through for compatibility).
 
-    replacements = {
-        "middle-aged woman": "middle-aged man",
-        "30s woman": "older man",
-    }
-    seen: set[str] = set()
-    kept: list[str] = []
-    for raw_tok in base_neg.split(","):
-        tok = raw_tok.strip()
-        if not tok:
-            continue
-        low = tok.lower()
-        if low in replacements:
-            tok = replacements[low]
-            low = tok.lower()
-        if low in seen:
-            continue
-        seen.add(low)
-        kept.append(tok)
-
-    for tok in _MALE_PANEL_ANTI_FEM_TOKENS:
-        if tok not in seen:
-            seen.add(tok)
-            kept.append(tok)
-    return ", ".join(kept)
+    Injecting opposite-gender exclusions into negative prompts caused catastrophic corruption
+    whenever upstream identity tracking was uncertain. Preserve exact base_neg unchanged.
+    """
+    return base_neg
 
 
 _LIFE_STAGE_PRIORITY: dict[str, int] = {
@@ -1197,6 +1194,11 @@ def merge_reduce_windows(
     book_title = next((w.book_title for w in sorted_wins if w.book_title.strip()), "")
     source_lang = next((w.source_language for w in sorted_wins if w.source_language.strip()), "")
     is_anthology = len(merged_chapters) > 1 or any(w.is_anthology for w in sorted_wins)
+
+    # v4 Cast Sanity Gate: NEVER allow ungrounded gender_status='confirmed' without real evidence!
+    for prof in merged_chars:
+        if prof.gender_status == "confirmed" and not prof.evidence_quotes and not prof.evidence_ids:
+            prof.gender_status = "provisional"
 
     return BookMemory(
         book_title=book_title,
