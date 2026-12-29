@@ -507,7 +507,8 @@ async def test_understand_book_auto_includes_color_pages(tmp_path: Path) -> None
             ],
         )
 
-    with patch.object(pipe.vlm, "scan_pages_chunk", side_effect=fake_scan), \
+    with patch.object(pipe, "_wait_for_external_gpu_lease", new_callable=AsyncMock), \
+         patch.object(pipe.vlm, "scan_pages_chunk", side_effect=fake_scan), \
          patch.object(pipe.vlm, "synthesize_book_memory", side_effect=fake_synth):
         mem = await pipe.understand_book([2, 3], force=True)
 
@@ -735,15 +736,10 @@ def test_panel_character_anchor_isolation_and_gender_guard() -> None:
     )
     assert resolve_panel_character_anchor_key("ch1", akira_panel, bm) == "ch1:akira_kase"
 
-    # apply_panel_gender_negatives enforces anti-feminization on male panels only.
+    # v4: apply_panel_gender_negatives is a safe no-op returning the cleaned base prompt unchanged
+    # (no automatic gender-ban poisoning).
     male_neg = apply_panel_gender_negatives("blurry, middle-aged woman, 30s woman", male_panel)
-    assert "middle-aged man" in male_neg
-    assert "older man" in male_neg
-    assert "middle-aged woman" not in male_neg
-    assert "woman" in male_neg.split(", ")
-    assert "girl" in male_neg.split(", ")
-    assert "female face" in male_neg
-    assert "breasts" in male_neg
+    assert male_neg == "blurry, middle-aged woman, 30s woman"
 
     fem_neg = apply_panel_gender_negatives("blurry, middle-aged woman", akira_panel)
     assert fem_neg == "blurry, middle-aged woman"

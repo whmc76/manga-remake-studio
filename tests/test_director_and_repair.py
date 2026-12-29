@@ -202,7 +202,8 @@ async def test_panel_index_mismatch_blocks_render_zero_gpu(tmp_path: Path) -> No
         await pipe.render_pages([0], force=True)
 
     assert mock_exec.call_count == 0
-    assert manifest.pages[0].status == "error"
+    assert manifest.pages[0].status == "blocked"
+    assert manifest.pages[0].gate_blocked is True
     assert "LAYOUT_MISMATCH" in manifest.pages[0].error
 
 
@@ -501,8 +502,8 @@ def test_sfx_erasure_positive_and_negative_with_conflict_guard() -> None:
     assert "kana" in filtered
 
     compiled = compile_panel_prompt("Render <image1>.", panel=p_clean, erase_sfx=True)
-    assert "OVERLAY REMOVAL" in compiled
-    assert "without inventing extra objects" in compiled
+    assert "speech bubbles and sfx" in compiled.lower()
+    assert "preserving real props" in compiled.lower()
 
 
 def test_panel_splitter_handles_minor_gutter_crossing(tmp_path: Path) -> None:
@@ -1339,13 +1340,13 @@ async def test_deep_scan_does_not_rescan_all_flagged_monochrome_story_pages(tmp_
     for i in range(4):
         _make_two_panel_manga(manga / f"{i:03d}.jpg")
     manifest = open_or_create_project(manga, out)
-    # Monochrome story pages already compact-scanned WITH broad review_flags.
+    # Part 1: Monochrome story pages with only broad non-cast flags ("transition") MUST NOT re-deep-scan.
     notes = [
         PageScanNote(
             page_index=i,
             page_role="story",
             scan_level="compact",
-            review_flags=["gender", "identity", "transition"],
+            review_flags=["transition"],
             is_scene_transition=True,
         )
         for i in range(4)
@@ -1367,9 +1368,35 @@ async def test_deep_scan_does_not_rescan_all_flagged_monochrome_story_pages(tmp_
          ):
         bm = await pipe.ensure_whole_book_understood()
 
-    # Already-scanned monochrome story pages MUST NOT be re-deep-scanned solely for broad flags!
     assert mock_deep.call_count == 0
     assert bm.understanding_complete is True
+
+    # Part 2 (v4): High-risk gender/identity flags DO trigger selective Deep Scan!
+    risky_notes = [
+        PageScanNote(
+            page_index=i,
+            page_role="story",
+            scan_level="compact",
+            review_flags=["gender", "identity"] if i == 1 else [],
+        )
+        for i in range(4)
+    ]
+    manifest.book_memory.upsert_page_notes(risky_notes)
+    manifest.book_memory.understanding_complete = False
+    manifest.save()
+    with patch.object(pipe.vlm, "scan_pages_chunk", new_callable=AsyncMock, return_value=([], "")) as mock_deep_risk, \
+         patch.object(
+             pipe.vlm,
+             "synthesize_book_memory",
+             side_effect=lambda page_notes, **kw: BookMemory(
+                 book_title="Fast",
+                 scanned_pages=[n.page_index for n in page_notes],
+                 page_notes=list(page_notes),
+                 chapters=[ChapterRecord(chapter_id="ch1", title="Story", start_page=0, end_page=3)],
+             ),
+         ):
+        await pipe.ensure_whole_book_understood()
+    assert mock_deep_risk.call_count >= 1
 
 
 @pytest.mark.asyncio
@@ -1425,7 +1452,8 @@ async def test_analyze_pages_auto_heals_gate_blocked_plan_once(tmp_path: Path) -
 
 
 @pytest.mark.asyncio
-async def test_wait_for_external_gpu_lease_pauses_until_clear(tmp_path: Path) -> None:
+async def test_wait_for_external_gpu_lease_pauses_until_clear(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("MANGA_REMAKE_SKIP_GPU_LEASE", raising=False)
     manga = tmp_path / "gpu_wait_book"
     out = tmp_path / "out"
     _make_two_panel_manga(manga / "001.jpg")
@@ -1539,15 +1567,15 @@ def test_compile_panel_prompt_anatomy_and_exposure_locks() -> None:
         "Faithfully re-render <image1> 1:1 as a school corridor still.",
         panel=PanelDetail(panel_index=1, location="school corridor", lighting="overhead fluorescent"),
     )
-    assert "ANATOMY INTEGRITY:" in lit_prompt
-    assert "EXPOSURE INTENT:" in lit_prompt
+    assert "anatomy, and proportions" in lit_prompt
+    assert "lighting mood" in lit_prompt
 
     night_prompt = compile_panel_prompt(
         "Faithfully re-render <image1> 1:1 on a night street exterior.",
         panel=PanelDetail(panel_index=1, location="night street", lighting="streetlights"),
     )
-    assert "ANATOMY INTEGRITY:" in night_prompt
-    assert "EXPOSURE INTENT:" not in night_prompt
+    assert "anatomy, and proportions" in night_prompt
+    assert "lighting mood" not in night_prompt
 
 
 @pytest.mark.asyncio
@@ -1664,9 +1692,9 @@ def test_sanitize_negative_strips_double_negatives_and_photorealism_lock() -> No
         "Convert <image1> 1:1.",
         style_id="cinematic_live_action",
     )
-    assert "STYLE FIDELITY:" in pr_prompt
-    assert "ANATOMY INTEGRITY:" in pr_prompt
-    assert "EXPOSURE INTENT:" in pr_prompt
+    assert "35mm live-action photography" in pr_prompt
+    assert "anatomy, and proportions" in pr_prompt
+    assert "lighting mood" in pr_prompt
 
     anime_prompt = compile_panel_prompt(
         "Convert <image1> 1:1.",
@@ -1956,6 +1984,7 @@ def test_merge_reduce_windows_female_not_flagged_as_male_conflict() -> None:
                 chapter_ids=["c1"],
                 gender_and_pronouns="female (she/her)",
                 gender_status="confirmed",
+                evidence_quotes=["she won the match"],
             )
         ],
     )
@@ -1971,6 +2000,7 @@ def test_merge_reduce_windows_female_not_flagged_as_male_conflict() -> None:
                 chapter_ids=["c1"],
                 gender_and_pronouns="female / 女",
                 gender_status="confirmed",
+                evidence_quotes=["her coach praised her"],
             )
         ],
     )
@@ -1978,6 +2008,26 @@ def test_merge_reduce_windows_female_not_flagged_as_male_conflict() -> None:
     mem = merge_reduce_windows([w1, w2], notes)
     assert len(mem.characters) == 1
     assert mem.characters[0].gender_status == "confirmed"
+
+    # v4: Evidence-free "confirmed" profile MUST auto-downgrade to "provisional".
+    w_ungrounded = ReduceWindow(
+        window_id="wu",
+        core_start=0,
+        core_end=1,
+        chapters=[ChapterRecord(chapter_id="c1", title="Story A", start_page=0, end_page=1)],
+        characters=[
+            CharacterProfile(
+                char_id="ghost_char",
+                canonical_name="Ghost",
+                chapter_ids=["c1"],
+                gender_and_pronouns="female (she/her)",
+                gender_status="confirmed",
+            )
+        ],
+    )
+    mem_u = merge_reduce_windows([w_ungrounded], notes)
+    assert len(mem_u.characters) == 1
+    assert mem_u.characters[0].gender_status == "provisional"
 
     # Real female vs male conflict in the SAME chapter MUST still be caught.
     w3 = ReduceWindow(

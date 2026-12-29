@@ -284,7 +284,7 @@ def test_verification_stamp_live_invalidation_partial_audit_missing_artifact_and
     zh_sha = sha256_file(final_zh)
     stamp = VerificationStamp(
         source_sha256=sha256_file(Path(p.source_path)),
-        memory_hash=compute_memory_dependency_hash(m.book_memory, p.chapter_id),
+        memory_dependency_hash=compute_memory_dependency_hash(m.book_memory, p.chapter_id),
         plan_hash=compute_plan_hash(p),
         clean_sha256=sha256_file(clean_p),
         final_sha256=zh_sha,
@@ -791,3 +791,302 @@ def test_render_spec_with_seed_is_pure_seed_variant() -> None:
     assert spec2.resolution == spec.resolution
     assert spec2.steps == spec.steps
     assert spec2.cfg == spec.cfg
+
+
+# ---------------------------------------------------------------------------
+# v4 Grounded Architecture Regressions
+# ---------------------------------------------------------------------------
+
+def test_v4_project_write_lock_respects_live_pid_and_reclaims_dead_pid(tmp_path: Path) -> None:
+    import os
+    import time
+
+    lock = ProjectWriteLock(tmp_path, owner="test", stale_seconds=0.1)
+    lock_file = tmp_path / ".project.lock"
+    # Live PID (current process parent or self via monkeypatched _pid_alive) MUST NOT be stolen even if ancient.
+    lock_file.write_text(
+        json.dumps({"pid": 999991, "owner": "other", "ts": time.time() - 99999}),
+        encoding="utf-8",
+    )
+    with patch("manga_remake.artifacts._pid_alive", return_value=True):
+        with pytest.raises(ProjectWriteLockError):
+            lock.acquire()
+    assert lock_file.exists()
+
+    # Dead PID MUST be cleanly reclaimed.
+    with patch("manga_remake.artifacts._pid_alive", return_value=False):
+        lock.acquire()
+    try:
+        info = json.loads(lock_file.read_text(encoding="utf-8"))
+        assert info["pid"] == os.getpid()
+    finally:
+        lock.release()
+    assert not lock_file.exists()
+
+
+def test_v4_layout_drift_caught_by_gate_and_verification(tmp_path: Path) -> None:
+    from manga_remake.layout.geometry import DetectedPanel
+
+    _manga, out, m = _make_project(tmp_path, ["001.jpg"])
+    p = m.pages[0]
+    p.chapter_id = "ch1"
+    m.book_memory.chapters = [ChapterRecord(chapter_id="ch1", title="Arc", start_page=0, end_page=0)]
+    m.book_memory.page_notes = [PageScanNote(page_index=0, page_role="story", chapter_id="ch1")]
+
+    layout_a = [
+        DetectedPanel(panel_index=1, region_id="r_aaa", bbox=[0, 0, 200, 300], norm_bbox=[0, 0, 0.5, 0.5]),
+        DetectedPanel(panel_index=2, region_id="r_bbb", bbox=[200, 0, 400, 300], norm_bbox=[0.5, 0, 1.0, 0.5]),
+    ]
+    layout_swapped = [
+        DetectedPanel(panel_index=1, region_id="r_bbb", bbox=[200, 0, 400, 300], norm_bbox=[0.5, 0, 1.0, 0.5]),
+        DetectedPanel(panel_index=2, region_id="r_aaa", bbox=[0, 0, 200, 300], norm_bbox=[0, 0, 0.5, 0.5]),
+    ]
+    p.plan_layout_hash = compute_layout_hash(layout_a)
+    p.panel_breakdown = [
+        PanelDetail(panel_index=1, edit_prompt="Panel 1"),
+        PanelDetail(panel_index=2, edit_prompt="Panel 2"),
+    ]
+    gate = validate_director_plan(m.book_memory, p, layout_swapped)
+    assert not gate.passed
+    assert any(i.code == "LAYOUT_DRIFT" for i in gate.blocking_issues())
+
+    # Verification stamp invalidates when layout_hash mismatches.
+    clean_p = out / "clean_drift.png"
+    Image.new("RGB", (200, 300), (100, 100, 100)).save(clean_p)
+    sha = sha256_file(clean_p)
+    p.clean_output_path = str(clean_p)
+    p.final_outputs = {"zh-CN": str(clean_p)}
+    p.final_output_path = str(clean_p)
+    p.output_path = str(clean_p)
+    p.page_audit = PanelAudit(panel_index=0, verdict="pass", summary="ok")
+    stamp = VerificationStamp(
+        source_sha256=sha256_file(Path(p.source_path)),
+        layout_hash=compute_layout_hash(layout_a),
+        plan_hash=compute_plan_hash(p),
+        memory_dependency_hash=compute_memory_dependency_hash(m.book_memory, p.chapter_id),
+        clean_sha256=sha,
+        final_sha256=sha,
+        reviewed_layer="final",
+        reviewed_sha256=sha,
+        language="zh-CN",
+        text_mode=m.text_mode.value,
+        text_complete=True,
+    )
+    p.verification_stamp = stamp
+    p.final_verification_stamps["zh-CN"] = stamp
+    p.verification_status = "verified"
+    p.verified_output_sha256 = sha
+
+    st_ok, _ = evaluate_page_verification(p, m, layout=layout_a, lang="zh-CN")
+    assert st_ok == "verified"
+    st_drift, reasons = evaluate_page_verification(p, m, layout=layout_swapped, lang="zh-CN")
+    assert st_drift != "verified"
+    assert any("layout_hash" in r for r in reasons)
+
+
+@pytest.mark.asyncio
+async def test_v4_no_full_panel_image2_bleed_and_no_stale_clean_reuse(tmp_path: Path) -> None:
+    from manga_remake.artifacts import VerifiedAnchor
+
+    manga = tmp_path / "manga"
+    out = tmp_path / "out"
+    manga.mkdir(parents=True, exist_ok=True)
+    p_path = manga / "002.png"
+    _make_four_panel_page(p_path)
+    m = open_or_create_project(manga, out)
+    p = m.pages[0]
+    p.chapter_id = "ch1"
+    p.scene_id = "s1"
+    m.book_memory.chapters = [ChapterRecord(chapter_id="ch1", title="Arc", start_page=0, end_page=0)]
+    m.book_memory.page_notes = [PageScanNote(page_index=0, page_role="story", chapter_id="ch1")]
+
+    # Seed an unrelated verified scene anchor snapshot and a stale clean output file with WRONG spec hash.
+    anchor_img = out / "fake_scene.png"
+    Image.new("RGB", (200, 200), (50, 90, 130)).save(anchor_img)
+    m.verified_scene_anchors["ch1:s1"] = str(anchor_img)
+    stale_clean = out / "pages_clean" / "0000_002.png"
+    stale_clean.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (600, 900), (20, 20, 20)).save(stale_clean)
+    p.clean_output_path = str(stale_clean)
+    p.clean_render_spec_hash = "stale_hash_does_not_match"
+
+    pipe = MangaPipeline(AppConfig(output_root=str(out), panel_by_panel=True), m)
+    lay = pipe.get_page_layout(0).as_detected_panels()
+    assert len(lay) == 4
+    p.plan_layout_hash = compute_layout_hash(lay)
+    p.edit_prompt = "Convert page"
+    p.panel_breakdown = [PanelDetail(panel_index=dp.panel_index, scene_id="s1", edit_prompt=f"Draw P{dp.panel_index}") for dp in lay]
+    m.save()
+
+    uploaded_prefixes: list[str] = []
+    exec_calls = 0
+
+    async def _fake_upload(path_or_bytes, *args, **kw):
+        fname = str(args[0] if args else kw.get("name") or kw.get("filename") or "upload.png")
+        uploaded_prefixes.append(fname)
+        return fname
+
+    async def _fake_exec(*args, **kw):
+        nonlocal exec_calls
+        exec_calls += 1
+        img = Image.new("RGB", (512, 512), (180, 160, 140))
+        import io
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return buf.getvalue(), f"out_{exec_calls}.png"
+
+    with (
+        patch.object(pipe, "_wait_for_external_gpu_lease", new_callable=AsyncMock),
+        patch.object(pipe.vlm, "unload_vram", new_callable=AsyncMock, return_value=True),
+        patch.object(pipe.comfy, "probe", new_callable=AsyncMock, return_value={"ok": True, "url": "http://127.0.0.1:8510", "object_info": {}, "has_qwen21_node": True, "has_qwen21_cache": False}),
+        patch.object(pipe.comfy, "free_vram", new_callable=AsyncMock, return_value=True),
+        patch.object(pipe.comfy, "upload_image", side_effect=_fake_upload),
+        patch.object(pipe.comfy, "execute_workflow", side_effect=_fake_exec),
+        patch("manga_remake.pipeline.auto_select_models", return_value=ResolvedModels(unet_name="u", clip_name="c", vae_name="v")),
+    ):
+        await pipe.render_pages([0], force=False)
+
+    # Stale clean file MUST NOT be reused -> all 4 panels must render!
+    assert exec_calls == 4, f"status={p.status} error={p.error}"
+    # ZERO panel anchor or scene anchor uploads (<image2> full-panel bleed is completely dead)!
+    assert not any("panchor_" in n or "scene_" in n or "fake_scene" in n for n in uploaded_prefixes)
+    assert p.clean_render_spec_hash and p.clean_render_spec_hash != "stale_hash_does_not_match"
+
+
+def test_v4_container_seed_rejection_and_internal_panel_open_bubble(tmp_path: Path) -> None:
+    from manga_remake.text_regions import _is_invalid_container_seed, composite_verified_source_regions
+
+    # Panel-sized seed rejected.
+    assert _is_invalid_container_seed([0.05, 0.05, 0.48, 0.48], [[0.04, 0.04, 0.49, 0.49]]) is True
+    assert _is_invalid_container_seed([0.05, 0.05, 0.16, 0.18], [[0.04, 0.04, 0.49, 0.49]]) is False
+
+    # Open speech bubble touching an INTERNAL panel border extracts cleanly when panel_bboxes supplied.
+    src = tmp_path / "open_internal.png"
+    base = tmp_path / "open_base.png"
+    out = tmp_path / "open_out.png"
+    im = Image.new("RGB", (600, 800), (140, 140, 140))
+    d = ImageDraw.Draw(im)
+    # Bottom panel [40, 500, 560, 760] with white half-ellipse bubble clipped by top border y=500.
+    d.rectangle([40, 500, 560, 760], fill=(120, 120, 120), outline=(10, 10, 10), width=3)
+    d.pieslice([120, 440, 220, 620], start=0, end=180, fill=(255, 255, 255), outline=(10, 10, 10), width=2)
+    _draw_mock_glyph_lines(d, 140, 512, 200, 608, horizontal=False, ink=10)
+    im.save(src)
+    Image.new("RGB", (600, 800), (200, 50, 50)).save(base)
+
+    res = composite_verified_source_regions(
+        source_path=src,
+        base_image_path=base,
+        output_path=out,
+        seed_boxes=[[118 / 600, 500 / 800, 222 / 600, 622 / 800]],
+        seed_ids=["b_open"],
+        seeds_are_explicit=True,
+        panel_bboxes=[[40, 500, 560, 760]],
+    )
+    assert "b_open" in res.preserved_ids
+    assert res.complete is True
+
+
+@pytest.mark.asyncio
+async def test_v4_same_lang_runs_ocr_when_bubbles_and_boxes_invalid(tmp_path: Path) -> None:
+    manga = tmp_path / "book [中国翻訳]"
+    out = tmp_path / "out"
+    manga.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (400, 600), (200, 200, 200)).save(manga / "001.jpg")
+    m = open_or_create_project(manga, out)
+    m.target_language = "zh-CN"
+    m.book_memory.source_language = "zh-TW"
+    # Empty bubbles AND bogus full-page container bubble_box!
+    m.pages[0].bubbles = []
+    m.pages[0].bubble_boxes = [[0.0, 0.0, 1.0, 1.0]]
+    m.save()
+
+    pipe = MangaPipeline(AppConfig(output_root=str(out)), m)
+    fake_bubbles = [BubbleItem(id="b1", bbox=[0.1, 0.1, 0.25, 0.25], source_text="測試")]
+    with (
+        patch.object(pipe, "_wait_for_external_gpu_lease", new_callable=AsyncMock),
+        patch("manga_remake.pipeline.extract_and_translate_bubbles", new_callable=AsyncMock, return_value=fake_bubbles) as mock_ocr,
+    ):
+        await pipe.translate_pages([0], target_language="zh-CN", force=False, auto_retypeset=False)
+    assert mock_ocr.call_count == 1
+    assert len(m.pages[0].bubbles) == 1
+
+
+def test_v4_expanded_roles_and_layout_drift_routing() -> None:
+    from manga_remake.llm_client import _coerce_role
+    from manga_remake.memory import NON_STORY_ROLES
+
+    assert _coerce_role("not_a_real_role_xyz") == "unknown"
+    assert "afterword" in NON_STORY_ROLES
+    assert "colophon" in NON_STORY_ROLES
+    assert "advertisement" in NON_STORY_ROLES
+    assert "unknown" in NON_STORY_ROLES
+
+    # LAYOUT_ERROR and LAYOUT_DRIFT MUST route to needs_review (never gpu_reroll_candidates).
+    aud = PanelAudit(
+        panel_index=1,
+        verdict="fail",
+        defects=[PanelDefect(category="LAYOUT_DRIFT", severity="major", description="order swapped")],
+    )
+    assert decide_repair_action([aud]) == "needs_review"
+    aud2 = PanelAudit(
+        panel_index=1,
+        verdict="fail",
+        defects=[PanelDefect(category="LAYOUT_ERROR", severity="critical", description="bad split")],
+    )
+    assert decide_repair_action([aud2]) == "needs_review"
+
+
+@pytest.mark.asyncio
+async def test_v4_mandatory_final_page_composite_audit_runs(tmp_path: Path) -> None:
+    manga = tmp_path / "comp_audit"
+    out = tmp_path / "out"
+    manga.mkdir(parents=True, exist_ok=True)
+    _make_four_panel_page(manga / "002.png")
+    m = open_or_create_project(manga, out)
+    pipe = MangaPipeline(AppConfig(output_root=str(out), panel_by_panel=True), m)
+    p = m.pages[0]
+    p.chapter_id = "ch1"
+    p.edit_prompt = "Convert"
+    lay = pipe.get_page_layout(0).as_detected_panels()
+    p.plan_layout_hash = compute_layout_hash(lay)
+    p.panel_breakdown = [PanelDetail(panel_index=dp.panel_index, edit_prompt=f"P{dp.panel_index}") for dp in lay]
+
+    # Seed clean, final, and all 4 panel artifacts.
+    clean_p = out / "clean.png"
+    final_p = out / "final.png"
+    Image.new("RGB", (600, 900), (150, 150, 150)).save(clean_p)
+    Image.new("RGB", (600, 900), (155, 155, 155)).save(final_p)
+    p.clean_output_path = str(clean_p)
+    p.final_outputs = {"zh-CN": str(final_p)}
+    p.final_output_path = str(final_p)
+    p.output_path = str(final_p)
+    p.status = "done"
+    for dp in lay:
+        pp = out / f"p{dp.panel_index}.png"
+        Image.new("RGB", (200, 200), (150, 150, 150)).save(pp)
+        p.panel_artifacts[dp.panel_index] = PanelArtifact(
+            panel_index=dp.panel_index,
+            image_path=str(pp),
+            image_sha256=sha256_file(pp),
+        )
+    m.save()
+
+    called_indices: list[int] = []
+
+    async def _fake_critique(*args, **kw):
+        idx = int(kw.get("panel_index", 0))
+        called_indices.append(idx)
+        return PanelAudit(panel_index=idx, verdict="pass", summary="ok")
+
+    with (
+        patch.object(pipe, "_wait_for_external_gpu_lease", new_callable=AsyncMock),
+        patch.object(pipe.vlm, "critique_panel", side_effect=_fake_critique),
+    ):
+        report = await pipe.audit_page_panels(0)
+
+    # All 4 panels + final composite audit (panel_index=0) MUST execute!
+    assert {1, 2, 3, 4, 0}.issubset(set(called_indices))
+    assert any(a.panel_index == 0 and a.verdict == "pass" for a in report)
+    assert p.page_audit is not None and p.page_audit.verdict == "pass"
+    st_live, _ = evaluate_page_verification(p, m, lang="zh-CN")
+    assert st_live == "verified"
