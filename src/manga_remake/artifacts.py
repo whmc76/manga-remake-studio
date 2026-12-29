@@ -279,9 +279,9 @@ def evaluate_page_verification(
 
     # Check BookMemory dependency hash when stamped.
     bm = getattr(manifest, "book_memory", None)
-    if bm is not None and stamp.memory_hash:
+    if bm is not None and stamp.memory_dependency_hash:
         cur_mem_hash = compute_memory_dependency_hash(bm, str(getattr(page, "chapter_id", "") or ""))
-        if cur_mem_hash != stamp.memory_hash:
+        if cur_mem_hash != stamp.memory_dependency_hash:
             return "unverified", ["memory_dependency_hash changed since verification"]
 
     # Check layout hash when caller supplies current layout and stamp recorded one.

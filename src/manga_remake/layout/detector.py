@@ -62,10 +62,15 @@ def _xy_cut_v3(
     ]
     raw_h_gutters = find_gutters(row_white, min_gutter_px, int(th * 0.08), int(th * 0.92))
     safe_h_gutters: list[tuple[int, int]] = []
+    bridged_h_bands: list[tuple[int, int]] = []
+    pad_x = min(20, max(4, int(tw * 0.04)))
+    bx1 = tx1 + pad_x
+    bx2 = tx2 - pad_x if tx2 - pad_x > bx1 else tx2
     for gs, ge in raw_h_gutters:
         gy1 = ty1 + gs
         gy2 = ty1 + ge
-        if has_foreground_bridge_horizontal(orig_bytes, overlay_mask, img_w, img_h, tx1, tx2, gy1, gy2):
+        if has_foreground_bridge_horizontal(orig_bytes, overlay_mask, img_w, img_h, bx1, bx2, gy1, gy2):
+            bridged_h_bands.append((gy1, gy2))
             issues.append(
                 BoundaryIssue(
                     axis="horizontal",
@@ -108,10 +113,15 @@ def _xy_cut_v3(
     ]
     raw_v_gutters = find_gutters(col_white, min_gutter_px, int(tw * 0.08), int(tw * 0.92))
     safe_v_gutters: list[tuple[int, int]] = []
+    bridged_v_bands: list[tuple[int, int]] = []
+    pad_y = min(20, max(4, int(th * 0.04)))
+    by1 = ty1 + pad_y
+    by2 = ty2 - pad_y if ty2 - pad_y > by1 else ty2
     for gs, ge in raw_v_gutters:
         gx1 = tx1 + gs
         gx2 = tx1 + ge
-        if has_foreground_bridge_vertical(orig_bytes, overlay_mask, img_w, img_h, ty1, ty2, gx1, gx2):
+        if has_foreground_bridge_vertical(orig_bytes, overlay_mask, img_w, img_h, by1, by2, gx1, gx2):
+            bridged_v_bands.append((gx1, gx2))
             issues.append(
                 BoundaryIssue(
                     axis="vertical",
@@ -147,9 +157,24 @@ def _xy_cut_v3(
             return cols_out
 
     # --- Path 2: Frame-topology soft dividers (requires crisp long black panel borders!) ---
-    # Never triggers on unbordered white gutters with limb bridges (limbs lack >= 44% straight dark runs).
-    h_divs = find_frame_dividers_horizontal(orig_bytes, img_w, tx1, ty1, tx2, ty2)
-    v_divs = find_frame_dividers_vertical(orig_bytes, img_w, tx1, ty1, tx2, ty2)
+    # Never triggers on unbordered white gutters with limb bridges (limbs lack >= 44% straight dark runs),
+    # and never overrides a bridged white gutter detected by Path 1.
+    def _filter_h_divs(cands: list[tuple[int, int, float]]) -> list[tuple[int, int, float]]:
+        return [
+            (d0, d1, sc)
+            for d0, d1, sc in cands
+            if not any(d1 >= b0 - 14 and d0 <= b1 + 14 for b0, b1 in bridged_h_bands)
+        ]
+
+    def _filter_v_divs(cands: list[tuple[int, int, float]]) -> list[tuple[int, int, float]]:
+        return [
+            (d0, d1, sc)
+            for d0, d1, sc in cands
+            if not any(d1 >= b0 - 14 and d0 <= b1 + 14 for b0, b1 in bridged_v_bands)
+        ]
+
+    h_divs = _filter_h_divs(find_frame_dividers_horizontal(orig_bytes, img_w, tx1, ty1, tx2, ty2))
+    v_divs = _filter_v_divs(find_frame_dividers_vertical(orig_bytes, img_w, tx1, ty1, tx2, ty2))
 
     h_best = max((d[2] for d in h_divs), default=0.0)
     v_best = max((d[2] for d in v_divs), default=0.0)
@@ -336,7 +361,7 @@ def detect_page_layout(
     image_path: Path,
     *,
     confirmed_overlays: list[OverlayRegion | dict[str, Any]] | None = None,
-    max_aspect_ratio: float = 6.0,
+    max_aspect_ratio: float = 4.5,
 ) -> PageLayout:
     """Detect logical panels using clean gutters + frame-border topology + confirmed-only overlays."""
     src_sha = sha256_file(image_path) if image_path.exists() else ""
@@ -367,7 +392,7 @@ def detect_page_layout(
                 work_arr[row + x] = 255
 
     min_gutter_px = max(2, round(work_w * 0.0025))
-    min_panel_w = max(28, round(work_w * 0.09))
+    min_panel_w = max(28, round(work_w * 0.12))
     min_panel_h = max(28, round(work_h * 0.06))
 
     issues: list[BoundaryIssue] = []
@@ -390,7 +415,7 @@ def detect_page_layout(
     kept = [
         (x1, y1, x2, y2, ev)
         for (x1, y1, x2, y2, ev) in raw_boxes
-        if (x2 - x1) >= work_w * 0.09 and (y2 - y1) >= work_h * 0.06
+        if (x2 - x1) >= work_w * 0.12 and (y2 - y1) >= work_h * 0.06
     ]
 
     inv_x = orig_w / float(work_w)
@@ -439,7 +464,7 @@ def detect_page_layout(
 
 def detect_manga_panels(
     image_path: Path,
-    max_aspect_ratio: float = 6.0,
+    max_aspect_ratio: float = 4.5,
     confirmed_overlays: list[OverlayRegion | dict[str, Any]] | None = None,
 ) -> list[DetectedPanel]:
     """Backward-compatible wrapper returning safe RenderGroups from ``detect_page_layout``."""

@@ -109,24 +109,26 @@ def find_frame_dividers_horizontal(
     if y_hi <= y_lo:
         return []
 
-    line_scores: list[tuple[int, float]] = []
+    line_scores: list[tuple[int, float, float]] = []
     for y in range(y_lo, y_hi):
         row = orig_bytes[y * img_w + x1 : y * img_w + x2]
         lr = longest_dark_run_ratio(row, dark_thresh)
-        if lr >= min_run_ratio:
-            line_scores.append((y, lr))
+        dk = sum(1 for v in row if v < dark_thresh) / max(1, len(row))
+        if lr >= min_run_ratio or (dk >= 0.88 and lr >= 0.45):
+            line_scores.append((y, lr, dk))
     if not line_scores:
         return []
 
-    # Merge contiguous thick border rows (1..6px) into frame-line clusters.
-    clusters: list[tuple[int, int, float]] = []
-    for y, lr in line_scores:
+    # Merge contiguous thick border rows (1..5px) into frame-line clusters.
+    clusters: list[tuple[int, int, float, float]] = []
+    for y, lr, dk in line_scores:
         if not clusters or y - clusters[-1][1] > 5:
-            clusters.append((y, y, lr))
+            clusters.append((y, y, lr, dk))
         else:
-            ys, _ye, best_lr = clusters[-1]
-            clusters[-1] = (ys, y, max(best_lr, lr))
+            ys, _ye, best_lr, best_dk = clusters[-1]
+            clusters[-1] = (ys, y, max(best_lr, lr), max(best_dk, dk))
 
+    img_h = len(orig_bytes) // img_w
     dividers: list[tuple[int, int, float]] = []
     used: set[int] = set()
     # Pair consecutive frame lines forming a gutter band [ye_top+1, ys_bot].
@@ -135,8 +137,8 @@ def find_frame_dividers_horizontal(
     for i in range(len(clusters) - 1):
         if i in used:
             continue
-        _ys1, ye1, lr1 = clusters[i]
-        ys2, _ye2, lr2 = clusters[i + 1]
+        _ys1, ye1, lr1, _dk1 = clusters[i]
+        ys2, _ye2, lr2, _dk2 = clusters[i + 1]
         gap = ys2 - ye1 - 1
         if min_gap_px <= gap <= max_gap_px:
             gy1, gy2 = ye1 + 1, ys2
@@ -154,24 +156,41 @@ def find_frame_dividers_horizontal(
                 used.add(i)
                 used.add(i + 1)
                 dividers.append((ye1 + 1, ys2, round((lr1 + lr2) * 0.5 + uniform * 0.3, 3)))
-    # Also accept a single dominant crisp border (>= 0.65 run) ONLY if backed by a clean white/dark gutter row right next to it!
-    for i, (ys, ye, lr) in enumerate(clusters):
-        if i in used or lr < 0.65:
+    # Accept a single dominant crisp border if backed by either:
+    # (a) an adjacent bright/dark gutter row (>= 0.80) with lr >= 0.65, OR
+    # (b) a thin crisp high-coverage drawn panel line (thickness <= 4, dk >= 0.88, lr >= 0.45)
+    #     with a sharp drop-off (dark_frac <= 0.30) on an immediately adjacent band.
+    for i, (ys, ye, lr, dk) in enumerate(clusters):
+        if i in used:
             continue
         mid = (ys + ye) // 2
         if any(abs(mid - (d0 + d1) // 2) < 28 for d0, d1, _ in dividers):
             continue
-        has_adj_gutter = False
-        for probe_y in (ys - 2, ys - 1, ye + 1, ye + 2):
-            if 0 <= probe_y < len(orig_bytes) // img_w:
-                prow = orig_bytes[probe_y * img_w + x1 : probe_y * img_w + x2]
-                w_r = sum(1 for v in prow if v >= 228) / max(1, len(prow))
-                d_r = sum(1 for v in prow if v < 55) / max(1, len(prow))
-                if max(w_r, d_r) >= 0.80:
-                    has_adj_gutter = True
+        accepted = False
+        if lr >= 0.65:
+            for probe_y in (ys - 2, ys - 1, ye + 1, ye + 2):
+                if 0 <= probe_y < img_h:
+                    prow = orig_bytes[probe_y * img_w + x1 : probe_y * img_w + x2]
+                    w_r = sum(1 for v in prow if v >= 228) / max(1, len(prow))
+                    d_r = sum(1 for v in prow if v < 55) / max(1, len(prow))
+                    if max(w_r, d_r) >= 0.80:
+                        accepted = True
+                        break
+        if not accepted and (ye - ys) <= 4 and dk >= 0.88 and lr >= 0.45:
+            for band in (range(max(0, ys - 3), ys), range(ye + 1, min(img_h, ye + 4))):
+                b_list = list(band)
+                if not b_list:
+                    continue
+                if all(
+                    sum(1 for v in orig_bytes[by * img_w + x1 : by * img_w + x2] if v < dark_thresh)
+                    / max(1, tw)
+                    <= 0.30
+                    for by in b_list
+                ):
+                    accepted = True
                     break
-        if has_adj_gutter:
-            dividers.append((ys, ye + 1, round(lr, 3)))
+        if accepted:
+            dividers.append((ys, ye + 1, round(max(lr, dk), 3)))
 
     dividers.sort(key=lambda d: d[0])
     return dividers
@@ -200,30 +219,31 @@ def find_frame_dividers_vertical(
     if x_hi <= x_lo:
         return []
 
-    line_scores: list[tuple[int, float]] = []
+    line_scores: list[tuple[int, float, float]] = []
     for x in range(x_lo, x_hi):
         col = [orig_bytes[y * img_w + x] for y in range(y1, y2)]
         lr = longest_dark_run_ratio(col, dark_thresh)
-        if lr >= min_run_ratio:
-            line_scores.append((x, lr))
+        dk = sum(1 for v in col if v < dark_thresh) / max(1, len(col))
+        if lr >= min_run_ratio or (dk >= 0.88 and lr >= 0.45):
+            line_scores.append((x, lr, dk))
     if not line_scores:
         return []
 
-    clusters: list[tuple[int, int, float]] = []
-    for x, lr in line_scores:
+    clusters: list[tuple[int, int, float, float]] = []
+    for x, lr, dk in line_scores:
         if not clusters or x - clusters[-1][1] > 5:
-            clusters.append((x, x, lr))
+            clusters.append((x, x, lr, dk))
         else:
-            xs, _xe, best_lr = clusters[-1]
-            clusters[-1] = (xs, x, max(best_lr, lr))
+            xs, _xe, best_lr, best_dk = clusters[-1]
+            clusters[-1] = (xs, x, max(best_lr, lr), max(best_dk, dk))
 
     dividers: list[tuple[int, int, float]] = []
     used: set[int] = set()
     for i in range(len(clusters) - 1):
         if i in used:
             continue
-        _xs1, xe1, lr1 = clusters[i]
-        xs2, _xe2, lr2 = clusters[i + 1]
+        _xs1, xe1, lr1, _dk1 = clusters[i]
+        xs2, _xe2, lr2, _dk2 = clusters[i + 1]
         gap = xs2 - xe1 - 1
         if min_gap_px <= gap <= max_gap_px:
             bright_cnt = dark_cnt = tot_cnt = 0
@@ -240,23 +260,37 @@ def find_frame_dividers_vertical(
                 used.add(i)
                 used.add(i + 1)
                 dividers.append((xe1 + 1, xs2, round((lr1 + lr2) * 0.5 + uniform * 0.3, 3)))
-    for i, (xs, xe, lr) in enumerate(clusters):
-        if i in used or lr < 0.65:
+    for i, (xs, xe, lr, dk) in enumerate(clusters):
+        if i in used:
             continue
         mid = (xs + xe) // 2
         if any(abs(mid - (d0 + d1) // 2) < 28 for d0, d1, _ in dividers):
             continue
-        has_adj_gutter = False
-        for probe_x in (xs - 2, xs - 1, xe + 1, xe + 2):
-            if x1 <= probe_x < x2:
-                pcol = [orig_bytes[y * img_w + probe_x] for y in range(y1, y2)]
-                w_r = sum(1 for v in pcol if v >= 228) / max(1, len(pcol))
-                d_r = sum(1 for v in pcol if v < 55) / max(1, len(pcol))
-                if max(w_r, d_r) >= 0.80:
-                    has_adj_gutter = True
+        accepted = False
+        if lr >= 0.65:
+            for probe_x in (xs - 2, xs - 1, xe + 1, xe + 2):
+                if x1 <= probe_x < x2:
+                    pcol = [orig_bytes[y * img_w + probe_x] for y in range(y1, y2)]
+                    w_r = sum(1 for v in pcol if v >= 228) / max(1, len(pcol))
+                    d_r = sum(1 for v in pcol if v < 55) / max(1, len(pcol))
+                    if max(w_r, d_r) >= 0.80:
+                        accepted = True
+                        break
+        if not accepted and (xe - xs) <= 4 and dk >= 0.88 and lr >= 0.45:
+            for band in (range(max(x1, xs - 3), xs), range(xe + 1, min(x2, xe + 4))):
+                b_list = list(band)
+                if not b_list:
+                    continue
+                if all(
+                    sum(1 for y in range(y1, y2) if orig_bytes[y * img_w + bx] < dark_thresh)
+                    / max(1, th)
+                    <= 0.30
+                    for bx in b_list
+                ):
+                    accepted = True
                     break
-        if has_adj_gutter:
-            dividers.append((xs, xe + 1, round(lr, 3)))
+        if accepted:
+            dividers.append((xs, xe + 1, round(max(lr, dk), 3)))
 
     dividers.sort(key=lambda d: d[0])
     return dividers

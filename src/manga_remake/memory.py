@@ -714,7 +714,7 @@ class BookMemory(BaseModel):
                 last_panel: dict[str, Any] | None = None
                 p_panels = (
                     list(getattr(p_rec, "panel_breakdown", []) or [])
-                    if (p_rec and is_ver_or_lock)
+                    if (p_rec and not getattr(p_rec, "gate_blocked", False))
                     else []
                 )
                 if p_panels:
@@ -726,7 +726,9 @@ class BookMemory(BaseModel):
                         "indoor_or_outdoor": getattr(lp, "indoor_or_outdoor", "unknown"),
                         "lighting": getattr(lp, "lighting", ""),
                         "characters_and_outfits": list(getattr(lp, "characters_and_outfits", []) or []),
-                        "subject_gender": getattr(lp, "subject_gender", "unknown"),
+                        "subject_gender": (
+                            getattr(lp, "subject_gender", "unknown") if is_ver_or_lock else "unknown"
+                        ),
                         "action": getattr(lp, "action", ""),
                     }
                 elif p_note and (p_note.visible_environment or p_note.visible_outfits or p_note.beat_summary):

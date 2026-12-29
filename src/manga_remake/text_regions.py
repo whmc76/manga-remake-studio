@@ -819,6 +819,29 @@ def associate_seeds_and_candidates(
                 )
                 if not overlaps_used:
                     unmatched_seeds.append(s_idx)
+
+        # When seeds are non-explicit, rescue only ultra-high-purity enclosed bubbles
+        # (never halftone faces or dark props) that were missed by shifted/bad seeds.
+        if not seeds_are_explicit:
+            for c_idx, cand in enumerate(candidates_meta):
+                if c_idx in used_cands:
+                    continue
+                cb = cand["bbox"]
+                area = (cb[2] - cb[0]) * (cb[3] - cb[1])
+                if not (
+                    cand.get("glyph_ok", False)
+                    and cand["fill_ratio"] >= 0.62
+                    and cand["pure_white_ratio"] >= 0.88
+                    and cand["midtone_ratio"] <= 0.055
+                    and 0.03 <= cand["dark_ratio"] <= 0.36
+                    and 0.10 <= cand["aspect"] <= 10.0
+                    and area >= 0.003
+                ):
+                    continue
+                if any(box_iou(cb, candidates_meta[u]["bbox"]) >= 0.15 for u in used_cands):
+                    continue
+                used_cands.add(c_idx)
+                matched.append((None, cand))
     else:
         for cand in candidates_meta:
             if (

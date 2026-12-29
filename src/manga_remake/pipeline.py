@@ -2235,8 +2235,19 @@ class MangaPipeline:
 
             skip_translation, detected_src = self._is_same_language_for_page(page, lang)
 
-            # v4: Same-language skips TRANSLATION ONLY — never skip text-region detection when bubbles are empty!
-            if skip_translation and has_bubbles and not force:
+            # v4: Same-language skips TRANSLATION ONLY — allow skipping OCR when structured bubbles
+            # OR at least one valid non-container bubble_box already exist.
+            from .text_regions import _is_invalid_container_seed, normalize_bbox_shared
+
+            has_valid_bubble_boxes = (
+                not page.bubbles_user_edited
+                and any(
+                    (nb := normalize_bbox_shared(bx)) is not None
+                    and not _is_invalid_container_seed(nb, None)
+                    for bx in (page.bubble_boxes or [])
+                )
+            )
+            if skip_translation and (has_bubbles or has_valid_bubble_boxes) and not force:
                 for b in page.bubbles:
                     if b.source_text.strip():
                         b.translations[lang] = b.source_text.strip()
