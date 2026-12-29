@@ -731,14 +731,53 @@ def detect_confirmed_bubble_overlays(
     return confirmed
 
 
+def _is_invalid_container_seed(
+    bx: list[float],
+    panel_norm_bboxes: list[list[float]] | None = None,
+) -> bool:
+    """Reject bogus full-panel/oversized seeds (like 004.jpg's 4 panel-sized bubble_boxes)."""
+    area = max(0.0, bx[2] - bx[0]) * max(0.0, bx[3] - bx[1])
+    if area >= 0.18:
+        return True
+    if panel_norm_bboxes:
+        for pb in panel_norm_bboxes:
+            if box_iou(bx, pb) >= 0.55:
+                return True
+    return False
+
+
+def _normalize_panel_bboxes(
+    panel_bboxes: list[list[int]] | list[list[float]] | None,
+    img_w: int,
+    img_h: int,
+) -> list[list[float]]:
+    if not panel_bboxes or img_w <= 0 or img_h <= 0:
+        return []
+    out: list[list[float]] = []
+    for raw in panel_bboxes:
+        if len(raw) != 4:
+            continue
+        vals = [float(v) for v in raw]
+        if max(abs(v) for v in vals) > 1.5:
+            out.append([vals[0] / img_w, vals[1] / img_h, vals[2] / img_w, vals[3] / img_h])
+        else:
+            out.append(vals)
+    return out
+
+
 def associate_seeds_and_candidates(
     seed_boxes: list[list[float]] | None,
     candidates_meta: list[dict[str, Any]],
+    *,
+    panel_norm_bboxes: list[list[float]] | None = None,
+    seeds_are_explicit: bool = False,
 ) -> tuple[list[tuple[int | None, dict[str, Any]]], list[int]]:
-    """Global many-to-one seed association.
+    """Constrained seed-to-candidate association (NO blind auto-supplement pasting!).
 
-    A single coarse VLM seed box MAY cover MULTIPLE verified CPU text candidates
-    (e.g., two stacked horizontal SMS bubbles). Returns ``(matched_pairs, unmatched_seed_indices)``.
+    - Rejects oversized/full-panel invalid container seeds before matching.
+    - When ``seed_boxes`` are provided, NEVER pastes unseeded white blobs (eliminating white
+      manga face paste-overs).
+    - A single valid coarse seed may still match multiple verified SMS bubbles inside it.
     """
     matched: list[tuple[int | None, dict[str, Any]]] = []
     used_cands: set[int] = set()
@@ -748,6 +787,9 @@ def associate_seeds_and_candidates(
         for s_idx, raw_box in enumerate(seed_boxes):
             bx = normalize_bbox_shared(raw_box)
             if bx is None:
+                continue
+            if not seeds_are_explicit and _is_invalid_container_seed(bx, panel_norm_bboxes):
+                # Bogus full-panel seed: NEVER authorize white blobs inside it!
                 continue
             bcx = (bx[0] + bx[2]) * 0.5
             bcy = (bx[1] + bx[3]) * 0.5
@@ -770,7 +812,6 @@ def associate_seeds_and_candidates(
                     used_cands.add(c_idx)
                     matched.append((s_idx, candidates_meta[c_idx]))
             else:
-                # Ignore duplicate coarse seeds overlapping an already-matched candidate.
                 overlaps_used = any(
                     box_iou(bx, candidates_meta[c_idx]["bbox"]) >= 0.15
                     or box_containment(candidates_meta[c_idx]["bbox"], bx) >= 0.55
@@ -778,30 +819,17 @@ def associate_seeds_and_candidates(
                 )
                 if not overlaps_used:
                     unmatched_seeds.append(s_idx)
-
-        # Supplement unmatched high-purity candidates across ALL orientations (vertical AND horizontal).
-        for c_idx, c in enumerate(candidates_meta):
-            if c_idx in used_cands:
-                continue
-            if (
-                c.get("glyph_ok", False)
-                and c["fill_ratio"] >= 0.62
-                and c["pure_white_ratio"] >= 0.72
-                and c["midtone_ratio"] <= 0.16
-                and 0.022 <= c["dark_ratio"] <= 0.38
-                and 0.10 <= c["aspect"] <= 10.0
-            ):
-                used_cands.add(c_idx)
-                matched.append((None, c))
     else:
-        for c_idx, c in enumerate(candidates_meta):
+        for cand in candidates_meta:
             if (
-                c.get("glyph_ok", False)
-                and c["fill_ratio"] >= 0.54
-                and 0.02 <= c["dark_ratio"] <= 0.38
-                and 0.08 <= c["aspect"] <= 12.0
+                cand.get("glyph_ok", False)
+                and cand["fill_ratio"] >= 0.62
+                and cand["pure_white_ratio"] >= 0.85
+                and cand["midtone_ratio"] <= 0.08
+                and 0.03 <= cand["dark_ratio"] <= 0.36
+                and 0.10 <= cand["aspect"] <= 10.0
             ):
-                matched.append((None, c))
+                matched.append((None, cand))
 
     return matched, unmatched_seeds
 
@@ -814,6 +842,7 @@ def composite_verified_source_regions(
     seed_boxes: list[list[float]] | None = None,
     seed_ids: list[str] | None = None,
     seeds_are_explicit: bool = False,
+    panel_bboxes: list[list[int]] | list[list[float]] | None = None,
 ) -> TextComposeResult:
     """Preserve verified source dialogue/SMS/open/borderless text regions with per-region accounting."""
     with Image.open(source_path) as src_im, Image.open(base_image_path) as base_im:
@@ -824,8 +853,14 @@ def composite_verified_source_regions(
     if base_rgba.size != (img_w, img_h):
         base_rgba = base_rgba.resize((img_w, img_h), Image.Resampling.LANCZOS)
 
+    panel_norm = _normalize_panel_bboxes(panel_bboxes, img_w, img_h)
     candidates_meta = detect_enclosed_bubble_candidates(source_path)
-    matched, unmatched_seeds = associate_seeds_and_candidates(seed_boxes, candidates_meta)
+    matched, unmatched_seeds = associate_seeds_and_candidates(
+        seed_boxes,
+        candidates_meta,
+        panel_norm_bboxes=panel_norm,
+        seeds_are_explicit=seeds_are_explicit,
+    )
 
     src_gray = src_rgba.convert("L")
     preserved_ids: list[str] = []
@@ -837,6 +872,7 @@ def composite_verified_source_regions(
         mask_fn,
         *,
         clamp_edges: tuple[bool, bool, bool, bool] = (False, False, False, False),
+        crop_bounds: tuple[int, int, int, int] | None = None,
     ) -> bool:
         x1 = int(bx[0] * img_w)
         y1 = int(bx[1] * img_h)
@@ -849,10 +885,13 @@ def composite_verified_source_regions(
         pad_x = max(6, int(round(bw * 0.04)))
         pad_y = max(6, int(round(bh * 0.04)))
         c_left, c_top, c_right, c_bottom = clamp_edges
-        rx1 = 0 if c_left else max(0, x1 - pad_x)
-        ry1 = 0 if c_top else max(0, y1 - pad_y)
-        rx2 = img_w if c_right else min(img_w, x2 + pad_x)
-        ry2 = img_h if c_bottom else min(img_h, y2 + pad_y)
+        bound_l, bound_t, bound_r, bound_b = crop_bounds or (0, 0, img_w, img_h)
+        rx1 = bound_l if c_left else max(0, x1 - pad_x)
+        ry1 = bound_t if c_top else max(0, y1 - pad_y)
+        rx2 = bound_r if c_right else min(img_w, x2 + pad_x)
+        ry2 = bound_b if c_bottom else min(img_h, y2 + pad_y)
+        if rx2 - rx1 < 12 or ry2 - ry1 < 12:
+            return False
         mask = mask_fn(src_gray.crop((rx1, ry1, rx2, ry2)), rx1, ry1, rx2, ry2)
         if mask is None:
             return False
@@ -876,7 +915,7 @@ def composite_verified_source_regions(
         else:
             rejected_candidates.append(base_label)
 
-    # Rescue unmatched seeds that touch canvas borders (open bubbles) or sit on unframed white bg.
+    # Rescue unmatched seeds that touch page OR internal panel borders (open bubbles).
     for s_idx in unmatched_seeds:
         if not seed_boxes or s_idx >= len(seed_boxes):
             continue
@@ -888,6 +927,28 @@ def composite_verified_source_regions(
         near_top = bx[1] <= 0.045
         near_right = bx[2] >= 0.955
         near_bottom = bx[3] >= 0.955
+        bound_l, bound_t, bound_r, bound_b = 0, 0, img_w, img_h
+
+        # Also check proximity to any owning internal panel frame border!
+        if panel_norm and not (near_left or near_top or near_right or near_bottom):
+            bcx = (bx[0] + bx[2]) * 0.5
+            bcy = (bx[1] + bx[3]) * 0.5
+            for pb in panel_norm:
+                if pb[0] - 0.02 <= bcx <= pb[2] + 0.02 and pb[1] - 0.02 <= bcy <= pb[3] + 0.02:
+                    if abs(bx[0] - pb[0]) <= 0.028:
+                        near_left = True
+                        bound_l = max(0, int(pb[0] * img_w))
+                    if abs(bx[1] - pb[1]) <= 0.028:
+                        near_top = True
+                        bound_t = max(0, int(pb[1] * img_h))
+                    if abs(bx[2] - pb[2]) <= 0.028:
+                        near_right = True
+                        bound_r = min(img_w, int(pb[2] * img_w))
+                    if abs(bx[3] - pb[3]) <= 0.028:
+                        near_bottom = True
+                        bound_b = min(img_h, int(pb[3] * img_h))
+                    break
+
         ok = False
         if near_left or near_top or near_right or near_bottom:
             ok = _paste_roi(
@@ -900,6 +961,7 @@ def composite_verified_source_regions(
                     touches_bottom=near_bottom,
                 ),
                 clamp_edges=(near_left, near_top, near_right, near_bottom),
+                crop_bounds=(bound_l, bound_t, bound_r, bound_b),
             )
         if not ok:
             box_area = (bx[2] - bx[0]) * (bx[3] - bx[1])
@@ -935,12 +997,17 @@ def composite_verified_source_regions(
     base_rgba.convert("RGB").save(tmp, format="PNG")
     os.replace(tmp, output_path)
 
+    expected_explicit = len(seed_boxes or []) if seeds_are_explicit else 0
+    is_complete = (
+        len(unresolved_ids) == 0
+        and (expected_explicit == 0 or len(preserved_ids) > 0)
+    )
     return TextComposeResult(
         output_path=str(output_path),
         preserved_ids=preserved_ids,
         unresolved_ids=unresolved_ids,
         rejected_candidates=rejected_candidates,
-        complete=(len(unresolved_ids) == 0),
+        complete=is_complete,
     )
 
 
@@ -1010,6 +1077,7 @@ def compose_page_text(
                 seed_boxes=eff_seeds,
                 seed_ids=eff_ids,
                 seeds_are_explicit=bool(preserve_bubbles),
+                panel_bboxes=panel_bboxes,
             )
             # Recover ONLY unresolved regions that carry real BubbleItem text (mixed-success safety!).
             recover_bubbles = list(typeset_bubbles)
