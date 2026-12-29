@@ -994,6 +994,8 @@ class MangaPipeline:
         max_wait_seconds: float = 300.0,
     ) -> None:
         """Cooperatively wait when local-inference (:30500) reports an active external GPU lease."""
+        if os.environ.get("MANGA_REMAKE_SKIP_GPU_LEASE") == "1":
+            return
         base_url = (self.config.llm_base_url or "").strip()
         if base_url and ":30500" not in base_url:
             return
@@ -2789,14 +2791,7 @@ class MangaPipeline:
                                 seed=seed + p_i,
                                 audit_status="pending",
                             )
-                            # Save candidate anchors ONLY (never auto-promote unaudited renders into verified_*_anchors!).
-                            if page.page_role not in NON_STORY_ROLES and global_scene_key:
-                                if global_scene_key not in self.manifest.scene_anchors:
-                                    s_slug = re.sub(r"[^\w]+", "_", global_scene_key).strip("_")
-                                    s_file = anchors_dir / f"scene_{s_slug}.png"
-                                    s_file.write_bytes(p_bytes)
-                                    self.manifest.scene_anchors[global_scene_key] = str(s_file)
-                                    self.manifest.scene_anchor_actors[global_scene_key] = list(cur_actor_ids)
+                            # Save candidate character portrait anchors ONLY (never full-panel scene anchors!).
                             if (
                                 page.page_role not in NON_STORY_ROLES
                                 and panel_char_key

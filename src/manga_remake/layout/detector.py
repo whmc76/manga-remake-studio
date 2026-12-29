@@ -158,20 +158,61 @@ def _xy_cut_v3(
 
     # --- Path 2: Frame-topology soft dividers (requires crisp long black panel borders!) ---
     # Never triggers on unbordered white gutters with limb bridges (limbs lack >= 44% straight dark runs),
-    # and never overrides a bridged white gutter detected by Path 1.
+    # never overrides a bridged white gutter detected by Path 1, and checks the strictly interior
+    # white band [d0+2, d1-2] so wide bridges (e.g. 12px/35px) that dip Path 1 below 96% white are caught
+    # WITHOUT tripping on JPEG-antialiased border edges right next to d0/d1.
     def _filter_h_divs(cands: list[tuple[int, int, float]]) -> list[tuple[int, int, float]]:
-        return [
-            (d0, d1, sc)
-            for d0, d1, sc in cands
-            if not any(d1 >= b0 - 14 and d0 <= b1 + 14 for b0, b1 in bridged_h_bands)
-        ]
+        out: list[tuple[int, int, float]] = []
+        for d0, d1, sc in cands:
+            if any(d1 >= b0 - 14 and d0 <= b1 + 14 for b0, b1 in bridged_h_bands):
+                continue
+            if d1 - d0 >= 6:
+                iy1, iy2 = d0 + 2, d1 - 2
+                tot = bright = 0
+                for yy in range(iy1, iy2):
+                    row = orig_bytes[yy * img_w + bx1 : yy * img_w + bx2]
+                    tot += len(row)
+                    bright += sum(1 for v in row if v >= 225)
+                if tot > 0 and (bright / tot) >= 0.75:
+                    if has_foreground_bridge_horizontal(orig_bytes, overlay_mask, img_w, img_h, bx1, bx2, iy1, iy2):
+                        issues.append(
+                            BoundaryIssue(
+                                axis="horizontal",
+                                position_px=d0,
+                                reason="foreground_bridge",
+                                detail="non-overlay foreground crosses bordered horizontal gutter",
+                            )
+                        )
+                        continue
+            out.append((d0, d1, sc))
+        return out
 
     def _filter_v_divs(cands: list[tuple[int, int, float]]) -> list[tuple[int, int, float]]:
-        return [
-            (d0, d1, sc)
-            for d0, d1, sc in cands
-            if not any(d1 >= b0 - 14 and d0 <= b1 + 14 for b0, b1 in bridged_v_bands)
-        ]
+        out: list[tuple[int, int, float]] = []
+        for d0, d1, sc in cands:
+            if any(d1 >= b0 - 14 and d0 <= b1 + 14 for b0, b1 in bridged_v_bands):
+                continue
+            if d1 - d0 >= 6:
+                ix1, ix2 = d0 + 2, d1 - 2
+                tot = bright = 0
+                for yy in range(by1, by2):
+                    for xx in range(ix1, ix2):
+                        tot += 1
+                        if orig_bytes[yy * img_w + xx] >= 225:
+                            bright += 1
+                if tot > 0 and (bright / tot) >= 0.75:
+                    if has_foreground_bridge_vertical(orig_bytes, overlay_mask, img_w, img_h, by1, by2, ix1, ix2):
+                        issues.append(
+                            BoundaryIssue(
+                                axis="vertical",
+                                position_px=d0,
+                                reason="foreground_bridge",
+                                detail="non-overlay foreground crosses bordered vertical gutter",
+                            )
+                        )
+                        continue
+            out.append((d0, d1, sc))
+        return out
 
     h_divs = _filter_h_divs(find_frame_dividers_horizontal(orig_bytes, img_w, tx1, ty1, tx2, ty2))
     v_divs = _filter_v_divs(find_frame_dividers_vertical(orig_bytes, img_w, tx1, ty1, tx2, ty2))
@@ -332,6 +373,19 @@ def _build_render_groups(
         groups[keep_idx] = merged
         groups.pop(drop_idx)
         changed = True
+
+    if len(groups) == 1:
+        g0 = groups[0]
+        return [
+            RenderGroup(
+                group_index=1,
+                region_id=g0["region_id"] or compute_region_id([0.0, 0.0, 1.0, 1.0], source_sha256),
+                panel_indices=g0["panel_indices"],
+                bbox=[0, 0, orig_w, orig_h],
+                norm_bbox=[0.0, 0.0, 1.0, 1.0],
+                reason=g0["reason"] if g0["reason"] != "independent" else "full_page",
+            )
+        ]
 
     band_h = max(1, orig_h // 14)
     groups.sort(key=lambda g: (g["bbox"][1] // band_h, -g["bbox"][0]))
