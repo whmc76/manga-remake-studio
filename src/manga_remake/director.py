@@ -565,27 +565,19 @@ def is_scene_anchor_compatible(
 
 
 _SFX_ERASURE_DIRECTIVE = (
-    "OVERLAY REMOVAL: Remove floating speech bubbles, thought bubbles, narration boxes, "
-    "hand-drawn sound-effect calligraphy, and page numbers from <image1> — restore the underlying "
-    "artwork cleanly without inventing extra objects or surface markings. Preserve real in-world "
-    "props, signs, screen interfaces, and garment patterns."
+    "Remove floating speech bubbles and SFX cleanly while preserving real props, signs, and screen UI."
 )
 
-
 _PHOTOREALISM_LOCK_DIRECTIVE = (
-    "STYLE FIDELITY: Render as authentic live-action 35mm cinema photography matching the requested "
-    "live-action style, replacing 2D ink linework and screentones with realistic materials, anatomy, "
-    "and photographic lighting."
+    "Render as authentic 35mm live-action photography with natural skin, fabric, and lighting."
 )
 
 _ANATOMY_INTEGRITY_DIRECTIVE = (
-    "ANATOMY INTEGRITY: Keep subjects, limbs, hands, and proportions complete, naturally connected, "
-    "and faithful to <image1>."
+    "Keep exact pose, framing, anatomy, and proportions from <image1>."
 )
 
 _EXPOSURE_LOCK_DIRECTIVE = (
-    "EXPOSURE INTENT: Preserve the source scene's lighting mood and readable balanced exposure; "
-    "do not introduce unmotivated darkness or flat washed-out shading."
+    "Preserve the source scene's lighting mood and readable exposure."
 )
 
 _NIGHT_OR_DARK_RE = re.compile(
@@ -778,12 +770,15 @@ def decide_repair_action(
             return "gpu_repair_panel"
         return "needs_review"
 
+    # LAYOUT_ERROR / LAYOUT_DRIFT must NEVER blindly reroll bad geometry!
+    if "LAYOUT_ERROR" in codes or "LAYOUT_DRIFT" in codes or "layout" in origins:
+        return "needs_review"
+
     gen_codes = {
         "POSE_OR_PROP_LOSS",
         "STYLE_DRIFT_CARTOON",
         "ANATOMY_DEFECT",
         "EXPOSURE_DARK",
-        "LAYOUT_ERROR",
     }
     if "render" in origins or (codes & gen_codes):
         return "gpu_repair_panel" if split_mode else "gpu_reroll_candidates"

@@ -268,6 +268,12 @@ def create_app(initial_config: AppConfig | None = None) -> FastAPI:
         live_ver_status, live_ver_reasons = evaluate_page_verification(p, m, lang=lang)
         pd["verification_status"] = live_ver_status
         pd["verification_reasons"] = live_ver_reasons
+        lay_obj = getattr(p, "approved_layout", None) or getattr(p, "layout", None)
+        pd["approved_panel_count"] = len(lay_obj.render_groups) if (lay_obj and getattr(lay_obj, "render_groups", None)) else 0
+        pd["rendered_panel_count"] = len(getattr(p, "panel_artifacts", None) or {})
+        tc_obj = getattr(p, "last_text_compose", None)
+        pd["text_complete"] = bool(tc_obj.complete) if tc_obj is not None else None
+        pd["text_preserved_count"] = len(tc_obj.preserved_ids) if tc_obj is not None else 0
         pd["verified_output_sha256"] = getattr(p, "verified_output_sha256", "")
         pd["gate_blocked"] = bool(getattr(p, "gate_blocked", False))
         pd["gate_issues"] = list(getattr(p, "gate_issues", None) or [])

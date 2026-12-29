@@ -83,10 +83,7 @@ BUILTIN_STYLES: list[StylePreset] = [
         ),
         negative_prompt=(
             "anime, manga, cartoon, 2D illustration, cel shading, ink outlines, screentone, "
-            "comic hatching, plastic skin, doll face, 3D CGI render, deformed anatomy, blurry, "
-            "severed limbs, floating body parts, detached feet or hands, amputated, dismembered, "
-            "fused limbs, extra limbs, missing limbs, pitch dark room, lights off, underexposed, "
-            "heavy black vignette"
+            "speech bubble, text, sfx, deformed anatomy, extra limbs, blurry"
         ),
         casting_hint=(
             "Natural East Asian live-action actors matching each character's exact drawn age, body silhouette, "

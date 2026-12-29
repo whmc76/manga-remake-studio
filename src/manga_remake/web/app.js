@@ -660,11 +660,17 @@ function renderDirectorReadiness() {
   if (pg) {
     const hasPlan = Boolean(pg.edit_prompt && pg.edit_prompt.trim());
     const hasOut = Boolean(pg.output_url || pg.clean_output_url);
-    const panelsCount = (pg.panel_breakdown || []).length;
-    const planText = hasPlan
-      ? `导演方案已就绪${panelsCount ? `（${panelsCount} 格）` : ""}`
-      : "尚未规划分镜";
-    const outText = hasOut ? "已出图" : "待出图";
+    const panelsPlanned = (pg.panel_breakdown || []).length;
+    const panelsApproved = Number(pg.approved_panel_count || 0);
+    const panelsRendered = Number(pg.rendered_panel_count || 0);
+    const panelStat = panelsApproved >= 2 || panelsRendered > 0
+      ? `分格 ${panelsRendered}/${panelsApproved || panelsPlanned}`
+      : (panelsPlanned ? `计划 ${panelsPlanned} 格（整页）` : "单格/整页");
+    const textStat = pg.text_complete === false ? " · 文字待补" : (pg.text_preserved_count > 0 ? ` · 文字 ${pg.text_preserved_count}` : "");
+    const verMap = { verified: "已验收", failed: "审片未过", needs_review: "待复核", unverified: "未签章" };
+    const verStat = verMap[pg.verification_status] || "未签章";
+    const planText = hasPlan ? `方案就绪（${panelStat}）` : "尚未规划分镜";
+    const outText = hasOut ? `已出图 · ${verStat}${textStat}` : "待出图";
     const candCount = (pg.candidates || []).length;
     const candText = candCount > 0 ? ` · 抽卡 ${candCount} 张` : "";
     pageLine = `当前页 ${pg.filename}：${planText} · ${outText}${candText}`;

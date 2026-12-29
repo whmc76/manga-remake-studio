@@ -1325,10 +1325,9 @@ class MangaPipeline:
                     )
                     _commit_notes(notes, map_dir)
 
-            # Stage C: Selective Deep Scan ONLY for unscanned pages, official color pages,
-            # and structural pages (cover / frontispiece / chapter_title).
-            # Avoid re-scanning already-scanned monochrome story pages merely because a VLM
-            # added broad review_flags (keeps 128+ page runs fast; flags stay preserved for Reduce/Plan).
+            # Stage C (v4): Selective Deep Scan for unscanned pages, color pages, structural pages,
+            # AND any monochrome story page flagged with gender/identity/chapter/cast risks!
+            _HIGH_RISK_FLAGS = {"gender", "identity", "chapter_boundary", "cast_conflict"}
             deep_todo = [
                 i
                 for i in targets
@@ -1336,8 +1335,15 @@ class MangaPipeline:
                     i not in notes_by_idx
                     or (i in color_set and notes_by_idx[i].scan_level != "deep")
                     or (
-                        notes_by_idx[i].page_role in ("cover", "frontispiece", "chapter_title")
+                        notes_by_idx[i].page_role in ("cover", "frontispiece", "chapter_title", "afterword", "colophon", "credits")
                         and notes_by_idx[i].scan_level != "deep"
+                    )
+                    or (
+                        notes_by_idx[i].scan_level != "deep"
+                        and any(
+                            any(rf in str(fl).lower() for rf in _HIGH_RISK_FLAGS)
+                            for fl in (notes_by_idx[i].review_flags or [])
+                        )
                     )
                 )
             ]
@@ -2229,11 +2235,11 @@ class MangaPipeline:
 
             skip_translation, detected_src = self._is_same_language_for_page(page, lang)
 
-            if skip_translation and not force:
-                if has_bubbles:
-                    for b in page.bubbles:
-                        if b.source_text.strip():
-                            b.translations[lang] = b.source_text.strip()
+            # v4: Same-language skips TRANSLATION ONLY — never skip text-region detection when bubbles are empty!
+            if skip_translation and has_bubbles and not force:
+                for b in page.bubbles:
+                    if b.source_text.strip():
+                        b.translations[lang] = b.source_text.strip()
                 page.elapsed_translate_s = 0.0
                 self.manifest.save()
                 if (
@@ -2248,7 +2254,7 @@ class MangaPipeline:
                     index=idx,
                     current=pos,
                     total=len(indices),
-                    message=f"检测到同语言（{detected_src} -> {lang}），跳过翻译与 OCR（0 次 LLM 调用），直接无损保留原气泡：{page.filename}",
+                    message=f"检测到同语言（{detected_src} -> {lang}），跳过翻译，复用已有结构化气泡：{page.filename}",
                 )
                 continue
 
@@ -3213,6 +3219,35 @@ class MangaPipeline:
             )
             if any(page.panel_audits.get(e_idx) is not None and page.panel_audits[e_idx].verdict == "fail" for e_idx in expected_ids):
                 any_failed = True
+
+            # v4: Mandatory FINAL-PAGE composite audit after individual panel audits pass!
+            # Catches white-face paste-overs, border seams, missing bubbles, and text overlaps
+            # that per-panel clean-crop audits cannot see.
+            if all_expected_ok:
+                active_final_str = page.active_output_for(lang, text_mode)
+                if active_final_str and Path(active_final_str).exists() and src_path.exists():
+                    comp_bytes = Path(active_final_str).read_bytes()
+                    reviewed_layer = "composite"
+                    reviewed_sha = sha256_bytes(comp_bytes)
+                    await self._wait_for_external_gpu_lease(cancel_event=cancel_event)
+                    comp_audit = await self.vlm.critique_panel(
+                        source_crop=src_path.read_bytes(),
+                        rendered_crop=comp_bytes,
+                        expected_facts={
+                            "scene_id": page.scene_id,
+                            "scene_summary": f"Assembled final composite page: check for white manga-face paste-overs, panel seam errors, and missing speech/SMS bubbles. {page.scene_summary}",
+                            "characters_present": list(page.characters_present),
+                        },
+                        panel_index=0,
+                        style_id=style_obj.id,
+                        style_directive=style_obj.style_directive,
+                    )
+                    page.page_audit = comp_audit
+                    audits.append(comp_audit)
+                    if comp_audit.verdict != "pass":
+                        all_expected_ok = False
+                        if comp_audit.verdict == "fail":
+                            any_failed = True
         else:
             # Full-page QA path: audit the actual ACTIVE output layer when available so
             # reviewed bytes match the signed artifact (never silently reviewing clean while signing final!).
