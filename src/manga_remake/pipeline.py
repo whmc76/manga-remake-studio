@@ -2802,6 +2802,8 @@ class MangaPipeline:
                                 and _is_portrait_anchor_candidate(p_meta)
                             ):
                                 c_slug = re.sub(r"[^\w]+", "_", panel_char_key).strip("_")
+                                anchors_dir = Path(self.manifest.output_dir) / "anchors"
+                                anchors_dir.mkdir(parents=True, exist_ok=True)
                                 c_file = anchors_dir / f"char_{c_slug}.png"
                                 c_file.write_bytes(p_bytes)
                                 self.manifest.character_anchors[panel_char_key] = str(c_file)
