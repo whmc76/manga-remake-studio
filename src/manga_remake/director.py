@@ -316,11 +316,28 @@ def validate_director_plan(
             )
         )
 
-    # Layout 1:1 validation applies when multi-panel layout is active.
+    # Layout 1:1 AND geometry-drift validation applies whenever multi-panel layout or stored plan_layout_hash is active.
+    from .artifacts import compute_layout_hash
+
+    plan_lh = str(getattr(page, "plan_layout_hash", "") or "")
+    if plan_lh and layout:
+        cur_lh = compute_layout_hash(layout)
+        if cur_lh != plan_lh:
+            issues.append(
+                GateIssue(
+                    page_index=page_idx,
+                    code="LAYOUT_DRIFT",
+                    expected=f"layout_hash={plan_lh}",
+                    actual=f"layout_hash={cur_lh}",
+                    repair="plan_page",
+                )
+            )
+            return GateReport(passed=False, issues=issues)
+
     if len(layout) >= 2:
         expected_indices = [int(getattr(dp, "panel_index", i + 1)) for i, dp in enumerate(layout)]
         actual_indices = [int(p.panel_index) for p in panels]
-        if len(panels) != len(layout) or actual_indices != expected_indices:
+        if len(panels) != len(layout) or sorted(actual_indices) != sorted(expected_indices):
             issues.append(
                 GateIssue(
                     page_index=page_idx,
@@ -331,6 +348,24 @@ def validate_director_plan(
                 )
             )
             return GateReport(passed=False, issues=issues)
+        # Also verify geometry region_id matches if both carry region_id!
+        dp_by_idx = {int(getattr(dp, "panel_index", i + 1)): dp for i, dp in enumerate(layout)}
+        for pm in panels:
+            dp = dp_by_idx.get(int(pm.panel_index))
+            dp_rid = str(getattr(dp, "region_id", "") or "") if dp is not None else ""
+            pm_rid = str(getattr(pm, "region_id", "") or "")
+            if dp_rid and pm_rid and dp_rid != pm_rid:
+                issues.append(
+                    GateIssue(
+                        page_index=page_idx,
+                        panel_index=int(pm.panel_index),
+                        code="LAYOUT_DRIFT",
+                        expected=f"region_id={dp_rid}",
+                        actual=f"region_id={pm_rid}",
+                        repair="plan_page",
+                    )
+                )
+                return GateReport(passed=False, issues=issues)
 
     # Semantic validation for every declared panel (both multi-panel and full-page story plans).
     for p_meta in panels:
@@ -530,27 +565,19 @@ def is_scene_anchor_compatible(
 
 
 _SFX_ERASURE_DIRECTIVE = (
-    "OVERLAY REMOVAL: Remove floating speech bubbles, thought bubbles, narration boxes, "
-    "hand-drawn sound-effect calligraphy, and page numbers from <image1> — restore the underlying "
-    "artwork cleanly without inventing extra objects or surface markings. Preserve real in-world "
-    "props, signs, screen interfaces, and garment patterns."
+    "Remove floating speech bubbles and SFX cleanly while preserving real props, signs, and screen UI."
 )
 
-
 _PHOTOREALISM_LOCK_DIRECTIVE = (
-    "STYLE FIDELITY: Render as authentic live-action 35mm cinema photography matching the requested "
-    "live-action style, replacing 2D ink linework and screentones with realistic materials, anatomy, "
-    "and photographic lighting."
+    "Render as authentic 35mm live-action photography with natural skin, fabric, and lighting."
 )
 
 _ANATOMY_INTEGRITY_DIRECTIVE = (
-    "ANATOMY INTEGRITY: Keep subjects, limbs, hands, and proportions complete, naturally connected, "
-    "and faithful to <image1>."
+    "Keep exact pose, framing, anatomy, and proportions from <image1>."
 )
 
 _EXPOSURE_LOCK_DIRECTIVE = (
-    "EXPOSURE INTENT: Preserve the source scene's lighting mood and readable balanced exposure; "
-    "do not introduce unmotivated darkness or flat washed-out shading."
+    "Preserve the source scene's lighting mood and readable exposure."
 )
 
 _NIGHT_OR_DARK_RE = re.compile(
@@ -743,12 +770,15 @@ def decide_repair_action(
             return "gpu_repair_panel"
         return "needs_review"
 
+    # LAYOUT_ERROR / LAYOUT_DRIFT must NEVER blindly reroll bad geometry!
+    if "LAYOUT_ERROR" in codes or "LAYOUT_DRIFT" in codes or "layout" in origins:
+        return "needs_review"
+
     gen_codes = {
         "POSE_OR_PROP_LOSS",
         "STYLE_DRIFT_CARTOON",
         "ANATOMY_DEFECT",
         "EXPOSURE_DARK",
-        "LAYOUT_ERROR",
     }
     if "render" in origins or (codes & gen_codes):
         return "gpu_repair_panel" if split_mode else "gpu_reroll_candidates"

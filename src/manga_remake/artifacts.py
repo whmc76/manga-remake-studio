@@ -43,25 +43,50 @@ def make_anchor_key(chapter_id: str, entity_id: str) -> str:
     return f"{ch}:{ent}"
 
 
-def compute_layout_hash(layout: list[Any] | None) -> str:
-    if not layout:
+def compute_region_id(norm_bbox: list[float], source_sha256: str = "") -> str:
+    """Geometry-anchored region ID independent of reading-order sorting (prevents P3/P4 drift)."""
+    rounded = [round(float(v), 3) for v in (norm_bbox or [])[:4]]
+    payload = {"src": (source_sha256 or "")[:16], "bbox": rounded}
+    return "r_" + canonical_json_hash(payload, length=10)
+
+
+def content_upload_name(prefix: str, data_or_path: bytes | Path, suffix: str = ".png") -> str:
+    """Content-addressed upload filename preventing silent overwrites in ComfyUI input/."""
+    digest = sha256_bytes(data_or_path) if isinstance(data_or_path, (bytes, bytearray)) else sha256_file(data_or_path)
+    safe_prefix = re.sub(r"[^\w\-]+", "_", prefix).strip("_") or "img"
+    ext = suffix if suffix.startswith(".") else f".{suffix}"
+    return f"{safe_prefix}_{digest[:16]}{ext}"
+
+
+def compute_layout_hash(layout: Any) -> str:
+    if layout is None:
+        return "full_page"
+    items_src = (
+        getattr(layout, "render_groups", None)
+        if hasattr(layout, "render_groups")
+        else layout
+    )
+    if not items_src:
         return "full_page"
     items: list[dict[str, Any]] = []
-    for dp in layout:
+    for dp in items_src:
         if isinstance(dp, dict):
-            items.append(
-                {
-                    "panel_index": int(dp.get("panel_index", 0)),
-                    "bbox": [int(x) for x in (dp.get("bbox") or [])],
-                }
-            )
+            entry: dict[str, Any] = {
+                "panel_index": int(dp.get("panel_index", dp.get("group_index", 0))),
+                "bbox": [int(x) for x in (dp.get("bbox") or [])],
+            }
+            if dp.get("region_id"):
+                entry["region_id"] = str(dp["region_id"])
+            items.append(entry)
         else:
-            items.append(
-                {
-                    "panel_index": int(getattr(dp, "panel_index", 0)),
-                    "bbox": [int(x) for x in (getattr(dp, "bbox", None) or [])],
-                }
-            )
+            entry = {
+                "panel_index": int(getattr(dp, "panel_index", getattr(dp, "group_index", 0))),
+                "bbox": [int(x) for x in (getattr(dp, "bbox", None) or [])],
+            }
+            rid = str(getattr(dp, "region_id", "") or "")
+            if rid:
+                entry["region_id"] = rid
+            items.append(entry)
     return canonical_json_hash(items, length=24)
 
 
@@ -252,6 +277,19 @@ def evaluate_page_verification(
     if not stamp.plan_hash or stamp.plan_hash != cur_plan_hash:
         return "unverified", ["plan_hash changed since verification"]
 
+    # Check BookMemory dependency hash when stamped.
+    bm = getattr(manifest, "book_memory", None)
+    if bm is not None and stamp.memory_dependency_hash:
+        cur_mem_hash = compute_memory_dependency_hash(bm, str(getattr(page, "chapter_id", "") or ""))
+        if cur_mem_hash != stamp.memory_dependency_hash:
+            return "unverified", ["memory_dependency_hash changed since verification"]
+
+    # Check layout hash when caller supplies current layout and stamp recorded one.
+    if layout is not None and stamp.layout_hash:
+        cur_layout_hash = compute_layout_hash(layout)
+        if cur_layout_hash != stamp.layout_hash:
+            return "unverified", ["layout_hash changed since verification"]
+
     # Check panel-level coverage when multi-panel layout / artifacts exist.
     panel_artifacts: dict[int, Any] = dict(getattr(page, "panel_artifacts", None) or {})
     panel_audits: dict[int, Any] = dict(getattr(page, "panel_audits", None) or {})
@@ -372,7 +410,10 @@ class ProjectWriteLock:
                         f"Project already locked by current process (pid={holder_pid}, owner={self.owner})."
                     )
                 age = time.time() - holder_ts
-                if not _pid_alive(holder_pid) or age > self.stale_seconds:
+                # NEVER reclaim a lock held by a live PID solely because it ran past stale_seconds!
+                unreadable_stale = holder_pid <= 0 and age > self.stale_seconds
+                dead_holder = holder_pid > 0 and not _pid_alive(holder_pid)
+                if dead_holder or unreadable_stale:
                     try:
                         self.lock_path.unlink()
                     except OSError:

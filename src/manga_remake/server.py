@@ -268,6 +268,12 @@ def create_app(initial_config: AppConfig | None = None) -> FastAPI:
         live_ver_status, live_ver_reasons = evaluate_page_verification(p, m, lang=lang)
         pd["verification_status"] = live_ver_status
         pd["verification_reasons"] = live_ver_reasons
+        lay_obj = getattr(p, "approved_layout", None) or getattr(p, "layout", None)
+        pd["approved_panel_count"] = len(lay_obj.render_groups) if (lay_obj and getattr(lay_obj, "render_groups", None)) else 0
+        pd["rendered_panel_count"] = len(getattr(p, "panel_artifacts", None) or {})
+        tc_obj = getattr(p, "last_text_compose", None)
+        pd["text_complete"] = bool(tc_obj.complete) if tc_obj is not None else None
+        pd["text_preserved_count"] = len(tc_obj.preserved_ids) if tc_obj is not None else 0
         pd["verified_output_sha256"] = getattr(p, "verified_output_sha256", "")
         pd["gate_blocked"] = bool(getattr(p, "gate_blocked", False))
         pd["gate_issues"] = list(getattr(p, "gate_issues", None) or [])
@@ -719,9 +725,10 @@ def create_app(initial_config: AppConfig | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Page index out of range.")
         page = m.pages[index]
         if layer == "source":
-            from .panels import crop_panel, detect_manga_panels
+            from .panels import crop_panel
 
-            layout = detect_manga_panels(Path(page.source_path))
+            pipe_lay = MangaPipeline(state.config, m, emit=state.emit)
+            layout = pipe_lay.get_page_layout(index).as_detected_panels()
             dp = next((d for d in layout if d.panel_index == panel_index), None)
             if dp is None:
                 raise HTTPException(status_code=404, detail="Panel not found.")
