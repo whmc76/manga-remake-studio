@@ -82,6 +82,19 @@ class RepairPanelsRequest(BaseModel):
     panel_indices: list[int] = Field(default_factory=list)
 
 
+class PageLockRequest(BaseModel):
+    locked: bool
+
+
+class CandidatesJobRequest(BaseModel):
+    page_index: int
+    count: int = Field(default=4, ge=1, le=8)
+
+
+class SelectCandidateRequest(BaseModel):
+    lock: bool = False
+
+
 class JobRequest(BaseModel):
     page_indices: list[int] = Field(default_factory=list)
     context_indices: list[int] = Field(default_factory=list)
@@ -132,6 +145,7 @@ class AppState:
             "stage",
             "page_update",
             "page_skipped",
+            "candidate_update",
             "memory_ready",
             "harness_turn",
             "harness_tool_call",
@@ -224,6 +238,18 @@ def create_app(initial_config: AppConfig | None = None) -> FastAPI:
             pd["output_url"] = ""
         pd["available_langs"] = [
             k for k, v in p.final_outputs.items() if v and Path(v).exists()
+        ]
+        pd["candidates"] = [
+            {
+                "index": c.index,
+                "seed": c.seed,
+                "elapsed_s": c.elapsed_s,
+                "has_clean": bool(c.clean_path and Path(c.clean_path).exists()),
+                "has_final": bool(c.final_path and Path(c.final_path).exists()),
+                "url": f"/api/images/candidate/{idx}/{c.index}?layer=final&t={ts}",
+                "clean_url": f"/api/images/candidate/{idx}/{c.index}?layer=clean&t={ts}",
+            }
+            for c in (getattr(p, "candidates", None) or [])
         ]
         return pd
 
@@ -601,6 +627,67 @@ def create_app(initial_config: AppConfig | None = None) -> FastAPI:
                 cancel_event=cancel,
             ),
         )
+
+    @app.post("/api/project/pages/{index}/lock")
+    async def api_page_lock(index: int, req: PageLockRequest) -> dict[str, Any]:
+        m = _require_manifest()
+        if not (0 <= index < len(m.pages)):
+            raise HTTPException(status_code=404, detail="Page index out of range.")
+        pipe = MangaPipeline(state.config, m, emit=state.emit)
+        page = pipe.set_page_locked(index, req.locked)
+        return {"page": _serialize_page(page, m)}
+
+    @app.post("/api/jobs/candidates")
+    async def api_job_candidates(req: CandidatesJobRequest) -> dict[str, Any]:
+        m = _require_manifest()
+        if not (0 <= req.page_index < len(m.pages)):
+            raise HTTPException(status_code=404, detail="Page index out of range.")
+        if m.pages[req.page_index].locked:
+            raise HTTPException(status_code=409, detail="当前页面已锁定，请先解锁再抽卡。")
+        pipe = MangaPipeline(state.config, m, emit=state.emit)
+        return await _run_job(
+            "candidates",
+            lambda cancel: pipe.render_page_candidates(
+                page_index=req.page_index,
+                count=req.count,
+                cancel_event=cancel,
+            ),
+        )
+
+    @app.post("/api/project/pages/{index}/candidates/{cand_idx}/select")
+    async def api_select_candidate(
+        index: int,
+        cand_idx: int,
+        req: SelectCandidateRequest | None = None,
+    ) -> dict[str, Any]:
+        m = _require_manifest()
+        if not (0 <= index < len(m.pages)):
+            raise HTTPException(status_code=404, detail="Page index out of range.")
+        pipe = MangaPipeline(state.config, m, emit=state.emit)
+        lock_after = bool(req.lock) if req is not None else False
+        try:
+            page = pipe.select_page_candidate(index, cand_idx, lock_after=lock_after)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"page": _serialize_page(page, m)}
+
+    @app.get("/api/images/candidate/{index}/{cand_idx}")
+    async def api_candidate_image(
+        index: int,
+        cand_idx: int,
+        layer: str = Query(default="final"),
+    ) -> FileResponse:
+        m = _require_manifest()
+        if not (0 <= index < len(m.pages)):
+            raise HTTPException(status_code=404, detail="Page index out of range.")
+        page = m.pages[index]
+        cand = next((c for c in page.candidates if c.index == cand_idx), None)
+        if cand is None:
+            raise HTTPException(status_code=404, detail="Candidate not found.")
+        chosen = cand.clean_path if layer == "clean" else (cand.final_path or cand.clean_path)
+        if not chosen or not Path(chosen).exists():
+            raise HTTPException(status_code=404, detail="Candidate image missing on disk.")
+        return FileResponse(Path(chosen), media_type="image/png")
 
     @app.post("/api/jobs/plan-book")
     async def api_job_plan_book(req: JobRequest) -> dict[str, Any]:

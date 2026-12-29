@@ -717,7 +717,7 @@ def sanitize_negative_prompt(
     seen: set[str] = set()
     kept: list[str] = []
     for raw_tok in negative_prompt.split(","):
-        tok = raw_tok.strip()
+        tok = re.sub(r"^(?:no|without)\s+", "", raw_tok.strip(), flags=re.IGNORECASE).strip()
         if not tok:
             continue
         low = tok.lower()

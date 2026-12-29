@@ -1595,3 +1595,124 @@ async def test_render_full_page_never_injects_other_page_as_image2(tmp_path: Pat
 
     assert captured_refs == [None]
     assert "<image2>" not in captured_prompts[0]
+
+
+def test_sanitize_negative_strips_double_negatives_and_photorealism_lock() -> None:
+    from manga_remake.memory import sanitize_negative_prompt
+
+    neg = sanitize_negative_prompt("no cartoon or ink line art, without speech bubbles, blurry", [])
+    assert neg == "cartoon or ink line art, speech bubbles, blurry"
+
+    pr_prompt = compile_panel_prompt(
+        "Convert <image1> 1:1.",
+        style_id="cinematic_live_action",
+    )
+    assert "PHOTOREALISM LOCK:" in pr_prompt
+    assert "ANATOMY INTEGRITY LOCK:" in pr_prompt
+    assert "EXPOSURE LOCK:" in pr_prompt
+
+    anime_prompt = compile_panel_prompt(
+        "Convert <image1> 1:1.",
+        style_id="full_color_anime",
+    )
+    assert "PHOTOREALISM LOCK:" not in anime_prompt
+
+
+@pytest.mark.asyncio
+async def test_page_lock_skips_all_stages_even_with_force(tmp_path: Path) -> None:
+    manga = tmp_path / "lock_book"
+    out = tmp_path / "out"
+    manga.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (600, 900), (140, 140, 140)).save(manga / "001.jpg", format="JPEG")
+    manifest = open_or_create_project(manga, out)
+    manifest.pages[0].edit_prompt = "keep me"
+    manifest.pages[0].locked = True
+    manifest.save()
+
+    pipe = MangaPipeline(AppConfig(output_root=str(out)), manifest)
+
+    with (
+        patch.object(pipe.vlm, "plan_page_edit", new_callable=AsyncMock) as mock_plan,
+        patch("manga_remake.pipeline.extract_and_translate_bubbles", new_callable=AsyncMock) as mock_tr,
+        patch.object(pipe.comfy, "probe", return_value={"ok": True, "url": "http://127.0.0.1:8510", "object_info": {}, "has_qwen21_node": True, "has_qwen21_cache": False}),
+        patch.object(pipe.comfy, "execute_workflow", new_callable=AsyncMock) as mock_exec,
+        patch.object(pipe.comfy, "free_vram", return_value=True),
+        patch.object(pipe.vlm, "unload_vram", return_value=True),
+        patch("manga_remake.pipeline.auto_select_models", return_value={}),
+    ):
+        await pipe.analyze_pages([0], force=True)
+        await pipe.translate_pages([0], force=True)
+        await pipe.render_pages([0], force=True)
+
+    assert mock_plan.call_count == 0
+    assert mock_tr.call_count == 0
+    assert mock_exec.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_render_four_candidates_select_and_lock_via_api(tmp_path: Path, monkeypatch) -> None:
+    import io
+    from fastapi.testclient import TestClient
+    from manga_remake import server
+    from manga_remake.styles import TextMode
+
+    manga = tmp_path / "cand_book"
+    out = tmp_path / "out"
+    manga.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (600, 900), (140, 140, 140)).save(manga / "001.jpg", format="JPEG")
+    manifest = open_or_create_project(manga, out)
+    manifest.text_mode = TextMode.CLEAN_TEXTLESS
+    manifest.pages[0].edit_prompt = "Convert <image1> 1:1 into real photo"
+    manifest.save()
+
+    pipe = MangaPipeline(AppConfig(output_root=str(out), panel_by_panel=False), manifest)
+    seeds_seen: list[int] = []
+
+    def fake_build_wf(**kw):
+        seeds_seen.append(int(kw["seed"]))
+        return {"1": {"seed": kw["seed"]}}
+
+    async def fake_exec(_url, wf, **kw):
+        val = 80 + (wf["1"]["seed"] % 150)
+        buf = io.BytesIO()
+        Image.new("RGB", (200, 300), (val, val, val)).save(buf, format="PNG")
+        return buf.getvalue(), {}
+
+    with (
+        patch.object(pipe, "_wait_for_external_gpu_lease", new_callable=AsyncMock),
+        patch.object(pipe.comfy, "probe", return_value={"ok": True, "url": "http://127.0.0.1:8510", "object_info": {}, "has_qwen21_node": True, "has_qwen21_cache": False}),
+        patch.object(pipe.comfy, "upload_image", return_value="up.png"),
+        patch.object(pipe.comfy, "execute_workflow", side_effect=fake_exec),
+        patch.object(pipe.comfy, "free_vram", return_value=True),
+        patch.object(pipe.vlm, "unload_vram", return_value=True),
+        patch("manga_remake.pipeline.auto_select_models", return_value={}),
+        patch("manga_remake.pipeline.build_noctq_workflow", side_effect=fake_build_wf),
+    ):
+        cands = await pipe.render_page_candidates(0, count=4)
+
+    assert len(cands) == 4
+    assert len(set(seeds_seen)) == 4
+    assert all(Path(c.final_path).exists() for c in cands)
+    assert manifest.pages[0].selected_candidate == 0
+
+    pipe.select_page_candidate(0, 2, lock_after=True)
+    assert manifest.pages[0].selected_candidate == 2
+    assert manifest.pages[0].locked is True
+    assert manifest.pages[0].seed == cands[2].seed
+
+    with pytest.raises(ValueError, match="已锁定"):
+        await pipe.render_page_candidates(0, count=2)
+
+    monkeypatch.setattr(server, "save_config", lambda _cfg: None)
+    app = server.create_app(AppConfig(output_root=str(out)))
+    app.state.studio.manifest = manifest
+    client = TestClient(app)
+
+    r_unlock = client.post("/api/project/pages/0/lock", json={"locked": False})
+    assert r_unlock.status_code == 200
+    assert r_unlock.json()["page"]["locked"] is False
+
+    r_sel = client.post("/api/project/pages/0/candidates/1/select", json={"lock": True})
+    assert r_sel.status_code == 200
+    assert r_sel.json()["page"]["selected_candidate"] == 1
+    assert r_sel.json()["page"]["locked"] is True

@@ -327,6 +327,8 @@ function renderProject() {
     "btn-run-agent",
     "btn-retypeset-current",
     "btn-rerender-current",
+    "btn-roll-candidates",
+    "btn-toggle-lock",
     "btn-save-prompt",
     "btn-open-output",
   ]) {
@@ -457,7 +459,7 @@ function renderPageList() {
 
     const name = document.createElement("div");
     name.className = "page-name";
-    name.textContent = `${pg.index + 1}. ${pg.filename}`;
+    name.textContent = `${pg.locked ? "🔒 " : ""}${pg.index + 1}. ${pg.filename}`;
 
     const st = document.createElement("div");
     st.className = "page-state";
@@ -475,6 +477,8 @@ function renderPageList() {
 function updatePageListItem(pg) {
   const el = document.querySelector(`.page-item[data-index="${pg.index}"]`);
   if (!el) return;
+  const nm = el.querySelector(".page-name");
+  if (nm) nm.textContent = `${pg.locked ? "🔒 " : ""}${pg.index + 1}. ${pg.filename}`;
   const st = el.querySelector(".page-state");
   if (st) {
     st.dataset.status = pg.status;
@@ -590,8 +594,91 @@ function selectActivePage(index) {
   $("page-seed").value = pg.seed != null ? String(pg.seed) : "";
 
   $("layer-toggle").hidden = !pg.clean_output_url;
+  const lockBtn = $("btn-toggle-lock");
+  if (lockBtn) {
+    lockBtn.disabled = false;
+    lockBtn.textContent = pg.locked ? "🔓 已锁定" : "🔒 锁定当前页";
+    lockBtn.dataset.locked = pg.locked ? "true" : "false";
+  }
+  const rollBtn = $("btn-roll-candidates");
+  if (rollBtn) rollBtn.disabled = Boolean(pg.locked);
+  renderCandidateStrip(pg);
   renderDirectorReadiness();
   renderStage();
+}
+
+function renderCandidateStrip(pg) {
+  const strip = $("candidate-strip");
+  if (!strip) return;
+  strip.replaceChildren();
+  const cands = pg?.candidates || [];
+  strip.hidden = !cands.length;
+  if (!cands.length) return;
+
+  const title = document.createElement("div");
+  title.className = "candidate-strip-title muted small";
+  title.textContent = `候选图（${cands.length} 张 · 点击即刻切换，点“选用并锁”定稿防覆盖）`;
+  strip.appendChild(title);
+
+  const row = document.createElement("div");
+  row.className = "candidate-row";
+  for (const c of cands) {
+    const card = document.createElement("div");
+    card.className = "candidate-card";
+    if (pg.selected_candidate === c.index) card.dataset.selected = "true";
+
+    const img = document.createElement("img");
+    img.src = state.outputLayer === "clean" && c.clean_url ? c.clean_url : (c.url || c.clean_url);
+    img.alt = `候选 ${c.index + 1}`;
+    img.loading = "lazy";
+    img.addEventListener("click", async () => {
+      try {
+        const res = await api(`/api/project/pages/${pg.index}/candidates/${c.index}/select`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ lock: false }),
+        });
+        state.project.pages[pg.index] = res.page;
+        updatePageListItem(res.page);
+        selectActivePage(pg.index);
+        setMessage(`已切换到候选 #${c.index + 1} (seed=${c.seed})`);
+      } catch (err) {
+        setMessage(`切换候选失败：${err.message}`, "", true);
+      }
+    });
+
+    const meta = document.createElement("div");
+    meta.className = "candidate-meta";
+    const lbl = document.createElement("span");
+    lbl.className = "tabular small";
+    lbl.textContent = `#${c.index + 1} · ${c.seed}`;
+
+    const lockAdopt = document.createElement("button");
+    lockAdopt.type = "button";
+    lockAdopt.className = "btn-secondary candidate-lock-btn";
+    lockAdopt.textContent = "选用并锁";
+    lockAdopt.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      try {
+        const res = await api(`/api/project/pages/${pg.index}/candidates/${c.index}/select`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ lock: true }),
+        });
+        state.project.pages[pg.index] = res.page;
+        updatePageListItem(res.page);
+        selectActivePage(pg.index);
+        setMessage(`已选用候选 #${c.index + 1} 并锁定 ${res.page.filename} 🔒`);
+      } catch (err) {
+        setMessage(`锁定候选失败：${err.message}`, "", true);
+      }
+    });
+
+    meta.append(lbl, lockAdopt);
+    card.append(img, meta);
+    row.appendChild(card);
+  }
+  strip.appendChild(row);
 }
 
 function activeOutputUrl(pg) {
@@ -748,6 +835,25 @@ function connectEvents() {
         appendHarnessLog(evt.message);
         setMessage(evt.message);
       }
+    } else if (evt.type === "candidate_update") {
+      if (evt.message) appendHarnessLog(evt.message);
+      const pg = state.project?.pages[evt.index];
+      if (pg) {
+        const ts = Date.now();
+        pg.candidates = (evt.candidates || []).map((c) => ({
+          ...c,
+          url: `/api/images/candidate/${evt.index}/${c.index}?layer=final&t=${ts}`,
+          clean_url: `/api/images/candidate/${evt.index}/${c.index}?layer=clean&t=${ts}`,
+        }));
+        if (evt.selected_candidate !== undefined) pg.selected_candidate = evt.selected_candidate;
+        if (evt.index === state.activeIndex) renderCandidateStrip(pg);
+      }
+      const prog = $("job-progress");
+      if (evt.total) {
+        prog.max = evt.total;
+        prog.value = evt.current || 0;
+      }
+      setMessage(evt.message || "", evt.total ? `${evt.current || 0}/${evt.total}` : "");
     } else if (evt.type === "page_update") {
       if (evt.message) appendHarnessLog(evt.message);
       const pg = state.project?.pages[evt.index];
@@ -967,6 +1073,30 @@ function wireEvents() {
   $("btn-render").addEventListener("click", () =>
     triggerJob("/api/jobs/render", { page_indices: getSelectedIndices(), force: false })
   );
+  $("btn-toggle-lock").addEventListener("click", async () => {
+    if (!state.project) return;
+    const pg = state.project.pages[state.activeIndex];
+    if (!pg) return;
+    try {
+      const res = await api(`/api/project/pages/${state.activeIndex}/lock`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ locked: !pg.locked }),
+      });
+      state.project.pages[state.activeIndex] = res.page;
+      updatePageListItem(res.page);
+      selectActivePage(state.activeIndex);
+      setMessage(res.page.locked ? `已锁定 ${res.page.filename} 🔒（批量任务将跳过）` : `已解锁 ${res.page.filename}`);
+    } catch (err) {
+      setMessage(`锁定操作失败：${err.message}`, "", true);
+    }
+  });
+
+  $("btn-roll-candidates").addEventListener("click", () => {
+    if (!state.project) return;
+    triggerJob("/api/jobs/candidates", { page_index: state.activeIndex, count: 4 });
+  });
+
   $("btn-rerender-current").addEventListener("click", () => {
     if (!state.project) return;
     const pg = state.project.pages[state.activeIndex];

@@ -472,14 +472,22 @@ _SFX_ERASURE_DIRECTIVE = (
 )
 
 
+_PHOTOREALISM_LOCK_DIRECTIVE = (
+    "PHOTOREALISM LOCK: 100% authentic live-action 35mm movie photography of real human actors — "
+    "completely replace ALL 2D manga line art, drawn anime eyes, cel shading, and flat comic faces "
+    "with real human facial anatomy, realistic eyes, natural skin pores, and film grain "
+    "(NEVER keep cartoon/anime faces or ink outlines)."
+)
+
 _ANATOMY_INTEGRITY_DIRECTIVE = (
     "ANATOMY INTEGRITY LOCK: Complete, naturally connected intact human anatomy, limbs, hands, "
     "and feet strictly faithful to <image1> — never sever, detach, float, or fuse body parts."
 )
 
 _EXPOSURE_LOCK_DIRECTIVE = (
-    "EXPOSURE LOCK: Bright, well-lit, evenly exposed scene with indoor ceiling lights ON or clear "
-    "daylight and clean shadow readability — NEVER render a lights-off pitch-dark room or heavy black vignette."
+    "EXPOSURE LOCK: Balanced, well-lit film exposure with indoor ceiling lights ON or natural "
+    "daylight and readable realistic shadows — avoid lights-off pitch darkness or heavy black "
+    "vignette, and avoid washed-out flat white comic shading."
 )
 
 _NIGHT_OR_DARK_RE = re.compile(
@@ -505,6 +513,7 @@ def compile_panel_prompt(
     same_role_as_image2: str = "",
     backend: BackendCapabilities | None = None,
     erase_sfx: bool = False,
+    style_id: str = "",
 ) -> str:
     """Compile final per-panel prompt with actor-scoped positive identity/age locks and safe ref bindings."""
     caps = backend or BackendCapabilities()
@@ -512,6 +521,9 @@ def compile_panel_prompt(
 
     if erase_sfx:
         notes.append(_SFX_ERASURE_DIRECTIVE)
+
+    if style_id in ("cinematic_live_action", "japanese_film_drama"):
+        notes.append(_PHOTOREALISM_LOCK_DIRECTIVE)
 
     notes.append(_ANATOMY_INTEGRITY_DIRECTIVE)
     if not _is_explicit_night_or_blackout(base_prompt, panel):

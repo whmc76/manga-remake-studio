@@ -1799,6 +1799,8 @@ class LocalVLMClient:
             "(NEVER inherit 'nude' or 'undressed' from previous pages' rolling context when <image1> shows shirts, blazers, skirts, underwear, or sportswear!) "
             "and NEVER invent clothing over bare skin. "
             "Include normalized `bubble_boxes` [[x1,y1,x2,y2], ...] (0..1) giving rough speech-bubble locations only (do NOT invent OCR text!). "
+            "FORBID phrases like 'manga layout' or 'comic layout' in `edit_prompt` — always open full-page `edit_prompt` with "
+            "'Convert <image1> 1:1 into authentic cinematic 35mm live-action movie stills (completely replace all 2D manga line art and drawn faces with real human actors): ...' "
             "Keep each panel `edit_prompt` concise (40-75 words) so the whole batch JSON fits cleanly. "
             "Respond strictly with ONE valid JSON object."
         )

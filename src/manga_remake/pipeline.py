@@ -8,6 +8,7 @@ import json
 import os
 import random
 import re
+import shutil
 import time
 import zipfile
 from pathlib import Path
@@ -138,6 +139,16 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+class PageCandidate(BaseModel):
+    """One seed-distinct candidate render kept for quick user comparison and locking."""
+
+    index: int
+    seed: int
+    clean_path: str = ""
+    final_path: str = ""
+    elapsed_s: float = 0.0
+
+
 class PageRecord(BaseModel):
     index: int
     filename: str
@@ -174,6 +185,9 @@ class PageRecord(BaseModel):
     elapsed_translate_s: float = 0.0
     elapsed_typeset_s: float = 0.0
     elapsed_comfy_s: float = 0.0
+    locked: bool = False
+    candidates: list[PageCandidate] = Field(default_factory=list)
+    selected_candidate: int | None = None
     error: str = ""
 
     def active_output_for(self, lang: str, text_mode: TextMode) -> str:
@@ -1311,6 +1325,16 @@ class MangaPipeline:
         to_plan: list[int] = []
         for pos, idx in enumerate(indices, start=1):
             page = self.manifest.pages[idx]
+            if page.locked:
+                self._emit_status(
+                    type="page_skipped",
+                    stage="analyze",
+                    index=idx,
+                    current=pos,
+                    total=len(indices),
+                    message=f"跳过已锁定页面 {page.filename} 🔒",
+                )
+                continue
             stale_plan = bool(cur_rev and page.plan_memory_revision and page.plan_memory_revision != cur_rev)
             if page.edit_prompt and not force and not stale_plan:
                 self._emit_status(
@@ -1645,6 +1669,16 @@ class MangaPipeline:
             if cancel_event and cancel_event.is_set():
                 raise asyncio.CancelledError("Translation cancelled.")
             page = self.manifest.pages[idx]
+            if page.locked:
+                self._emit_status(
+                    type="page_skipped",
+                    stage="translate",
+                    index=idx,
+                    current=pos,
+                    total=len(indices),
+                    message=f"跳过已锁定页面 {page.filename} 🔒",
+                )
+                continue
             has_bubbles = bool(page.bubbles)
             all_translated = has_bubbles and (
                 lang == "keep_original"
@@ -1938,6 +1972,17 @@ class MangaPipeline:
                 if cancel_event and cancel_event.is_set():
                     raise asyncio.CancelledError("Rendering cancelled.")
                 page = self.manifest.pages[idx]
+
+                if page.locked:
+                    self._emit_status(
+                        type="page_skipped",
+                        stage="render",
+                        index=idx,
+                        current=pos,
+                        total=len(indices),
+                        message=f"跳过已锁定页面 {page.filename} 🔒",
+                    )
+                    continue
 
                 if (
                     text_mode in (TextMode.TRANSLATE_RETYPESET, TextMode.CLEAN_TEXTLESS)
@@ -2284,6 +2329,7 @@ class MangaPipeline:
                                 same_role_as_image2=same_role,
                                 backend=backend_caps,
                                 erase_sfx=(text_mode != TextMode.PRESERVE_ORIGINAL_BUBBLES),
+                                style_id=self.manifest.style_preset,
                             )
 
                             self._emit_status(
@@ -2403,6 +2449,7 @@ class MangaPipeline:
                             has_scene_anchor=False,
                             backend=backend_caps,
                             erase_sfx=(text_mode != TextMode.PRESERVE_ORIGINAL_BUBBLES),
+                            style_id=self.manifest.style_preset,
                         )
                         await self._wait_for_external_gpu_lease(cancel_event)
                         img_bytes, _meta = await self.comfy.execute_workflow(
@@ -2752,6 +2799,7 @@ class MangaPipeline:
                     same_role_as_image2="char" if active_ref else "",
                     backend=backend_caps,
                     erase_sfx=(self.manifest.text_mode != TextMode.PRESERVE_ORIGINAL_BUBBLES),
+                    style_id=self.manifest.style_preset,
                 )
                 p_crop = crop_panel(src_path, dp)
                 up_panel = await self.comfy.upload_image(
@@ -2874,3 +2922,359 @@ class MangaPipeline:
                 auto_retypeset=False,
             )
         await self.render_pages(page_indices, cancel_event=cancel_event, force=force)
+
+    def set_page_locked(self, page_index: int, locked: bool) -> PageRecord:
+        if not (0 <= page_index < len(self.manifest.pages)):
+            raise IndexError(f"Page index out of range: {page_index}")
+        page = self.manifest.pages[page_index]
+        page.locked = bool(locked)
+        self.manifest.save()
+        return page
+
+    def _typeset_base_to_path(self, page_index: int, base_path: Path, out_file: Path, lang: str) -> None:
+        page = self.manifest.pages[page_index]
+        src_path = Path(page.source_path)
+        panel_bboxes: list[list[int]] = []
+        if src_path.exists():
+            try:
+                panel_bboxes = [list(dp.bbox) for dp in detect_manga_panels(src_path)]
+            except Exception:
+                panel_bboxes = []
+
+        same_lang, _detected_src = self._is_same_language_for_page(page, lang)
+        use_original_overlay = (
+            same_lang
+            and not page.bubbles_user_edited
+            and src_path.exists()
+            and base_path.resolve() != src_path.resolve()
+        )
+        pasted_count = 0
+        if use_original_overlay:
+            seed_boxes = page.bubble_boxes or [
+                list(b.bbox) for b in page.bubbles if b.render and b.bubble_type != "sfx"
+            ]
+            _out, pasted_count = composite_original_bubbles_from_source(
+                source_path=src_path,
+                base_image_path=base_path,
+                output_path=out_file,
+                seed_boxes=seed_boxes or None,
+            )
+
+        if not use_original_overlay or (pasted_count == 0 and page.bubbles):
+            render_typeset_page(
+                base_image_path=base_path,
+                bubbles=page.bubbles,
+                target_language=lang,
+                output_path=out_file,
+                custom_font_path=self.config.font_path,
+                source_image_path=src_path if src_path.exists() else None,
+                panel_bboxes=panel_bboxes or None,
+            )
+
+    def select_page_candidate(
+        self,
+        page_index: int,
+        candidate_index: int,
+        *,
+        lock_after: bool = False,
+    ) -> PageRecord:
+        if not (0 <= page_index < len(self.manifest.pages)):
+            raise IndexError(f"Page index out of range: {page_index}")
+        page = self.manifest.pages[page_index]
+        cand = next((c for c in page.candidates if c.index == candidate_index), None)
+        if cand is None:
+            raise KeyError(f"Candidate {candidate_index} not found on page {page_index}")
+
+        lang = self.manifest.target_language
+        safe_lang = re.sub(r"[^\w\-]+", "_", lang) or "zh-CN"
+        stem = Path(page.filename).stem
+        out_root = Path(self.manifest.output_dir)
+
+        if cand.clean_path and Path(cand.clean_path).exists():
+            dst_clean = out_root / "pages_clean" / f"{page_index:04d}_{stem}.png"
+            dst_clean.parent.mkdir(parents=True, exist_ok=True)
+            tmp_c = dst_clean.with_suffix(".png.tmp")
+            shutil.copyfile(cand.clean_path, tmp_c)
+            os.replace(tmp_c, dst_clean)
+            page.clean_output_path = str(dst_clean)
+
+        if cand.final_path and Path(cand.final_path).exists():
+            dst_final = out_root / "pages_final" / safe_lang / f"{page_index:04d}_{stem}.png"
+            dst_final.parent.mkdir(parents=True, exist_ok=True)
+            tmp_f = dst_final.with_suffix(".png.tmp")
+            shutil.copyfile(cand.final_path, tmp_f)
+            os.replace(tmp_f, dst_final)
+            page.final_outputs[lang] = str(dst_final)
+            page.final_output_path = str(dst_final)
+            page.output_path = str(dst_final)
+        elif page.clean_output_path:
+            page.output_path = page.clean_output_path
+
+        page.seed = cand.seed
+        page.selected_candidate = candidate_index
+        page.status = "done"
+        page.error = ""
+        if lock_after:
+            page.locked = True
+        self.manifest.save()
+        return page
+
+    async def render_page_candidates(
+        self,
+        page_index: int,
+        count: int = 4,
+        cancel_event: asyncio.Event | None = None,
+    ) -> list[PageCandidate]:
+        """Generate N seed-distinct candidates for one page without clobbering existing output."""
+        if not (0 <= page_index < len(self.manifest.pages)):
+            raise IndexError(f"Page index out of range: {page_index}")
+        page = self.manifest.pages[page_index]
+        if page.locked:
+            raise ValueError("当前页面已锁定，请先解锁再抽卡。")
+        if not page.edit_prompt.strip():
+            raise ValueError("当前页面尚未规划提示词，请先规划后再抽候选。")
+
+        n = max(1, min(8, int(count)))
+        text_mode = self.manifest.text_mode
+        lang = self.manifest.target_language
+        safe_lang = re.sub(r"[^\w\-]+", "_", lang) or "zh-CN"
+        stem = Path(page.filename).stem
+        src_path = Path(page.source_path)
+
+        probe = await self.comfy.probe()
+        if not probe["ok"]:
+            raise RuntimeError(f"ComfyUI unreachable: {probe['error']}")
+        comfy_url = probe["url"]
+        use_custom = self.config.workflow_preset == "custom"
+        models = None if use_custom else auto_select_models(probe["object_info"], self.config)
+
+        await self.vlm.unload_vram()
+        cand_dir = Path(self.manifest.output_dir) / "pages_candidates" / f"{page_index:04d}_{stem}"
+        cand_dir.mkdir(parents=True, exist_ok=True)
+        backend_caps = infer_backend_capabilities(self.config)
+        detected_panels: list[DetectedPanel] = []
+        if (
+            self.config.panel_by_panel
+            and page.page_role not in NON_STORY_ROLES
+            and text_mode != TextMode.PRESERVE_ORIGINAL_BUBBLES
+        ):
+            detected_panels = detect_manga_panels(src_path)
+
+        # Advance seed base when re-rolling so every 4-card roll explores fresh seeds.
+        if page.candidates:
+            base_seed = max(c.seed for c in page.candidates) + 17
+        elif page.seed is not None:
+            base_seed = int(page.seed)
+        else:
+            base_seed = int(self.config.base_seed) + page_index * 100
+
+        def _build_wf_cand(
+            prompt_text: str,
+            neg_text: str,
+            up_page: str,
+            item_seed: int,
+            prefix: str,
+            res_val: int,
+        ) -> dict[str, Any]:
+            if use_custom:
+                if not self.config.custom_workflow_path:
+                    raise ValueError("workflow_preset='custom' requires custom_workflow_path.")
+                return build_custom_workflow(
+                    self.config.custom_workflow_path,
+                    {
+                        "{{PROMPT}}": prompt_text,
+                        "{{NEGATIVE_PROMPT}}": neg_text,
+                        "{{IMAGE_1}}": up_page,
+                        "{{IMAGE_2}}": "",
+                        "{{SEED}}": item_seed,
+                        "{{STEPS}}": self.config.steps,
+                        "{{CFG}}": self.config.cfg,
+                        "{{RESOLUTION}}": res_val,
+                    },
+                )
+            if self.config.workflow_preset == "flux3_klein":
+                assert models is not None
+                klein_steps = 16 if self.config.steps == 20 else self.config.steps
+                klein_cfg = 1.0 if self.config.cfg in (2.0, 2.8, 4.0) else self.config.cfg
+                return build_flux3_klein_workflow(
+                    models=models,
+                    prompt=prompt_text,
+                    negative_prompt=neg_text,
+                    page_image_name=up_page,
+                    ref_image_name=None,
+                    seed=item_seed,
+                    steps=klein_steps,
+                    cfg=klein_cfg,
+                    sampler_name=self.config.sampler_name,
+                    scheduler=self.config.scheduler,
+                    resolution=res_val,
+                    lora_strength=self.config.lora_strength,
+                    filename_prefix=prefix,
+                )
+            assert models is not None
+            return build_noctq_workflow(
+                models=models,
+                prompt=prompt_text,
+                negative_prompt=neg_text,
+                page_image_name=up_page,
+                ref_image_name=None,
+                seed=item_seed,
+                steps=self.config.steps,
+                cfg=self.config.cfg,
+                sampler_name=self.config.sampler_name,
+                scheduler=self.config.scheduler,
+                resolution=res_val,
+                lora_strength=self.config.lora_strength,
+                cache_device=self.config.cache_device,
+                cache_dtype=self.config.cache_dtype,
+                use_cache_node=bool(probe["has_qwen21_cache"]),
+                filename_prefix=prefix,
+            )
+
+        had_existing_output = bool(page.active_output_for(lang, text_mode))
+        new_candidates: list[PageCandidate] = []
+        page.candidates = []
+        page.selected_candidate = None
+        self.manifest.save()
+
+        def _on_prog(pinfo: dict[str, Any]) -> None:
+            self._emit_status(
+                type="comfy_progress",
+                stage="candidates",
+                index=page_index,
+                **pinfo,
+            )
+
+        try:
+            full_page_uploaded: str | None = None
+            panel_uploads: dict[int, str] = {}
+            if len(detected_panels) >= 2:
+                for dp in detected_panels:
+                    panel_uploads[dp.panel_index] = await self.comfy.upload_image(
+                        comfy_url,
+                        crop_panel(src_path, dp),
+                        f"cand_src_{self.manifest.project_id}_{page_index:04d}_p{dp.panel_index}.png",
+                    )
+            else:
+                full_page_uploaded = await self.comfy.upload_image(
+                    comfy_url,
+                    src_path,
+                    f"cand_src_{self.manifest.project_id}_{page_index:04d}.png",
+                )
+
+            for k in range(n):
+                if cancel_event and cancel_event.is_set():
+                    raise asyncio.CancelledError("Candidate generation cancelled.")
+                cand_seed = base_seed + k * 1009
+                t0 = time.monotonic()
+                self._emit_status(
+                    type="stage",
+                    stage="candidates",
+                    index=page_index,
+                    current=k + 1,
+                    total=n,
+                    message=f"正在为 {page.filename} 抽候选 {k + 1}/{n}（seed={cand_seed}）...",
+                )
+
+                clean_file = cand_dir / f"cand_{k}_clean.png"
+                final_file = cand_dir / f"cand_{k}_final_{safe_lang}.png"
+
+                if len(detected_panels) >= 2:
+                    rendered_pairs: list[tuple[DetectedPanel, bytes]] = []
+                    for p_i, dp in enumerate(detected_panels):
+                        if cancel_event and cancel_event.is_set():
+                            raise asyncio.CancelledError("Candidate generation cancelled.")
+                        p_meta = page.panel_breakdown[p_i] if p_i < len(page.panel_breakdown) else None
+                        p_prompt = (p_meta.edit_prompt.strip() if (p_meta and p_meta.edit_prompt.strip()) else page.edit_prompt)
+                        p_neg = sanitize_negative_prompt(page.negative_prompt, [p_meta]) if p_meta else sanitize_negative_prompt(page.negative_prompt, [])
+                        p_neg = apply_panel_gender_negatives(p_neg, p_meta)
+                        bound = compile_panel_prompt(
+                            p_prompt,
+                            panel=p_meta,
+                            memory=self.manifest.book_memory,
+                            has_scene_anchor=False,
+                            backend=backend_caps,
+                            erase_sfx=(text_mode != TextMode.PRESERVE_ORIGINAL_BUBBLES),
+                            style_id=self.manifest.style_preset,
+                        )
+                        await self._wait_for_external_gpu_lease(cancel_event)
+                        p_bytes, _meta = await self.comfy.execute_workflow(
+                            comfy_url,
+                            _build_wf_cand(
+                                bound,
+                                p_neg,
+                                panel_uploads[dp.panel_index],
+                                cand_seed + p_i,
+                                f"manga_remake/cand_{self.manifest.project_id}_{page_index:04d}_{k}_p{dp.panel_index}",
+                                int(self.config.resolution),
+                            ),
+                            on_progress=_on_prog,
+                            cancel_event=cancel_event,
+                        )
+                        rendered_pairs.append((dp, p_bytes))
+                    composite_panels_to_page(src_path, rendered_pairs, clean_file)
+                else:
+                    full_res = (
+                        max(self.config.resolution, self.config.full_page_resolution)
+                        if page.page_role not in NON_STORY_ROLES
+                        else self.config.resolution
+                    )
+                    full_prompt = compile_panel_prompt(
+                        page.edit_prompt,
+                        memory=self.manifest.book_memory,
+                        has_scene_anchor=False,
+                        backend=backend_caps,
+                        erase_sfx=(text_mode != TextMode.PRESERVE_ORIGINAL_BUBBLES),
+                        style_id=self.manifest.style_preset,
+                    )
+                    clean_neg = sanitize_negative_prompt(page.negative_prompt, page.panel_breakdown)
+                    await self._wait_for_external_gpu_lease(cancel_event)
+                    img_bytes, _meta = await self.comfy.execute_workflow(
+                        comfy_url,
+                        _build_wf_cand(
+                            full_prompt,
+                            clean_neg,
+                            full_page_uploaded or "",
+                            cand_seed,
+                            f"manga_remake/cand_{self.manifest.project_id}_{page_index:04d}_{k}",
+                            int(full_res),
+                        ),
+                        on_progress=_on_prog,
+                        cancel_event=cancel_event,
+                    )
+                    tmp_c = clean_file.with_suffix(".png.tmp")
+                    tmp_c.write_bytes(img_bytes)
+                    os.replace(tmp_c, clean_file)
+
+                if text_mode == TextMode.CLEAN_TEXTLESS:
+                    shutil.copyfile(clean_file, final_file)
+                else:
+                    self._typeset_base_to_path(page_index, clean_file, final_file, lang)
+
+                cand = PageCandidate(
+                    index=k,
+                    seed=cand_seed,
+                    clean_path=str(clean_file),
+                    final_path=str(final_file),
+                    elapsed_s=round(time.monotonic() - t0, 2),
+                )
+                new_candidates.append(cand)
+                page.candidates = list(new_candidates)
+                if k == 0 and not had_existing_output:
+                    self.select_page_candidate(page_index, 0, lock_after=False)
+                else:
+                    self.manifest.save()
+
+                self._emit_status(
+                    type="candidate_update",
+                    stage="candidates",
+                    index=page_index,
+                    current=k + 1,
+                    total=n,
+                    candidates=[c.model_dump() for c in page.candidates],
+                    selected_candidate=page.selected_candidate,
+                    message=f"已完成候选 {k + 1}/{n}：{page.filename} (seed={cand_seed}, {cand.elapsed_s}s)",
+                )
+            return new_candidates
+        finally:
+            await self.comfy.free_vram(comfy_url)
