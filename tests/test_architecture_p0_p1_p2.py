@@ -1108,3 +1108,89 @@ def test_v4_schema_version_and_bubble_box_dedup(tmp_path: Path) -> None:
     )
     assert len(deduped) == 2
     assert deduped[1] == [0.05, 0.05, 0.2, 0.2]
+
+
+def test_v4_boilerplate_prompt_gate_and_wide_panel_resolution(tmp_path: Path) -> None:
+    from manga_remake.pipeline import _effective_panel_resolution
+
+    _manga, _out, m = _make_project(tmp_path, ["001.jpg"])
+    p = m.pages[0]
+    p.chapter_id = "ch1"
+    m.book_memory.chapters = [ChapterRecord(chapter_id="ch1", title="Arc", start_page=0, end_page=0)]
+    m.book_memory.page_notes = [PageScanNote(page_index=0, page_role="story", chapter_id="ch1")]
+    long_dup = " ".join(["Convert this panel cleanly into cinematic live-action photography with natural textures."] * 9)
+    p.panel_breakdown = [
+        PanelDetail(panel_index=1, edit_prompt=long_dup),
+        PanelDetail(panel_index=2, edit_prompt=long_dup),
+    ]
+    gate = validate_director_plan(m.book_memory, p, [])
+    assert not gate.passed
+    assert any(i.code == "BOILERPLATE_PROMPT" for i in gate.blocking_issues())
+
+    # Stale <image2> inside panel edit_prompt blocked.
+    p.panel_breakdown = [
+        PanelDetail(panel_index=1, edit_prompt="Render P1 staying consistent with <image2> lighting."),
+        PanelDetail(panel_index=2, edit_prompt="Unique concise P2 prompt describing the room."),
+    ]
+    gate2 = validate_director_plan(m.book_memory, p, [])
+    assert not gate2.passed
+    assert any(i.code == "BOILERPLATE_PROMPT" and "<image2>" in i.actual for i in gate2.blocking_issues())
+
+    # Wide AR 4.35 strip gets short-side resolution floor; normal 1.3 panel stays at 1024.
+    assert _effective_panel_resolution(1024, [0, 0, 1300, 1000]) == 1024
+    assert _effective_panel_resolution(1024, [0, 2939, 2220, 3449]) >= 1120
+
+
+@pytest.mark.asyncio
+async def test_v4_plan_page_edit_runs_single_crop_grounding_before_binding(tmp_path: Path) -> None:
+    from manga_remake.layout.geometry import DetectedPanel
+    from manga_remake.memory import ContextSlice
+    from manga_remake.styles import get_style
+
+    page_path = tmp_path / "two_panel.png"
+    _make_four_panel_page(page_path)
+    panels = [
+        DetectedPanel(panel_index=1, bbox=[20, 20, 290, 440], norm_bbox=[0.03, 0.02, 0.48, 0.49]),
+        DetectedPanel(panel_index=2, bbox=[310, 20, 580, 440], norm_bbox=[0.52, 0.02, 0.97, 0.49]),
+    ]
+    vlm = LocalVLMClient()
+    seen_prompts: list[str] = []
+
+    async def _fake_chat(messages, max_tokens=1600, temperature=None):
+        usr = messages[1]["content"]
+        txt = usr[0]["text"] if isinstance(usr, list) else str(usr)
+        seen_prompts.append(txt)
+        if len(seen_prompts) <= 2:
+            return {
+                "panel_index": len(seen_prompts),
+                "subjects": [{"position": "foreground", "pose": "sitting", "drawn_gender": "male", "hair_and_face": "short", "outfit": "shirt"}],
+                "setting_cues": "outdoor court",
+                "visible_text": ["beach"],
+                "is_screen_or_photo": False,
+            }
+        return {
+            "page_role": "story",
+            "scene_id": "s1",
+            "edit_prompt": "Full page summary",
+            "panel_breakdown": [
+                {"panel_index": 1, "subject_gender": "male", "indoor_or_outdoor": "outdoor", "location": "beach", "edit_prompt": "Panel 1 male at beach."},
+                {"panel_index": 2, "subject_gender": "male", "indoor_or_outdoor": "outdoor", "location": "beach", "edit_prompt": "Panel 2 male sitting."},
+            ],
+        }
+
+    with patch.object(vlm, "chat_json", side_effect=_fake_chat):
+        plan = await vlm.plan_page_edit(
+            page_path=page_path,
+            page_index=0,
+            total_pages=1,
+            style=get_style("cinematic_live_action"),
+            text_mode=TextMode.TRANSLATE_RETYPESET,
+            context_slice=ContextSlice(page_index=0),
+            detected_panels=panels,
+            crop_grounding=True,
+        )
+    assert len(seen_prompts) == 3  # 2 unbiased crop passes + 1 page plan pass
+    assert "Per-Crop Unbiased Visual Facts" in seen_prompts[2]
+    assert "drawn_gender" in seen_prompts[2]
+    assert len(plan.panel_breakdown) == 2
+    assert plan.panel_breakdown[0].subject_gender == "male"

@@ -367,9 +367,42 @@ def validate_director_plan(
                 )
                 return GateReport(passed=False, issues=issues)
 
+    # Reject verbatim boilerplate copy-paste across panels (>=80 words identical)
+    # and stale <image2> prompt references when no style/character reference is active.
+    if len(panels) >= 2:
+        seen_long: dict[str, int] = {}
+        for pm in panels:
+            ptxt = " ".join((pm.edit_prompt or "").split())
+            if len(ptxt.split()) >= 80:
+                norm_key = ptxt.lower()
+                if norm_key in seen_long:
+                    issues.append(
+                        GateIssue(
+                            page_index=page_idx,
+                            panel_index=int(pm.panel_index),
+                            code="BOILERPLATE_PROMPT",
+                            expected="unique concise panel-specific edit_prompt (30-75 words)",
+                            actual=f"duplicate {len(ptxt.split())}-word prompt matching P{seen_long[norm_key]}",
+                            repair="plan_page",
+                        )
+                    )
+                else:
+                    seen_long[norm_key] = int(pm.panel_index)
+
     # Semantic validation for every declared panel (both multi-panel and full-page story plans).
     for p_meta in panels:
         p_idx = int(p_meta.panel_index)
+        if "<image2>" in (p_meta.edit_prompt or "").lower():
+            issues.append(
+                GateIssue(
+                    page_index=page_idx,
+                    panel_index=p_idx,
+                    code="BOILERPLATE_PROMPT",
+                    expected="no <image2> inside panel edit_prompt (injected only by render compiler)",
+                    actual="contains <image2>",
+                    repair="update_panel_plan",
+                )
+            )
         if len(layout) >= 2 and not (p_meta.edit_prompt or "").strip():
             issues.append(
                 GateIssue(

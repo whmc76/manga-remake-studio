@@ -159,6 +159,29 @@ def slugify_project_name(source_path: Path) -> str:
     return f"{safe}_{digest}"
 
 
+def _effective_panel_resolution(
+    base_res: int,
+    panel_bbox: list[int] | None,
+    *,
+    min_short_side: int = 544,
+    max_res: int = 1408,
+) -> int:
+    """Keep short side crisp on ultra-wide/tall panels (e.g. AR 4.35 strips) without altering normal panels."""
+    res = max(256, int(base_res))
+    if not panel_bbox or len(panel_bbox) != 4:
+        return res
+    pw = max(1, int(panel_bbox[2]) - int(panel_bbox[0]))
+    ph = max(1, int(panel_bbox[3]) - int(panel_bbox[1]))
+    ar = max(pw / float(ph), ph / float(pw))
+    if ar <= 2.2:
+        return res
+    import math
+
+    needed = int(round(min_short_side * math.sqrt(ar)))
+    needed_32 = ((needed + 31) // 32) * 32
+    return max(res, min(int(max_res), needed_32))
+
+
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -1842,7 +1865,10 @@ class MangaPipeline:
             return
 
         effective_batch = max(1, int(batch_size))
-        has_ref = bool(self.manifest.reference_image_path or self.manifest.use_scene_anchor_ref)
+        has_ref = bool(
+            self.manifest.reference_image_path
+            and Path(self.manifest.reference_image_path).exists()
+        )
         pos_map = {idx: pos for pos, idx in enumerate(indices, start=1)}
         casting_guidance = (
             f"Project casting note: {self.manifest.casting_note.strip()}"
@@ -2747,7 +2773,7 @@ class MangaPipeline:
                                 negative_prompt=p_neg,
                                 config=self.config,
                                 models=models,
-                                resolution=self.config.resolution,
+                                resolution=_effective_panel_resolution(self.config.resolution, dp.bbox),
                                 seed=seed + p_i,
                                 references=refs_meta,
                                 use_cache_node=bool(probe["has_qwen21_cache"]),
@@ -3498,7 +3524,7 @@ class MangaPipeline:
                     negative_prompt=p_neg,
                     config=self.config,
                     models=models,
-                    resolution=self.config.resolution,
+                    resolution=_effective_panel_resolution(self.config.resolution, dp.bbox),
                     seed=item_seed,
                     references=refs_meta,
                     use_cache_node=use_cache_flag,

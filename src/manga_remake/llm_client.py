@@ -1211,7 +1211,7 @@ class LocalVLMClient:
             "RULES:\n"
             "1. Keep non-story pages (cover, frontispiece, chapter_title, credits, extra, blank) outside story scenes.\n"
             "2. Separate distinct stories in an anthology into separate chapters.\n"
-            "3. Assign every character only active `chapter_ids`; copy only evidenced pure color/trim observations "
+            "3. Assign every character only active `chapter_ids`; NEVER emit CharacterProfile entries for off-screen names merely mentioned in dialogue without a drawn appearance; copy only evidenced pure color/trim observations "
             "into `canonical_palette` without inventing unshown garments.\n"
             "4. Keep organization/affiliation names separate from personal names; mark ambiguous gender/life_stage honestly as 'unknown' or 'conflict'.\n"
             "5. If a page contains an intra-page location change, emit separate SceneRecords covering that page.\n"
@@ -1366,7 +1366,7 @@ class LocalVLMClient:
             "RULES:\n"
             "1. Keep non-story pages (cover, frontispiece, chapter_title, credits, extra, blank) outside story scenes.\n"
             "2. Separate distinct anthology stories into distinct chapters with exact 0-based [start_page, end_page] bounds.\n"
-            "3. Assign each character only `chapter_ids` where they actually appear in story pages.\n"
+            "3. Assign each character only `chapter_ids` where they actually appear in story pages; NEVER emit CharacterProfile entries for off-screen names merely mentioned in dialogue without a drawn appearance.\n"
             "4. Keep intrinsic physical `appearance` separate from `wardrobe_by_scene` (keyed by `scene_id`) and `canonical_palette` (color evidence only).\n"
             "5. Separate organizations/affiliations from personal names; populate `life_stage`, `gender_status`, `age_min`/`age_max` only when backed by evidence (use 'unknown' or 'conflict' otherwise).\n"
             "6. If a single page spans multiple distinct locations, emit a SceneRecord for each.\n"
@@ -1503,6 +1503,53 @@ class LocalVLMClient:
             manual_notes=manual_notes,
         )
 
+    async def inspect_panel_crop_visuals(
+        self,
+        crop_bytes: bytes,
+        panel_index: int,
+        *,
+        total_panels: int,
+    ) -> dict[str, Any]:
+        """Unbiased single-crop visual grounding pass with ZERO BookMemory names or scene guesses."""
+        crop_uri = encode_bytes_for_vlm(crop_bytes, max_side=768, quality=88)
+        sys_msg = (
+            "Describe ONLY what is visibly drawn in this single manga panel crop. "
+            "You have no prior story context — do NOT invent names or rooms. "
+            "Judge drawn gender from jaw, neck, shoulders, chest, build, and clothing (never from bangs/hair length alone). "
+            "Distinguish foreground back-view figures from midground/background seated or standing figures. "
+            "Transcribe readable dialogue, signs, or sport/venue keywords into `visible_text`. "
+            "Set `is_screen_or_photo` true if the image depicts a monitor, phone screen, or displayed photograph. "
+            "Return strictly ONE JSON object."
+        )
+        usr_msg = (
+            f"Panel {panel_index} of {total_panels}. Return JSON:\n"
+            "{\n"
+            f'  "panel_index": {panel_index},\n'
+            '  "subjects": [{"position": "foreground|midground|background|left|right", "pose": "", "drawn_gender": "male|female|unknown", "hair_and_face": "", "outfit": ""}],\n'
+            '  "setting_cues": "",\n'
+            '  "visible_text": [],\n'
+            '  "is_screen_or_photo": false\n'
+            "}"
+        )
+        raw = await self.chat_json(
+            [
+                {"role": "system", "content": sys_msg},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": usr_msg},
+                        {"type": "image_url", "image_url": {"url": crop_uri}},
+                    ],
+                },
+            ],
+            max_tokens=480,
+            temperature=0.1,
+        )
+        if not isinstance(raw, dict):
+            return {"panel_index": panel_index, "subjects": [], "setting_cues": "", "visible_text": [], "is_screen_or_photo": False}
+        raw["panel_index"] = panel_index
+        return raw
+
     async def plan_page_edit(
         self,
         page_path: Path,
@@ -1516,23 +1563,23 @@ class LocalVLMClient:
         target_language: str = "",
         extra_guidance: str = "",
         detected_panels: list[Any] | None = None,
+        crop_grounding: bool | None = None,
     ) -> PagePlan:
         """Analyze one manga page with chapter-isolated rolling context and write a grounded edit prompt."""
-        target_style = custom_style.strip() if style.id == "custom" else style.style_directive
-        if not target_style:
+        import os
+
+        style_desc = custom_style.strip() if style.id == "custom" else style.description
+        if not style_desc:
             raise ValueError("Custom style prompt cannot be empty when using the 'custom' preset.")
         if style.id != "custom" and custom_style.strip():
-            target_style = f"{target_style} Additional style direction: {custom_style.strip()}"
+            style_desc = f"{style_desc} Additional direction: {custom_style.strip()}"
 
         text_rule = text_mode_prompt_instruction(text_mode)
         context_text = context_slice.to_prompt_text(target_language)
         ref_note = (
-            "A second reference image (<image2>) from the SAME scene is provided for visual consistency "
-            "(actor likeness, color grading, lighting, and texture). Explicitly instruct the model to stay "
-            "consistent with <image2>'s rendering style, lighting, and character appearance while strictly "
-            "keeping the current page's layout and panel contents."
+            "An explicit <image2> style/character reference image is attached for consistency."
             if has_style_ref
-            else ""
+            else "NO <image2> reference image is attached — NEVER mention <image2> in any edit_prompt."
         )
 
         system_prompt = (
@@ -1542,13 +1589,18 @@ class LocalVLMClient:
             "Use the supplied registry only to resolve supported identities and missing color evidence; "
             "never introduce objects, rooms, clothing changes, or people from memory when not drawn.\n"
             "Return only the supplied panel_index values and permitted registry IDs (use null for unresolved actors).\n"
-            "Apply the requested target style and text policy without altering source-visible facts.\n"
             "Do not alter page_role or chapter_id owned by the registry; put disagreements in classification_dispute.\n"
             "Respond strictly with a single valid JSON object."
         )
 
         panel_layout_hint = ""
         panel_crop_parts: list[dict[str, Any]] = []
+        crop_visual_facts: list[dict[str, Any]] = []
+        do_ground = (
+            bool(crop_grounding)
+            if crop_grounding is not None
+            else (os.environ.get("MANGA_REMAKE_SKIP_GPU_LEASE") != "1")
+        )
         if detected_panels:
             from .panels import crop_panel
 
@@ -1560,12 +1612,20 @@ class LocalVLMClient:
                 f"\nDetected Panel Crops ({len(detected_panels)} panels — each rendered SEPARATELY at 1024px!):\n"
                 + "\n".join(lines)
                 + "\nCRITICAL: `panel_breakdown` MUST contain EXACTLY "
-                f"{len(detected_panels)} entries in this EXACT index order (0..{len(detected_panels) - 1}). "
-                "Inspect each attached [Panel k Crop] image independently for exact pose, expression, gender, hair, "
-                "clothing cut, background (net mesh vs wall), and props!\n"
+                f"{len(detected_panels)} entries in this EXACT index order (0..{len(detected_panels) - 1}).\n"
             )
             for i, dp in enumerate(detected_panels):
                 crop_bytes = crop_panel(page_path, dp)
+                if do_ground and len(detected_panels) >= 2:
+                    try:
+                        fact = await self.inspect_panel_crop_visuals(
+                            crop_bytes,
+                            int(dp.panel_index),
+                            total_panels=len(detected_panels),
+                        )
+                        crop_visual_facts.append(fact)
+                    except Exception:
+                        pass
                 crop_uri = encode_bytes_for_vlm(crop_bytes, max_side=640, quality=86)
                 panel_crop_parts.append(
                     {
@@ -1575,25 +1635,32 @@ class LocalVLMClient:
                 )
                 panel_crop_parts.append({"type": "image_url", "image_url": {"url": crop_uri}})
 
+        visual_facts_block = (
+            "\n[Per-Crop Unbiased Visual Facts — AUTHORITATIVE OVER REGISTRY GUESSES]\n"
+            + json.dumps(crop_visual_facts, ensure_ascii=False)
+            + "\n"
+            if crop_visual_facts
+            else ""
+        )
+
         user_prompt = (
             f"Page {page_index + 1} of {total_pages} (0-based page_index={page_index}, authoritative_role={context_slice.page_role}).\n"
-            f"Target style: {target_style}\n"
-            f"{f'Casting hint: {style.casting_hint}' if style.casting_hint else ''}\n"
-            f"{f'Lighting hint: {style.lighting_hint}' if style.lighting_hint else ''}\n"
+            f"Target style: {style.name_en} ({style.id}) — {style_desc}\n"
             f"Text / Overlay policy: {text_rule}\n"
             f"{ref_note}\n"
             f"{panel_layout_hint}"
+            f"{visual_facts_block}"
             f"{f'Director guidance / repair instructions: {extra_guidance.strip()}\n' if extra_guidance.strip() else ''}"
             f"{f'\nRegistry & Context Slice:\n{context_text}\n' if context_text else ''}\n"
-            "Think step-by-step inside the JSON fields:\n"
+            "Rules (think visually FIRST before binding character IDs):\n"
             "1. Keep `page_role`, `chapter_id` matching the authoritative registry (use `classification_dispute` if you disagree).\n"
-            "2. List visible `dialogue_read` and normalized `bubble_boxes` [[x1,y1,x2,y2], ...] (0..1).\n"
-            "3. For `panel_breakdown`, output one object per supplied region index describing only what is visibly drawn in that region.\n"
-            "   Use `char_id: null, resolution: 'unknown'` for any unresolved figure; never invent registry IDs.\n"
-            "   Inspect drawn face, build, and clothing per crop first; never bind an off-screen character merely mentioned in dialogue to a visible figure whose appearance or gender differs.\n"
-            "   Cross-check visible dialogue for explicit setting facts (e.g., an outdoor sport or place named in dialogue overrides an ambiguous monochrome background).\n"
+            "2. List visible `dialogue_read` and separate individual normalized `bubble_boxes` [[x1,y1,x2,y2], ...] (0..1) — keep each speech/SMS bubble as its OWN box, never merge multiple bubbles.\n"
+            "3. For each panel in `panel_breakdown`, commit to drawn `visual_subjects`, `subject_gender`, `indoor_or_outdoor`, and `location` BEFORE choosing `actors`.\n"
+            "   NEVER bind a female registry character to a panel whose drawn subject is male (and vice versa); use `char_id: null, resolution: 'unknown'` for unnamed figures or off-screen mentions.\n"
+            "   Cross-check `visible_text` / `dialogue_read` for explicit setting facts (e.g., an outdoor sport or venue named in dialogue overrides any ambiguous/stale scene label).\n"
+            "   Preserve foreground vs background spatial positions (who is standing vs seated) and flag screens/phones faithfully as screens, never physical paper cards.\n"
             "4. Put evidenced color notes in `color_decisions` without changing drawn garment cuts.\n"
-            "5. Write concise `edit_prompt` faithful to `<image1>` and the requested target style.\n"
+            "5. Write a UNIQUE 30-75 word panel-specific `edit_prompt` describing only that crop's visible subjects, gender, age, clothing, pose, setting, props, and lighting; translate manga screentones into clean smooth natural skin and surfaces (never dots/spots/rashes). NEVER copy system boilerplate.\n"
             "6. Write `negative_prompt` without contradicting visible elements.\n\n"
             "Return JSON with exact keys:\n"
             "{\n"
@@ -1606,16 +1673,17 @@ class LocalVLMClient:
             '  "panel_breakdown": [\n'
             "    {\n"
             '      "panel_index": 1,\n'
-            '      "scene_id": null,\n'
-            '      "actors": [{"char_id": null, "resolution": "unknown"}],\n'
-            '      "location": "",\n'
+            '      "visual_subjects": "",\n'
+            '      "subject_gender": "female | male | mixed | none | unknown",\n'
             '      "indoor_or_outdoor": "outdoor | indoor | mixed | unknown",\n'
+            '      "location": "",\n'
             '      "ground_material": "",\n'
             '      "lighting": "",\n'
             '      "characters_and_outfits": [],\n'
-            '      "characters_in_panel": [],\n'
-            '      "subject_gender": "female | male | mixed | none | unknown",\n'
             '      "action": "",\n'
+            '      "actors": [{"char_id": null, "resolution": "unknown"}],\n'
+            '      "characters_in_panel": [],\n'
+            '      "scene_id": null,\n'
             '      "scene_group": "",\n'
             '      "transition_from_prev": "start | continuous_action | same_scene_angle_cut | time_skip | hard_scene_cut",\n'
             '      "continuity_note": "",\n'

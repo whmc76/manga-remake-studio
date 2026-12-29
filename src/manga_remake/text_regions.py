@@ -820,8 +820,9 @@ def associate_seeds_and_candidates(
                 if not overlaps_used:
                     unmatched_seeds.append(s_idx)
 
-        # When seeds are non-explicit, rescue only ultra-high-purity enclosed bubbles
-        # (never halftone faces or dark props) that were missed by shifted/bad seeds.
+        # When seeds are non-explicit, rescue unmatched enclosed glyph-bearing candidates
+        # and delegate strict full-resolution purity validation to extract_bubble_mask_roi()
+        # (avoids blurry 560px downscale dropping clean CJK or gray-screen SMS bubbles).
         if not seeds_are_explicit:
             for c_idx, cand in enumerate(candidates_meta):
                 if c_idx in used_cands:
@@ -830,12 +831,10 @@ def associate_seeds_and_candidates(
                 area = (cb[2] - cb[0]) * (cb[3] - cb[1])
                 if not (
                     cand.get("glyph_ok", False)
-                    and cand["fill_ratio"] >= 0.62
-                    and cand["pure_white_ratio"] >= 0.88
-                    and cand["midtone_ratio"] <= 0.055
-                    and 0.03 <= cand["dark_ratio"] <= 0.36
+                    and cand["fill_ratio"] >= 0.56
+                    and 0.015 <= cand["dark_ratio"] <= 0.42
                     and 0.10 <= cand["aspect"] <= 10.0
-                    and area >= 0.003
+                    and area >= 0.0035
                 ):
                     continue
                 if any(box_iou(cb, candidates_meta[u]["bbox"]) >= 0.15 for u in used_cands):
@@ -931,7 +930,11 @@ def composite_verified_source_regions(
         )
         ok = _paste_roi(
             cand["bbox"],
-            lambda roi, *_: extract_bubble_mask_roi(roi, require_glyphs=True),
+            (
+                (lambda roi, *_: extract_bubble_mask_roi(roi, require_glyphs=True, min_interior_dark=0.032))
+                if s_idx is None
+                else (lambda roi, *_: extract_bubble_mask_roi(roi, require_glyphs=True))
+            ),
         )
         if ok:
             preserved_ids.append(base_label)
