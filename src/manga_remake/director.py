@@ -76,7 +76,7 @@ _PHASE_ALLOWED_TOOLS: dict[DirectorPhase, frozenset[str]] = {
 class BackendCapabilities(BaseModel):
     """Effective runtime capabilities of the active image-generation backend."""
 
-    preset: str = "qwen_image_21_hq"
+    preset: str = "noctq_v4_hq"
     supports_negative: bool = True
     max_refs: int = 4
     effective_cfg: float = 2.0
@@ -93,26 +93,11 @@ def infer_backend_capabilities(config: AppConfig) -> BackendCapabilities:
             max_refs=4,
             effective_cfg=eff_cfg,
         )
-    if preset == "qwen_image_21_lightning":
-        eff_cfg = 1.0 if config.cfg in (2.0, 2.8, 4.0) else float(config.cfg)
-        return BackendCapabilities(
-            preset=preset,
-            supports_negative=eff_cfg > 1.0,
-            max_refs=4,
-            effective_cfg=eff_cfg,
-        )
-    if preset == "qwen_image_21_hq":
+    if preset == "noctq_v4_hq":
         return BackendCapabilities(
             preset=preset,
             supports_negative=float(config.cfg) > 1.0,
             max_refs=4,
-            effective_cfg=float(config.cfg),
-        )
-    if preset == "qwen_image_edit_plus":
-        return BackendCapabilities(
-            preset=preset,
-            supports_negative=float(config.cfg) > 1.0,
-            max_refs=1,
             effective_cfg=float(config.cfg),
         )
     return BackendCapabilities(

@@ -212,7 +212,7 @@ async function loadConfig() {
   $("cfg-llm-model").value = c.llm_model || "";
   $("cfg-llm-side").value = c.llm_max_image_side || 1024;
   $("cfg-comfy-url").value = c.comfy_url || "";
-  $("cfg-preset").value = c.workflow_preset || "qwen_image_21_hq";
+  $("cfg-preset").value = c.workflow_preset || "noctq_v4_hq";
   $("cfg-custom-wf").value = c.custom_workflow_path || "";
   $("cfg-unet").value = c.unet_name || "";
   $("cfg-clip").value = c.clip_name || "";

@@ -61,7 +61,7 @@ def auto_select_models(object_info: dict[str, Any], config: AppConfig) -> Resolv
     vaes = _extract_combo_options(object_info, "VAELoader", "vae_name")
     loras = _extract_combo_options(object_info, "LoraLoaderModelOnly", "lora_name")
 
-    is_qwen21 = config.workflow_preset in ("qwen_image_21_lightning", "qwen_image_21_hq")
+    is_noctq = config.workflow_preset == "noctq_v4_hq"
     is_flux3_klein = config.workflow_preset == "flux3_klein"
 
     if config.unet_name:
@@ -75,13 +75,11 @@ def auto_select_models(object_info: dict[str, Any], config: AppConfig) -> Resolv
                 "flux-3-image-klein",
                 "klein",
             )
-        elif is_qwen21:
-            patterns = ("noctq", "noct-q", "qwen-image-2.1", "qwen_image_2.1", "qwen2.1", "qwen_image_edit")
         else:
-            patterns = ("qwen_image_edit_2511", "qwen_image_edit_2509", "qwen_image_edit", "qwen-image-2.1")
+            patterns = ("noctq", "noct-q")
         unet = _pick_first_matching(unets, patterns)
         if not unet:
-            label = "FLUX 3 Klein" if is_flux3_klein else "Qwen"
+            label = "FLUX 3 Klein" if is_flux3_klein else "NoctQ"
             raise ValueError(
                 f"No compatible {label} diffusion model found in ComfyUI UNETLoader ({len(unets)} models scanned)."
             )
@@ -96,7 +94,7 @@ def auto_select_models(object_info: dict[str, Any], config: AppConfig) -> Resolv
                 "qwen3vl_4b",
                 "qwen3_vl_4b",
             )
-        elif is_qwen21:
+        else:
             patterns = (
                 "qwen3vl_8b_int8_convrot_heretic",
                 "heretic",
@@ -104,15 +102,11 @@ def auto_select_models(object_info: dict[str, Any], config: AppConfig) -> Resolv
                 "uncensored",
                 "qwen3vl_8b",
                 "qwen3_vl_8b",
-                "qwen_2.5_vl_7b",
-                "qwen2.5_vl",
             )
-        else:
-            patterns = ("qwen_2.5_vl_7b", "heretic", "qwen3vl_8b", "qwen2.5_vl")
         clip = _pick_first_matching(clips, patterns)
         if not clip:
             raise ValueError(
-                f"No compatible Qwen VL text encoder found in ComfyUI CLIPLoader ({len(clips)} encoders scanned)."
+                f"No compatible VL text encoder found in ComfyUI CLIPLoader ({len(clips)} encoders scanned)."
             )
 
     if config.vae_name:
@@ -120,27 +114,17 @@ def auto_select_models(object_info: dict[str, Any], config: AppConfig) -> Resolv
     else:
         if is_flux3_klein:
             patterns = ("flux2-vae", "flux2_vae", "flux-2-vae")
-        elif is_qwen21:
-            patterns = ("qwen_image_2.1_vae", "qwen_image_vae")
         else:
-            patterns = ("qwen_image_vae", "qwen_image_2.1_vae")
+            patterns = ("noctq_vae", "qwen_image_2.1_vae", "qwen_image_vae")
         vae = _pick_first_matching(vaes, patterns)
         if not vae:
-            label = "FLUX 2" if is_flux3_klein else "Qwen Image"
+            label = "FLUX 2" if is_flux3_klein else "NoctQ compatible"
             raise ValueError(
                 f"No compatible {label} VAE found in ComfyUI VAELoader ({len(vaes)} VAEs scanned)."
             )
 
     lora = ""
-    if config.workflow_preset == "qwen_image_21_lightning":
-        if config.lora_name:
-            lora = _validate_exact(config.lora_name, loras, "LoRA")
-        else:
-            lora = _pick_first_matching(
-                loras,
-                ("qwen_image_21_lightning", "qwen-image-2.1-lightning", "qwen_image_2.1_lightning"),
-            )
-    elif is_flux3_klein:
+    if is_flux3_klein:
         if config.lora_name:
             lora = _validate_exact(config.lora_name, loras, "LoRA")
         else:
@@ -148,13 +132,15 @@ def auto_select_models(object_info: dict[str, Any], config: AppConfig) -> Resolv
                 loras,
                 ("flux-3-image-klein-consistency", "flux3_klein_consistency", "klein-consistency"),
             )
+    elif is_noctq and config.lora_name:
+        lora = _validate_exact(config.lora_name, loras, "LoRA")
     elif config.lora_name:
         lora = _validate_exact(config.lora_name, loras, "LoRA")
 
     return ResolvedModels(unet_name=unet, clip_name=clip, vae_name=vae, lora_name=lora)
 
 
-def build_qwen21_workflow(
+def build_noctq_workflow(
     *,
     models: ResolvedModels,
     prompt: str,
@@ -163,19 +149,18 @@ def build_qwen21_workflow(
     ref_image_name: str | None = None,
     extra_ref_image_names: list[str] | None = None,
     seed: int = 42,
-    steps: int = 4,
-    cfg: float = 1.0,
+    steps: int = 20,
+    cfg: float = 2.0,
     sampler_name: str = "euler",
     scheduler: str = "simple",
     resolution: int = 1024,
-    use_lightning: bool = True,
     lora_strength: float = 1.0,
     cache_device: str = "auto",
     cache_dtype: str = "default",
     use_cache_node: bool = True,
     filename_prefix: str = "manga_remake",
 ) -> dict[str, Any]:
-    """Build the verified ComfyUI API graph for Qwen-Image-2.1 (TextEncodeQwenImage21)."""
+    """Build the verified ComfyUI API graph for NoctQ_V4 multi-image editing."""
     if resolution % 32 != 0:
         resolution = max(256, round(resolution / 32) * 32)
 
@@ -210,7 +195,7 @@ def build_qwen21_workflow(
     }
 
     model_ref: list[Any] = ["1", 0]
-    if use_lightning and models.lora_name:
+    if models.lora_name:
         graph["2"] = {
             "class_type": "LoraLoaderModelOnly",
             "inputs": {
@@ -457,100 +442,6 @@ def build_flux3_klein_workflow(
             "images": ["11", 0],
             "filename_prefix": filename_prefix,
         },
-    }
-    return graph
-
-
-def build_qwen_edit_plus_workflow(
-    *,
-    models: ResolvedModels,
-    prompt: str,
-    negative_prompt: str,
-    page_image_name: str,
-    ref_image_name: str | None = None,
-    extra_ref_image_names: list[str] | None = None,
-    seed: int = 42,
-    steps: int = 20,
-    cfg: float = 4.0,
-    sampler_name: str = "euler",
-    scheduler: str = "simple",
-    lora_strength: float = 1.0,
-    filename_prefix: str = "manga_remake",
-) -> dict[str, Any]:
-    """Fallback builder for Qwen-Image-Edit 2509/2511 using TextEncodeQwenImageEditPlus."""
-    graph: dict[str, Any] = {
-        "1": {
-            "class_type": "UNETLoader",
-            "inputs": {"unet_name": models.unet_name, "weight_dtype": "default"},
-        },
-        "2": {
-            "class_type": "CLIPLoader",
-            "inputs": {"clip_name": models.clip_name, "type": "qwen_image", "device": "default"},
-        },
-        "3": {
-            "class_type": "VAELoader",
-            "inputs": {"vae_name": models.vae_name},
-        },
-        "4": {
-            "class_type": "LoadImage",
-            "inputs": {"image": page_image_name},
-        },
-        "5": {
-            "class_type": "VAEEncode",
-            "inputs": {"pixels": ["4", 0], "vae": ["3", 0]},
-        },
-    }
-
-    model_ref: list[Any] = ["1", 0]
-    if models.lora_name:
-        graph["12"] = {
-            "class_type": "LoraLoaderModelOnly",
-            "inputs": {
-                "model": model_ref,
-                "lora_name": models.lora_name,
-                "strength_model": float(lora_strength),
-            },
-        }
-        model_ref = ["12", 0]
-
-    pos_inputs: dict[str, Any] = {
-        "clip": ["2", 0],
-        "vae": ["3", 0],
-        "prompt": prompt,
-        "image1": ["4", 0],
-    }
-    neg_inputs: dict[str, Any] = {
-        "clip": ["2", 0],
-        "vae": ["3", 0],
-        "prompt": negative_prompt,
-        "image1": ["4", 0],
-    }
-    if ref_image_name:
-        graph["6"] = {"class_type": "LoadImage", "inputs": {"image": ref_image_name}}
-        pos_inputs["image2"] = ["6", 0]
-        neg_inputs["image2"] = ["6", 0]
-
-    graph["7"] = {"class_type": "TextEncodeQwenImageEditPlus", "inputs": pos_inputs}
-    graph["8"] = {"class_type": "TextEncodeQwenImageEditPlus", "inputs": neg_inputs}
-    graph["9"] = {
-        "class_type": "KSampler",
-        "inputs": {
-            "model": model_ref,
-            "positive": ["7", 0],
-            "negative": ["8", 0],
-            "latent_image": ["5", 0],
-            "seed": int(seed),
-            "steps": int(steps),
-            "cfg": float(cfg),
-            "sampler_name": sampler_name,
-            "scheduler": scheduler,
-            "denoise": 1.0,
-        },
-    }
-    graph["10"] = {"class_type": "VAEDecode", "inputs": {"samples": ["9", 0], "vae": ["3", 0]}}
-    graph["11"] = {
-        "class_type": "SaveImage",
-        "inputs": {"images": ["10", 0], "filename_prefix": filename_prefix},
     }
     return graph
 

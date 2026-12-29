@@ -40,7 +40,7 @@ from manga_remake.workflows import (
     ResolvedModels,
     auto_select_models,
     build_custom_workflow,
-    build_qwen21_workflow,
+    build_noctq_workflow,
 )
 
 
@@ -94,7 +94,7 @@ def test_encode_image_for_vlm_handles_rgba_and_grayscale(tmp_path: Path) -> None
 
 
 def test_auto_select_models_and_fail_fast() -> None:
-    obj_info = {
+    obj_info_qwen_only = {
         "UNETLoader": {
             "input": {
                 "required": {
@@ -104,26 +104,20 @@ def test_auto_select_models_and_fail_fast() -> None:
         },
         "CLIPLoader": {"input": {"required": {"clip_name": [["qwen3vl_8b_int8_convrot_heretic.safetensors"]]}}},
         "VAELoader": {"input": {"required": {"vae_name": [["qwen_image_2.1_vae_bf16.safetensors"]]}}},
-        "LoraLoaderModelOnly": {
-            "input": {"required": {"lora_name": [[r"Qwen\qwen_image_21_lightning_v2_rl_4steps_lora_rank64.safetensors"]]}}
-        },
+        "LoraLoaderModelOnly": {"input": {"required": {"lora_name": [["optional.safetensors"]]}}},
     }
-    # Default preset is now qwen_image_21_hq (no 4-step Lightning LoRA).
-    resolved_hq = auto_select_models(obj_info, AppConfig())
-    assert resolved_hq.unet_name == "qwen-image-2.1-step90000-INT8-ConvRot-comfy.safetensors"
-    assert resolved_hq.clip_name == "qwen3vl_8b_int8_convrot_heretic.safetensors"
-    assert resolved_hq.vae_name == "qwen_image_2.1_vae_bf16.safetensors"
-    assert resolved_hq.lora_name == ""
+    # Must NEVER silently fall back to qwen-image-2.1 when NoctQ is missing!
+    with pytest.raises(ValueError, match="No compatible NoctQ"):
+        auto_select_models(obj_info_qwen_only, AppConfig())
 
-    resolved = auto_select_models(obj_info, AppConfig(workflow_preset="qwen_image_21_lightning"))
-    assert resolved.lora_name == r"Qwen\qwen_image_21_lightning_v2_rl_4steps_lora_rank64.safetensors"
+    # Legacy preset names auto-migrate cleanly to noctq_v4_hq.
+    assert AppConfig.model_validate({"workflow_preset": "qwen_image_21_hq"}).workflow_preset == "noctq_v4_hq"
+    assert AppConfig.model_validate({"workflow_preset": "qwen_image_21_lightning"}).workflow_preset == "noctq_v4_hq"
+    assert AppConfig.model_validate({"workflow_preset": "qwen_image_edit_plus"}).workflow_preset == "noctq_v4_hq"
 
-    with pytest.raises(ValueError, match="not installed"):
-        auto_select_models(obj_info, AppConfig(unet_name="does_not_exist.safetensors"))
-
-    # Prefer heretic/uncensored CLIP and NoctQ UNET when both standard and uncensored exist.
-    obj_info_multi = dict(obj_info)
-    obj_info_multi["UNETLoader"] = {
+    # Prefer NoctQ UNET and heretic/uncensored CLIP.
+    obj_info = dict(obj_info_qwen_only)
+    obj_info["UNETLoader"] = {
         "input": {
             "required": {
                 "unet_name": [[
@@ -133,7 +127,7 @@ def test_auto_select_models_and_fail_fast() -> None:
             }
         }
     }
-    obj_info_multi["CLIPLoader"] = {
+    obj_info["CLIPLoader"] = {
         "input": {
             "required": {
                 "clip_name": [[
@@ -143,29 +137,33 @@ def test_auto_select_models_and_fail_fast() -> None:
             }
         }
     }
-    resolved_multi = auto_select_models(obj_info_multi, AppConfig())
-    assert resolved_multi.unet_name == "NoctQ_V4_int8_convrot.safetensors"
-    assert resolved_multi.clip_name == "qwen3vl_8b_int8_convrot_heretic.safetensors"
+    resolved = auto_select_models(obj_info, AppConfig())
+    assert resolved.unet_name == "NoctQ_V4_int8_convrot.safetensors"
+    assert resolved.clip_name == "qwen3vl_8b_int8_convrot_heretic.safetensors"
+    assert resolved.vae_name == "qwen_image_2.1_vae_bf16.safetensors"
+    assert resolved.lora_name == ""
+
+    with pytest.raises(ValueError, match="not installed"):
+        auto_select_models(obj_info, AppConfig(unet_name="does_not_exist.safetensors"))
 
 
-def test_build_qwen21_workflow_and_custom_placeholders(tmp_path: Path) -> None:
+def test_build_noctq_workflow_and_custom_placeholders(tmp_path: Path) -> None:
     models = ResolvedModels(
-        unet_name="u.safetensors",
+        unet_name="NoctQ_V4_int8_convrot.safetensors",
         clip_name="c.safetensors",
         vae_name="v.safetensors",
-        lora_name="l.safetensors",
+        lora_name="",
     )
-    wf = build_qwen21_workflow(
+    wf = build_noctq_workflow(
         models=models,
         prompt="Convert to cinema photo",
         negative_prompt="anime",
         page_image_name="p1.png",
         ref_image_name="ref.png",
         seed=123,
-        steps=4,
-        cfg=1.0,
+        steps=20,
+        cfg=2.0,
         resolution=1024,
-        use_lightning=True,
     )
     assert wf["4"]["inputs"]["type"] == "qwen_image"
     assert wf["8"]["class_type"] == "TextEncodeQwenImage21"

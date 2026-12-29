@@ -114,7 +114,7 @@
         <div id="canvas-wrap" class="canvas-wrap" data-mode="split">
           <div id="empty-stage" class="empty-stage">
             <p>输入本地漫画目录路径，或点击右上角上传图片 / CBZ 压缩包。</p>
-            <p class="muted">由轻量化多轮 Agent Harness 统筹全片记忆、分镜规划、多语言清晰重排与 ComfyUI Qwen-Image-2.1 视觉重制。</p>
+            <p class="muted">由轻量化多轮 Agent Harness 统筹全片记忆、分镜规划、多语言清晰重排与 ComfyUI NoctQ_V4 视觉重制。</p>
           </div>
 
           <div id="compare-split" class="compare-split" hidden>
@@ -297,10 +297,8 @@
           <input id="cfg-comfy-url" type="url" placeholder="http://127.0.0.1:8510">
           <label class="field-label" for="cfg-preset">工作流预设</label>
           <select id="cfg-preset">
-            <option value="qwen_image_21_lightning">Qwen-Image-2.1 快速（4 步 Lightning LoRA）</option>
-            <option value="qwen_image_21_hq">Qwen-Image-2.1 / NoctQ 高画质（20 步无加速 LoRA）</option>
-            <option value="flux3_klein">FLUX 3 Image Klein（16 步 多图精准编辑）</option>
-            <option value="qwen_image_edit_plus">Qwen-Image-Edit 2509 / 2511 兼容模式</option>
+            <option value="noctq_v4_hq">NoctQ_V4 高画质（20 步推荐）</option>
+            <option value="flux3_klein">FLUX 3 Image Klein（16 步多图编辑）</option>
             <option value="custom">自定义 ComfyUI API JSON</option>
           </select>
           <label class="field-label" for="cfg-custom-wf">自定义工作流路径（custom 模式）</label>
@@ -308,18 +306,18 @@
         </section>
 
         <section class="settings-group">
-          <h2>Qwen-Image 模型权重（留空自动匹配）</h2>
+          <h2>NoctQ_V4 / 扩散模型权重（留空自动匹配）</h2>
           <label class="field-label" for="cfg-unet">Diffusion / UNET</label>
-          <input id="cfg-unet" type="text" list="unet-list" placeholder="自动匹配 qwen-image-2.1*">
+          <input id="cfg-unet" type="text" list="unet-list" placeholder="自动匹配 NoctQ_V4*">
           <datalist id="unet-list"></datalist>
           <label class="field-label" for="cfg-clip">Text Encoder / CLIP</label>
           <input id="cfg-clip" type="text" list="clip-list" placeholder="自动匹配 qwen3vl_8b*">
           <datalist id="clip-list"></datalist>
           <label class="field-label" for="cfg-vae">VAE</label>
-          <input id="cfg-vae" type="text" list="vae-list" placeholder="自动匹配 qwen_image_2.1_vae*">
+          <input id="cfg-vae" type="text" list="vae-list" placeholder="自动匹配 NoctQ 兼容 VAE">
           <datalist id="vae-list"></datalist>
-          <label class="field-label" for="cfg-lora">Lightning LoRA</label>
-          <input id="cfg-lora" type="text" list="lora-list" placeholder="自动匹配 qwen_image_21_lightning*">
+          <label class="field-label" for="cfg-lora">可选 LoRA（默认留空）</label>
+          <input id="cfg-lora" type="text" list="lora-list" placeholder="可选 LoRA（默认留空）">
           <datalist id="lora-list"></datalist>
         </section>
 

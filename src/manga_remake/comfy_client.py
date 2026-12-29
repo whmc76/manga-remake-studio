@@ -25,7 +25,6 @@ _INSPECTED_NODES = (
     "LoraLoaderModelOnly",
     "TextEncodeQwenImage21",
     "QwenImage21Cache",
-    "TextEncodeQwenImageEditPlus",
 )
 
 
@@ -57,7 +56,7 @@ class ComfyUIClient:
         self.timeout_seconds = timeout_seconds
 
     async def probe(self) -> dict[str, Any]:
-        """Find a live ComfyUI server and inspect available Qwen-Image-2.1 nodes & weights."""
+        """Find a live ComfyUI server and inspect available NoctQ_V4 runtime nodes & weights."""
         candidates = [self.configured_url] if self.configured_url else list(DEFAULT_COMFY_PROBE_URLS)
         errors: list[str] = []
         async with httpx.AsyncClient(timeout=httpx.Timeout(6.0)) as client:

@@ -295,7 +295,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--port", type=int, default=7868)
     p_serve.add_argument("--no-browser", action="store_true")
 
-    sub.add_parser("doctor", help="Verify local VLM, ComfyUI Qwen-Image-2.1, and fonts readiness")
+    sub.add_parser("doctor", help="Verify local VLM, ComfyUI NoctQ_V4, and fonts readiness")
 
     p_und = sub.add_parser("understand", help="Run Map-Reduce whole-book understanding into BookMemory")
     p_und.add_argument("input_dir", help="Path to manga folder or .cbz/.zip archive")

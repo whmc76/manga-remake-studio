@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 def default_project_root() -> Path:
     """Resolve the active Manga Remake Studio project folder (keeps runtime data off C: drive)."""
@@ -41,12 +41,16 @@ DEFAULT_COMFY_PROBE_URLS = (
 )
 
 WorkflowPreset = Literal[
-    "qwen_image_21_lightning",
-    "qwen_image_21_hq",
+    "noctq_v4_hq",
     "flux3_klein",
-    "qwen_image_edit_plus",
     "custom",
 ]
+
+_LEGACY_WORKFLOW_PRESETS = {
+    "qwen_image_21_hq",
+    "qwen_image_21_lightning",
+    "qwen_image_edit_plus",
+}
 SeedMode = Literal["fixed", "random"]
 RoutingMode = Literal["auto", "local_only", "cloud_only"]
 CloudImageBackend = Literal["none", "openai_image", "gemini_image"]
@@ -109,8 +113,15 @@ class AppConfig(BaseModel):
     )
     comfy_timeout_seconds: int = Field(default=600, ge=30, le=3600)
 
-    workflow_preset: WorkflowPreset = "qwen_image_21_hq"
+    workflow_preset: WorkflowPreset = "noctq_v4_hq"
     custom_workflow_path: str = ""
+
+    @field_validator("workflow_preset", mode="before")
+    @classmethod
+    def _migrate_legacy_preset(cls, value: object) -> object:
+        if isinstance(value, str) and value.strip() in _LEGACY_WORKFLOW_PRESETS:
+            return "noctq_v4_hq"
+        return value
 
     unet_name: str = ""
     clip_name: str = ""

@@ -66,8 +66,7 @@ from .workflows import (
     auto_select_models,
     build_custom_workflow,
     build_flux3_klein_workflow,
-    build_qwen21_workflow,
-    build_qwen_edit_plus_workflow,
+    build_noctq_workflow,
 )
 
 SUPPORTED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
@@ -1895,10 +1894,10 @@ class MangaPipeline:
         models = None
         if not use_custom:
             models = auto_select_models(probe["object_info"], self.config)
-            if self.config.workflow_preset in ("qwen_image_21_lightning", "qwen_image_21_hq"):
+            if self.config.workflow_preset == "noctq_v4_hq":
                 if not probe["has_qwen21_node"]:
                     raise RuntimeError(
-                        "ComfyUI server does not provide the 'TextEncodeQwenImage21' node. "
+                        "ComfyUI server does not provide the 'TextEncodeQwenImage21' node required by NoctQ_V4. "
                         "Upgrade ComfyUI to v0.48+ or switch workflow preset."
                     )
 
@@ -2073,27 +2072,8 @@ class MangaPipeline:
                                 lora_strength=self.config.lora_strength,
                                 filename_prefix=prefix,
                             )
-                        if self.config.workflow_preset == "qwen_image_edit_plus":
-                            assert models is not None
-                            return build_qwen_edit_plus_workflow(
-                                models=models,
-                                prompt=prompt_text,
-                                negative_prompt=neg_text,
-                                page_image_name=up_page,
-                                ref_image_name=up_ref,
-                                seed=item_seed,
-                                steps=self.config.steps,
-                                cfg=self.config.cfg,
-                                sampler_name=self.config.sampler_name,
-                                scheduler=self.config.scheduler,
-                                lora_strength=self.config.lora_strength,
-                                filename_prefix=prefix,
-                            )
                         assert models is not None
-                        is_lightning = self.config.workflow_preset == "qwen_image_21_lightning"
-                        steps = 4 if (is_lightning and self.config.steps == 20) else self.config.steps
-                        cfg_val = 1.0 if (is_lightning and self.config.cfg in (2.0, 2.8, 4.0)) else self.config.cfg
-                        return build_qwen21_workflow(
+                        return build_noctq_workflow(
                             models=models,
                             prompt=prompt_text,
                             negative_prompt=neg_text,
@@ -2101,12 +2081,11 @@ class MangaPipeline:
                             ref_image_name=up_ref,
                             extra_ref_image_names=extra_refs,
                             seed=item_seed,
-                            steps=steps,
-                            cfg=cfg_val,
+                            steps=self.config.steps,
+                            cfg=self.config.cfg,
                             sampler_name=self.config.sampler_name,
                             scheduler=self.config.scheduler,
                             resolution=eff_res,
-                            use_lightning=is_lightning,
                             lora_strength=self.config.lora_strength,
                             cache_device=self.config.cache_device,
                             cache_dtype=self.config.cache_dtype,
@@ -2409,7 +2388,7 @@ class MangaPipeline:
                             comfy_url, src_path, f"page_{self.manifest.project_id}_{idx:04d}.png"
                         )
                         # NEVER inject another entire multi-panel rendered page as <image2> on full-page renders:
-                        # Qwen-Image-2.1 splices <image2>'s VAE latents straight into the sequence and overwrites
+                        # NoctQ_V4 splices <image2>'s VAE latents straight into the sequence and overwrites
                         # <image1>'s layout, fusing/severing limbs across pages and spreading dark exposure.
                         active_ref = uploaded_ref_name
 
@@ -2800,9 +2779,9 @@ class MangaPipeline:
                         lora_strength=self.config.lora_strength,
                         filename_prefix=prefix,
                     )
-                elif self.config.workflow_preset == "qwen_image_edit_plus":
+                else:
                     assert models is not None
-                    wf = build_qwen_edit_plus_workflow(
+                    wf = build_noctq_workflow(
                         models=models,
                         prompt=bound_prompt,
                         negative_prompt=p_neg,
@@ -2813,25 +2792,7 @@ class MangaPipeline:
                         cfg=backend_caps.effective_cfg,
                         sampler_name=self.config.sampler_name,
                         scheduler=self.config.scheduler,
-                        lora_strength=self.config.lora_strength,
-                        filename_prefix=prefix,
-                    )
-                else:
-                    assert models is not None
-                    is_lightning = self.config.workflow_preset == "qwen_image_21_lightning"
-                    wf = build_qwen21_workflow(
-                        models=models,
-                        prompt=bound_prompt,
-                        negative_prompt=p_neg,
-                        page_image_name=up_panel,
-                        ref_image_name=active_ref,
-                        seed=item_seed,
-                        steps=4 if (is_lightning and self.config.steps == 20) else self.config.steps,
-                        cfg=backend_caps.effective_cfg,
-                        sampler_name=self.config.sampler_name,
-                        scheduler=self.config.scheduler,
                         resolution=self.config.resolution,
-                        use_lightning=is_lightning,
                         lora_strength=self.config.lora_strength,
                         cache_device=self.config.cache_device,
                         cache_dtype=self.config.cache_dtype,

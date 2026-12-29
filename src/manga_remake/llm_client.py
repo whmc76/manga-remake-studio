@@ -1565,7 +1565,7 @@ class LocalVLMClient:
         )
 
         system_prompt = (
-            "You are a precision film-translation director writing 1:1 PIXEL-LOCKED edit prompts for Qwen-Image-2.1. "
+            "You are a precision film-translation director writing 1:1 PIXEL-LOCKED edit prompts for NoctQ_V4. "
             "THIS IS NOT CREATIVE REWRITING — IT IS FAITHFUL 1:1 RE-RENDERING OF <image1>. "
             "When numbered panel crop images ([Panel 1 Crop], [Panel 2 Crop], ...) are provided, "
             "`panel_breakdown[i]` MUST describe ONLY `[Panel i+1 Crop]` pixel-by-pixel in EXACT order! "

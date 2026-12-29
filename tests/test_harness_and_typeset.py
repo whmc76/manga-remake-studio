@@ -297,7 +297,7 @@ async def test_three_phase_vram_unload_in_render_pages(tmp_path: Path) -> None:
             "has_qwen21_node": True,
             "has_qwen21_cache": False,
             "object_info": {
-                "UNETLoader": {"input": {"required": {"unet_name": [["qwen-image-2.1.safetensors"]]}}},
+                "UNETLoader": {"input": {"required": {"unet_name": [["NoctQ_V4_int8_convrot.safetensors"]]}}},
                 "CLIPLoader": {"input": {"required": {"clip_name": [["qwen3vl_8b_int8_convrot_heretic.safetensors"]]}}},
                 "VAELoader": {"input": {"required": {"vae_name": [["qwen_image_2.1_vae.safetensors"]]}}},
                 "LoraLoaderModelOnly": {"input": {"required": {"lora_name": [[]]}}},
@@ -406,16 +406,16 @@ async def test_detect_language_and_zero_llm_same_lang_skip() -> None:
     assert out[0].translations["zh-CN"] == "这场官方大赛真是太精彩了"
 
 
-def test_qwen21_multi_anchor_workflow_and_prompt_binding() -> None:
+def test_noctq_multi_anchor_workflow_and_prompt_binding() -> None:
     from manga_remake.pipeline import _compose_anchor_bound_prompt, _is_portrait_anchor_candidate
-    from manga_remake.workflows import ResolvedModels, build_qwen21_workflow
+    from manga_remake.workflows import ResolvedModels, build_noctq_workflow
 
     models = ResolvedModels(
-        unet_name="u.safetensors",
+        unet_name="NoctQ_V4_int8_convrot.safetensors",
         clip_name="c.safetensors",
         vae_name="v.safetensors",
     )
-    wf = build_qwen21_workflow(
+    wf = build_noctq_workflow(
         models=models,
         prompt="Convert panel",
         negative_prompt="anime",
@@ -425,7 +425,6 @@ def test_qwen21_multi_anchor_workflow_and_prompt_binding() -> None:
         seed=7,
         steps=20,
         cfg=2.8,
-        use_lightning=False,
     )
     enc = wf["8"]["inputs"]
     assert enc["images.image_1"] == ["6", 0]

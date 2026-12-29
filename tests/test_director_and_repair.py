@@ -192,7 +192,7 @@ async def test_panel_index_mismatch_blocks_render_zero_gpu(tmp_path: Path) -> No
             "has_qwen21_node": True,
             "has_qwen21_cache": False,
             "object_info": {
-                "UNETLoader": {"input": {"required": {"unet_name": [["qwen-image-2.1.safetensors"]]}}},
+                "UNETLoader": {"input": {"required": {"unet_name": [["NoctQ_V4_int8_convrot.safetensors"]]}}},
                 "CLIPLoader": {"input": {"required": {"clip_name": [["qwen3vl_8b_int8_convrot_heretic.safetensors"]]}}},
                 "VAELoader": {"input": {"required": {"vae_name": [["qwen_image_2.1_vae.safetensors"]]}}},
                 "LoraLoaderModelOnly": {"input": {"required": {"lora_name": [[]]}}},
@@ -270,7 +270,7 @@ async def test_repair_one_panel_only_preserves_other_panel_hashes(tmp_path: Path
             "has_qwen21_node": True,
             "has_qwen21_cache": False,
             "object_info": {
-                "UNETLoader": {"input": {"required": {"unet_name": [["qwen-image-2.1.safetensors"]]}}},
+                "UNETLoader": {"input": {"required": {"unet_name": [["NoctQ_V4_int8_convrot.safetensors"]]}}},
                 "CLIPLoader": {"input": {"required": {"clip_name": [["qwen3vl_8b_int8_convrot_heretic.safetensors"]]}}},
                 "VAELoader": {"input": {"required": {"vae_name": [["qwen_image_2.1_vae.safetensors"]]}}},
                 "LoraLoaderModelOnly": {"input": {"required": {"lora_name": [[]]}}},
@@ -1469,7 +1469,7 @@ async def test_translate_and_render_call_external_gpu_wait(tmp_path: Path) -> No
         patch.object(pipe.comfy, "free_vram", return_value=True),
         patch.object(pipe.vlm, "unload_vram", return_value=True),
         patch("manga_remake.pipeline.auto_select_models", return_value={}),
-        patch("manga_remake.pipeline.build_qwen21_workflow", return_value={"1": {}}),
+        patch("manga_remake.pipeline.build_noctq_workflow", return_value={"1": {}}),
     ):
         await pipe.translate_pages([0], force=True, auto_retypeset=False)
         await pipe.render_pages([0], force=True)
@@ -1531,7 +1531,7 @@ async def test_render_full_page_uses_full_page_resolution(tmp_path: Path) -> Non
         patch.object(pipe.comfy, "free_vram", return_value=True),
         patch.object(pipe.vlm, "unload_vram", return_value=True),
         patch("manga_remake.pipeline.auto_select_models", return_value={}),
-        patch("manga_remake.pipeline.build_qwen21_workflow", side_effect=fake_build_wf),
+        patch("manga_remake.pipeline.build_noctq_workflow", side_effect=fake_build_wf),
     ):
         await pipe.render_pages([0], force=True)
 
@@ -1589,7 +1589,7 @@ async def test_render_full_page_never_injects_other_page_as_image2(tmp_path: Pat
         patch.object(pipe.comfy, "free_vram", return_value=True),
         patch.object(pipe.vlm, "unload_vram", return_value=True),
         patch("manga_remake.pipeline.auto_select_models", return_value={}),
-        patch("manga_remake.pipeline.build_qwen21_workflow", side_effect=fake_build_wf),
+        patch("manga_remake.pipeline.build_noctq_workflow", side_effect=fake_build_wf),
     ):
         await pipe.render_pages([1], force=True)
 
