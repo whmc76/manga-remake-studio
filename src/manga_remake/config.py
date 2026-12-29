@@ -54,6 +54,9 @@ _LEGACY_WORKFLOW_PRESETS = {
 SeedMode = Literal["fixed", "random"]
 RoutingMode = Literal["auto", "local_only", "cloud_only"]
 CloudImageBackend = Literal["none", "openai_image", "gemini_image"]
+ViewMode = Literal["side", "split", "original", "restyled"]
+OutputLayer = Literal["final", "clean"]
+TextModeName = Literal["translate_retypeset", "preserve_original_bubbles", "clean_textless"]
 
 
 def normalize_llm_base_url(url: str) -> str:
@@ -158,6 +161,18 @@ class AppConfig(BaseModel):
         description="Last opened manga source path for auto-restore on startup.",
     )
 
+    default_view_mode: ViewMode = "side"
+    default_output_layer: OutputLayer = "final"
+    default_split_pos: int = Field(default=50, ge=0, le=100)
+    default_style_preset: str = "cinematic_live_action"
+    default_custom_style: str = ""
+    default_casting_note: str = ""
+    default_target_language: str = "zh-CN"
+    default_text_mode: TextModeName = "translate_retypeset"
+    default_use_scene_anchor_ref: bool = True
+    default_agent_goal: str = ""
+    ui_open_panels: list[str] = Field(default_factory=list)
+
     def public_dict(self) -> dict:
         """Return config dict with secret API keys masked."""
         data = self.model_dump()
@@ -194,7 +209,7 @@ def _apply_env_overrides(data: dict) -> dict:
     return data
 
 
-def load_config(config_path: Path | None = None) -> AppConfig:
+def load_config(config_path: Path | None = None, *, apply_env: bool | None = None) -> AppConfig:
     path = config_path or CONFIG_FILE
     data: dict = {}
     used_legacy = False
@@ -214,7 +229,9 @@ def load_config(config_path: Path | None = None) -> AppConfig:
         )
         if not out_val or out_val.rstrip("\\/").lower() in home_old:
             data["output_root"] = str(default_output_root())
-    data = _apply_env_overrides(data)
+    should_apply_env = (config_path is None) if apply_env is None else bool(apply_env)
+    if should_apply_env:
+        data = _apply_env_overrides(data)
     return AppConfig.model_validate(data)
 
 

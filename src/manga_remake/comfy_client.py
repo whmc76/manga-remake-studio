@@ -1,4 +1,4 @@
-"""Async ComfyUI client supporting /object_info probing, image upload, and WS progress."""
+"""Async ComfyUI client supporting /object_info probing, image upload, scoped cancel, and WS progress."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from PIL import Image
 from .config import DEFAULT_COMFY_PROBE_URLS
 
 ProgressCallback = Callable[[dict[str, Any]], None]
+PromptSubmittedCallback = Callable[[str], None]
 
 _INSPECTED_NODES = (
     "UNETLoader",
@@ -48,6 +49,17 @@ def _http_to_ws(base_url: str, client_id: str) -> str:
     parsed = urlparse(base_url)
     scheme = "wss" if parsed.scheme == "https" else "ws"
     return f"{scheme}://{parsed.netloc}/ws?clientId={client_id}"
+
+
+def _queue_contains_prompt(items: Any, prompt_id: str) -> bool:
+    if not isinstance(items, list):
+        return False
+    for entry in items:
+        if isinstance(entry, list) and len(entry) >= 2 and str(entry[1]) == prompt_id:
+            return True
+        if isinstance(entry, dict) and str(entry.get("prompt_id") or "") == prompt_id:
+            return True
+    return False
 
 
 class ComfyUIClient:
@@ -131,12 +143,27 @@ class ComfyUIClient:
             name = data["name"]
             return f"{subfolder}/{name}" if subfolder else name
 
-    async def interrupt(self, base_url: str) -> None:
+    async def interrupt(self, base_url: str, prompt_id: str | None = None) -> bool:
+        """Cancel a specific ComfyUI prompt when possible, avoiding interrupting unrelated jobs."""
         try:
             async with httpx.AsyncClient(timeout=httpx.Timeout(5.0)) as client:
-                await client.post(f"{base_url}/interrupt")
+                if prompt_id:
+                    q_resp = await client.get(f"{base_url}/queue")
+                    if q_resp.status_code != 200:
+                        return False
+                    q_data = q_resp.json()
+                    if _queue_contains_prompt(q_data.get("queue_pending"), prompt_id):
+                        del_resp = await client.post(f"{base_url}/queue", json={"delete": [prompt_id]})
+                        return del_resp.status_code == 200
+                    if _queue_contains_prompt(q_data.get("queue_running"), prompt_id):
+                        int_resp = await client.post(f"{base_url}/interrupt")
+                        return int_resp.status_code == 200
+                    # Prompt is neither pending nor running under us — never hit global /interrupt!
+                    return False
+                resp = await client.post(f"{base_url}/interrupt")
+                return resp.status_code == 200
         except Exception:
-            pass
+            return False
 
     async def free_vram(self, base_url: str) -> bool:
         """Unload all loaded models and clear execution cache in ComfyUI."""
@@ -146,7 +173,17 @@ class ComfyUIClient:
                     f"{base_url}/free",
                     json={"unload_models": True, "free_memory": True},
                 )
-                return resp.status_code == 200
+                if resp.status_code != 200:
+                    return False
+                try:
+                    q_resp = await client.get(f"{base_url}/queue", timeout=3.0)
+                    if q_resp.status_code == 200:
+                        q_data = q_resp.json()
+                        if q_data.get("queue_running"):
+                            return False
+                except Exception:
+                    pass
+                return True
         except Exception:
             return False
 
@@ -156,126 +193,133 @@ class ComfyUIClient:
         workflow: dict[str, Any],
         on_progress: ProgressCallback | None = None,
         cancel_event: asyncio.Event | None = None,
+        on_prompt_submitted: PromptSubmittedCallback | None = None,
     ) -> tuple[bytes, dict[str, Any]]:
         """Submit workflow, monitor WS progress until done, and return the output image bytes."""
         client_id = uuid.uuid4().hex
         ws_url = _http_to_ws(base_url, client_id)
 
         ws_disconnected = False
-        async with websockets.connect(ws_url, open_timeout=10.0, max_size=16 * 1024 * 1024) as ws:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
-                submit = await client.post(
-                    f"{base_url}/prompt",
-                    json={"prompt": workflow, "client_id": client_id},
-                )
-                if submit.status_code >= 400:
-                    raise RuntimeError(
-                        f"ComfyUI /prompt rejected workflow (HTTP {submit.status_code}): {submit.text[:600]}"
+        prompt_id = ""
+        try:
+            async with websockets.connect(ws_url, open_timeout=10.0, max_size=16 * 1024 * 1024) as ws:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
+                    submit = await client.post(
+                        f"{base_url}/prompt",
+                        json={"prompt": workflow, "client_id": client_id},
                     )
-                sub_data = submit.json()
-                prompt_id = sub_data.get("prompt_id")
-                if not prompt_id:
-                    raise RuntimeError(f"ComfyUI did not return prompt_id: {sub_data}")
+                    if submit.status_code >= 400:
+                        raise RuntimeError(
+                            f"ComfyUI /prompt rejected workflow (HTTP {submit.status_code}): {submit.text[:600]}"
+                        )
+                    sub_data = submit.json()
+                    prompt_id = str(sub_data.get("prompt_id") or "")
+                    if not prompt_id:
+                        raise RuntimeError(f"ComfyUI did not return prompt_id: {sub_data}")
+                    if on_prompt_submitted:
+                        on_prompt_submitted(prompt_id)
 
-            deadline = asyncio.get_running_loop().time() + self.timeout_seconds
-            finished = False
-            while not finished:
-                if cancel_event and cancel_event.is_set():
-                    await self.interrupt(base_url)
-                    raise asyncio.CancelledError("ComfyUI render cancelled by user.")
-                remaining = deadline - asyncio.get_running_loop().time()
-                if remaining <= 0:
-                    await self.interrupt(base_url)
-                    raise TimeoutError(f"ComfyUI prompt {prompt_id} timed out after {self.timeout_seconds}s.")
-
-                try:
-                    raw = await asyncio.wait_for(ws.recv(), timeout=min(1.0, remaining))
-                except asyncio.TimeoutError:
-                    continue
-                except (websockets.exceptions.ConnectionClosed, OSError):
-                    ws_disconnected = True
-                    break
-
-                if not isinstance(raw, str):
-                    continue
-                try:
-                    msg = json.loads(raw)
-                except json.JSONDecodeError:
-                    continue
-
-                mtype = msg.get("type")
-                mdata = msg.get("data") or {}
-                if mdata.get("prompt_id") and mdata.get("prompt_id") != prompt_id:
-                    continue
-
-                if mtype == "progress" and on_progress:
-                    on_progress(
-                        {
-                            "event": "step",
-                            "node": mdata.get("node"),
-                            "value": mdata.get("value", 0),
-                            "max": mdata.get("max", 0),
-                        }
-                    )
-                elif mtype == "executing":
-                    node_id = mdata.get("node")
-                    if node_id is None:
-                        finished = True
-                    elif on_progress:
-                        on_progress({"event": "node", "node": node_id})
-                elif mtype == "execution_error":
-                    raise RuntimeError(
-                        f"ComfyUI execution error in node {mdata.get('node_type')}: "
-                        f"{mdata.get('exception_message', 'unknown error')}"
-                    )
-                elif mtype == "execution_interrupted":
-                    raise asyncio.CancelledError("ComfyUI execution was interrupted.")
-
-        # Fallback: if WebSocket dropped mid-render, poll /history/{prompt_id} until complete.
-        if ws_disconnected:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(15.0)) as client:
-                while True:
+                deadline = asyncio.get_running_loop().time() + self.timeout_seconds
+                finished = False
+                while not finished:
                     if cancel_event and cancel_event.is_set():
-                        await self.interrupt(base_url)
+                        await self.interrupt(base_url, prompt_id=prompt_id)
                         raise asyncio.CancelledError("ComfyUI render cancelled by user.")
                     remaining = deadline - asyncio.get_running_loop().time()
                     if remaining <= 0:
-                        await self.interrupt(base_url)
-                        raise TimeoutError(f"ComfyUI prompt {prompt_id} timed out after WS disconnect.")
+                        await self.interrupt(base_url, prompt_id=prompt_id)
+                        raise TimeoutError(f"ComfyUI prompt {prompt_id} timed out after {self.timeout_seconds}s.")
+
                     try:
-                        poll = await client.get(f"{base_url}/history/{prompt_id}")
-                        if poll.status_code == 200:
-                            pdata = poll.json()
-                            if prompt_id in pdata:
-                                status_info = (pdata[prompt_id].get("status") or {})
-                                if status_info.get("status_str") == "error":
-                                    raise RuntimeError(f"ComfyUI execution error for {prompt_id}: {status_info}")
-                                break
-                    except httpx.HTTPError:
-                        pass
-                    await asyncio.sleep(min(2.0, max(0.2, remaining)))
+                        raw = await asyncio.wait_for(ws.recv(), timeout=min(1.0, remaining))
+                    except asyncio.TimeoutError:
+                        continue
+                    except (websockets.exceptions.ConnectionClosed, OSError):
+                        ws_disconnected = True
+                        break
 
-        async with httpx.AsyncClient(timeout=httpx.Timeout(60.0)) as client:
-            hist_resp = await client.get(f"{base_url}/history/{prompt_id}")
-            hist_resp.raise_for_status()
-            history = hist_resp.json().get(prompt_id, {})
-            outputs = history.get("outputs", {})
-            chosen_image: dict[str, Any] | None = None
-            for node_out in outputs.values():
-                imgs = node_out.get("images") or []
-                if imgs:
-                    chosen_image = imgs[0]
-                    break
-            if not chosen_image:
-                raise RuntimeError(f"ComfyUI prompt {prompt_id} finished with no image outputs.")
+                    if not isinstance(raw, str):
+                        continue
+                    try:
+                        msg = json.loads(raw)
+                    except json.JSONDecodeError:
+                        continue
 
-            view_resp = await client.get(
-                f"{base_url}/view",
-                params={
-                    "filename": chosen_image["filename"],
-                    "subfolder": chosen_image.get("subfolder", ""),
-                    "type": chosen_image.get("type", "output"),
-                },
-            )
-            view_resp.raise_for_status()
-            return view_resp.content, {"prompt_id": prompt_id, "output_meta": chosen_image}
+                    mtype = msg.get("type")
+                    mdata = msg.get("data") or {}
+                    if mdata.get("prompt_id") and mdata.get("prompt_id") != prompt_id:
+                        continue
+
+                    if mtype == "progress" and on_progress:
+                        on_progress(
+                            {
+                                "event": "step",
+                                "node": mdata.get("node"),
+                                "value": mdata.get("value", 0),
+                                "max": mdata.get("max", 0),
+                            }
+                        )
+                    elif mtype == "executing":
+                        node_id = mdata.get("node")
+                        if node_id is None:
+                            finished = True
+                        elif on_progress:
+                            on_progress({"event": "node", "node": node_id})
+                    elif mtype == "execution_error":
+                        raise RuntimeError(
+                            f"ComfyUI execution error in node {mdata.get('node_type')}: "
+                            f"{mdata.get('exception_message', 'unknown error')}"
+                        )
+                    elif mtype == "execution_interrupted":
+                        raise asyncio.CancelledError("ComfyUI execution was interrupted.")
+
+            if ws_disconnected:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(15.0)) as client:
+                    while True:
+                        if cancel_event and cancel_event.is_set():
+                            await self.interrupt(base_url, prompt_id=prompt_id)
+                            raise asyncio.CancelledError("ComfyUI render cancelled by user.")
+                        remaining = deadline - asyncio.get_running_loop().time()
+                        if remaining <= 0:
+                            await self.interrupt(base_url, prompt_id=prompt_id)
+                            raise TimeoutError(f"ComfyUI prompt {prompt_id} timed out after WS disconnect.")
+                        try:
+                            poll = await client.get(f"{base_url}/history/{prompt_id}")
+                            if poll.status_code == 200:
+                                pdata = poll.json()
+                                if prompt_id in pdata:
+                                    status_info = (pdata[prompt_id].get("status") or {})
+                                    if status_info.get("status_str") == "error":
+                                        raise RuntimeError(f"ComfyUI execution error for {prompt_id}: {status_info}")
+                                    break
+                        except httpx.HTTPError:
+                            pass
+                        await asyncio.sleep(min(2.0, max(0.2, remaining)))
+
+            async with httpx.AsyncClient(timeout=httpx.Timeout(60.0)) as client:
+                hist_resp = await client.get(f"{base_url}/history/{prompt_id}")
+                hist_resp.raise_for_status()
+                history = hist_resp.json().get(prompt_id, {})
+                outputs = history.get("outputs", {})
+                chosen_image: dict[str, Any] | None = None
+                for node_out in outputs.values():
+                    imgs = node_out.get("images") or []
+                    if imgs:
+                        chosen_image = imgs[0]
+                        break
+                if not chosen_image:
+                    raise RuntimeError(f"ComfyUI prompt {prompt_id} finished with no image outputs.")
+
+                view_resp = await client.get(
+                    f"{base_url}/view",
+                    params={
+                        "filename": chosen_image["filename"],
+                        "subfolder": chosen_image.get("subfolder", ""),
+                        "type": chosen_image.get("type", "output"),
+                    },
+                )
+                view_resp.raise_for_status()
+                return view_resp.content, {"prompt_id": prompt_id, "output_meta": chosen_image}
+        finally:
+            if on_prompt_submitted and prompt_id:
+                on_prompt_submitted("")

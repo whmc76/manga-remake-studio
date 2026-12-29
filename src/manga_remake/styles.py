@@ -95,9 +95,8 @@ BUILTIN_STYLES: list[StylePreset] = [
             "unless the artwork explicitly depicts a different build or ethnicity."
         ),
         lighting_hint=(
-            "Bright, well-lit, evenly exposed natural daylight or crisp indoor ceiling lights ON with clear "
-            "room and skin visibility, subtle film grain, realistic shadows. Avoid unmotivated lights-off dim "
-            "rooms or heavy black vignette."
+            "Preserve the source scene's lighting intent with balanced, readable exposure "
+            "and realistic shadows; avoid unintended darkness or flat washed-out shading."
         ),
     ),
     StylePreset(
@@ -262,13 +261,10 @@ def text_mode_prompt_instruction(mode: TextMode) -> str:
     """Return rendering instructions for ComfyUI based on the selected TextMode."""
     if mode in (TextMode.TRANSLATE_RETYPESET, TextMode.CLEAN_TEXTLESS):
         return (
-            "SFX & OVERLAY ERASURE: Completely erase and seamlessly inpaint ALL speech bubbles, thought bubbles, "
-            "narration boxes, dialogue captions, floating page numbers, floating Japanese/Chinese hand-drawn "
-            "sound-effect calligraphy (kana/kanji SFX such as する/ぴく/パチン), diamond/burst SFX boxes, "
-            "speed/tremble lines, and sweat-emphasis marks. Restore ONLY clean bare unmarked skin, plain solid "
-            "fabric, empty hands, or natural background underneath — NEVER reinterpret SFX strokes as physical "
-            "objects (scissors, tools, debris), skin tattoos, body paint, bruises, scars, or printed logos/emblems. "
-            "Keep all manga panel borders, white gutters, framing, camera angles, poses, and character composition strictly intact."
+            "OVERLAY REMOVAL: Remove floating speech bubbles, thought bubbles, narration boxes, "
+            "dialogue captions, page numbers, and hand-drawn sound-effect calligraphy from the artwork layer, "
+            "seamlessly restoring the underlying skin, fabric, or background. Preserve real in-world signs, "
+            "screen interfaces, garment patterns, props, and panel borders strictly from the source."
         )
     return (
         "Preserve all manga panel borders, gutters, speech bubbles, narration boxes, and dialogue text "

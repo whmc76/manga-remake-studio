@@ -237,6 +237,7 @@ async def test_harness_multi_turn_tool_loop_and_jsonl_trace(tmp_path: Path) -> N
             "tool_calls": [
                 {"id": "c3", "name": "retypeset_page_cpu", "arguments": {"page_index": 0, "target_language": "en"}},
                 {"id": "c4", "name": "inspect_page_image", "arguments": {"page_index": 0, "layer": "final", "target_language": "en"}},
+                {"id": "c4b", "name": "audit_page_panels", "arguments": {"page_index": 0}},
             ],
         },
         {
@@ -248,7 +249,10 @@ async def test_harness_multi_turn_tool_loop_and_jsonl_trace(tmp_path: Path) -> N
     ]
 
     with patch.object(pipe.vlm, "chat_with_tools", new_callable=AsyncMock) as mock_tools, \
-         patch.object(pipe.vlm, "plan_page_edit", new_callable=AsyncMock) as mock_plan:
+         patch.object(pipe.vlm, "plan_page_edit", new_callable=AsyncMock) as mock_plan, \
+         patch.object(pipe.vlm, "critique_panel", new_callable=AsyncMock) as mock_critique:
+        from manga_remake.memory import PanelAudit
+
         mock_tools.side_effect = turns_responses
         mock_plan.return_value = PagePlan(
             page_role="story",
@@ -257,12 +261,13 @@ async def test_harness_multi_turn_tool_loop_and_jsonl_trace(tmp_path: Path) -> N
             edit_prompt="Convert to sunlit beach still.",
             negative_prompt="anime",
         )
+        mock_critique.return_value = PanelAudit(panel_index=0, verdict="pass", summary="Verified")
         harness = MangaRemakeHarness(pipe, max_turns=6)
         summary = await harness.run(goal="Remake and verify page 0", target_pages=[0])
 
     assert summary.status == "done"
     assert summary.turns == 4
-    assert summary.tool_calls_count == 5
+    assert summary.tool_calls_count == 6
     assert summary.verified_pages == [0]
     trace_file = Path(summary.trace_path)
     assert trace_file.exists()
@@ -407,7 +412,9 @@ async def test_detect_language_and_zero_llm_same_lang_skip() -> None:
 
 
 def test_noctq_multi_anchor_workflow_and_prompt_binding() -> None:
-    from manga_remake.pipeline import _compose_anchor_bound_prompt, _is_portrait_anchor_candidate
+    from manga_remake.director import compile_panel_prompt
+    from manga_remake.memory import PanelDetail
+    from manga_remake.pipeline import _is_portrait_anchor_candidate
     from manga_remake.workflows import ResolvedModels, build_noctq_workflow
 
     models = ResolvedModels(
@@ -432,12 +439,11 @@ def test_noctq_multi_anchor_workflow_and_prompt_binding() -> None:
     assert enc["images.image_3"] == ["20", 0]
     assert wf["20"]["inputs"]["image"] == "char_akira.png"
 
-    bound_both = _compose_anchor_bound_prompt("Panel text", has_scene_anchor=True, has_char_anchor=True)
+    bound_both = compile_panel_prompt("Panel text", has_scene_anchor=True, has_char_anchor=True)
     assert "<image2>" in bound_both and "<image3>" in bound_both
 
-    bound_char = _compose_anchor_bound_prompt("Office panel", has_scene_anchor=False, has_char_anchor=False, same_role_as_image2="char")
+    bound_char = compile_panel_prompt("Office panel", has_scene_anchor=False, has_char_anchor=False, same_role_as_image2="char")
     assert "do NOT copy <image2>'s clothing" in bound_char
 
-    from manga_remake.memory import PanelDetail
-    assert _is_portrait_anchor_candidate(PanelDetail(panel_index=2, action="close-up portrait of Akira")) is True
-    assert _is_portrait_anchor_candidate(PanelDetail(panel_index=1, action="rear view from behind diving")) is False
+    assert _is_portrait_anchor_candidate(PanelDetail(panel_index=2, action="close-up portrait of subject")) is True
+    assert _is_portrait_anchor_candidate(PanelDetail(panel_index=1, action="rear view from behind")) is False

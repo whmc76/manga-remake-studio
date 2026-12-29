@@ -34,6 +34,7 @@ from manga_remake.memory import (
 )
 from manga_remake.panels import DetectedPanel, detect_manga_panels
 from manga_remake.pipeline import MangaPipeline, open_or_create_project
+from manga_remake.workflows import ResolvedModels
 from manga_remake.server import create_app
 
 
@@ -223,7 +224,8 @@ def test_klein_positive_reinforcement_and_actor_scoped_age() -> None:
 
     teen_panel = PanelDetail(panel_index=4, actors=[PanelActor(char_id="akira", resolution="confirmed")], subject_gender="female")
     teen_prompt = compile_panel_prompt("Render <image1>.", panel=teen_panel, memory=bm, backend=caps)
-    assert "16-17yo Japanese high school girl" in teen_prompt
+    assert "SUBJECT LIFE STAGE: high school student" in teen_prompt
+    assert "FEMALE" in teen_prompt
 
 
 @pytest.mark.asyncio
@@ -343,6 +345,7 @@ def test_api_character_override_panel_patch_and_audit_endpoints(tmp_path: Path, 
     )
     layout = detect_manga_panels(Path(manifest.pages[0].source_path))
     manifest.pages[0].chapter_id = "ch1"
+    manifest.pages[0].edit_prompt = "Fallback full page prompt"
     manifest.pages[0].panel_breakdown = [
         PanelDetail(panel_index=dp.panel_index, edit_prompt="ok", bbox=dp.bbox) for dp in layout
     ]
@@ -486,20 +489,20 @@ def test_sfx_erasure_positive_and_negative_with_conflict_guard() -> None:
     from manga_remake.memory import sanitize_negative_prompt
 
     p_clean = PanelDetail(panel_index=1, action="removing skirt in room", edit_prompt="Clean bare skin and plain fabric.")
-    neg = "tattoo, red tattoo, scissors, underwear emblem, kana, sound effects, blurry"
+    neg = "tattoo, red tattoo, emblem, underwear emblem, kana, sound effects, blurry"
     kept = sanitize_negative_prompt(neg, [p_clean])
-    assert "tattoo" in kept and "scissors" in kept and "underwear emblem" in kept
+    assert "tattoo" in kept and "emblem" in kept and "underwear emblem" in kept
 
-    # If a story panel genuinely depicts a tattoo or scissors, strip that conflicting negative only.
-    p_real = PanelDetail(panel_index=2, action="holding scissors near a dragon tattoo", edit_prompt="Real scissors and tattoo.")
+    # If a story panel genuinely depicts a tattoo or emblem, strip that conflicting negative only.
+    p_real = PanelDetail(panel_index=2, action="wearing a badge emblem near a dragon tattoo", edit_prompt="Real emblem and tattoo.")
     filtered = sanitize_negative_prompt(neg, [p_real])
     assert "tattoo" not in filtered
-    assert "scissors" not in filtered
+    assert "emblem" not in filtered
     assert "kana" in filtered
 
     compiled = compile_panel_prompt("Render <image1>.", panel=p_clean, erase_sfx=True)
-    assert "SFX & OVERLAY ERASURE" in compiled
-    assert "NEVER turn SFX ink strokes into real objects" in compiled
+    assert "OVERLAY REMOVAL" in compiled
+    assert "without inventing extra objects" in compiled
 
 
 def test_panel_splitter_handles_minor_gutter_crossing(tmp_path: Path) -> None:
@@ -881,6 +884,60 @@ def test_composite_original_bubbles_rejects_halftone_face_region(tmp_path: Path)
     # Real pure-white speech bubble MUST be pasted cleanly!
     assert res.getpixel((380, 520))[0] > 240
     assert res.getpixel((410, 464))[0] < 30
+
+
+def test_composite_original_bubbles_escapes_kanji_center_hole_and_rescues_wide_dense_bubbles(tmp_path: Path) -> None:
+    from manga_remake.typesetter import composite_original_bubbles_from_source
+
+    src = tmp_path / "src_kanji.png"
+    base = tmp_path / "base_kanji.png"
+    out = tmp_path / "out_kanji.png"
+
+    im_src = Image.new("RGB", (600, 800), (70, 70, 70))
+    ds = ImageDraw.Draw(im_src)
+
+    # 1. Wide multi-column vertical bubble (aspect ~1.3) whose EXACT CENTER falls inside
+    #    a closed black kanji box (e.g. 口 / 国), trapping any naive single-center BFS.
+    ds.ellipse([60, 120, 220, 330], fill=(255, 255, 255), outline=(10, 10, 10), width=4)
+    # Closed hollow square right around center (140, 225)
+    ds.rectangle([126, 211, 154, 239], fill=(255, 255, 255), outline=(0, 0, 0), width=4)
+    for yy in range(150, 300, 22):
+        if not (205 <= yy <= 245):
+            ds.rectangle([90, yy, 110, yy + 9], fill=(0, 0, 0))
+            ds.rectangle([168, yy, 188, yy + 9], fill=(0, 0, 0))
+
+    # 2. Dense 4-column CJK-style speech bubble with realistic thin antialiased edges (~4-5% midtones).
+    ds.ellipse([320, 420, 490, 630], fill=(255, 255, 255), outline=(10, 10, 10), width=4)
+    for cx in (352, 384, 416, 448):
+        for yy in range(455, 595, 18):
+            ds.rectangle([cx - 5, yy, cx + 5, yy + 6], fill=(205, 205, 205))
+            ds.rectangle([cx - 4, yy, cx + 4, yy + 6], fill=(0, 0, 0))
+
+    # 3. Fake halftone oval face that MUST stay rejected.
+    ds.ellipse([50, 440, 210, 640], fill=(252, 252, 252), outline=(10, 10, 10), width=4)
+    for yy in range(485, 575, 6):
+        ds.rectangle([80, yy, 180, yy + 2], fill=(205, 205, 205))
+    ds.rectangle([90, 495, 120, 510], fill=(10, 10, 10))
+    ds.rectangle([140, 495, 170, 510], fill=(10, 10, 10))
+
+    im_src.save(src, format="PNG")
+    Image.new("RGB", (600, 800), (180, 120, 90)).save(base, format="PNG")
+
+    # Pass a deliberately shifted seed box (misses bubble 1 & bubble 2) so rescue + multi-seed BFS must recover both.
+    out_path, pasted = composite_original_bubbles_from_source(
+        source_path=src,
+        base_image_path=base,
+        output_path=out,
+        seed_boxes=[[50 / 600, 440 / 800, 210 / 600, 640 / 800]],
+    )
+    assert out_path.exists()
+    assert pasted == 2
+    res = Image.open(out_path).convert("RGB")
+    # Both real bubbles MUST be pasted cleanly (interior white pixels).
+    assert res.getpixel((110, 145))[0] > 240
+    assert res.getpixel((405, 435))[0] > 240
+    # Halftone face MUST remain untouched base photo color.
+    assert res.getpixel((130, 520)) == (180, 120, 90)
 
 
 @pytest.mark.asyncio
@@ -1468,8 +1525,8 @@ async def test_translate_and_render_call_external_gpu_wait(tmp_path: Path) -> No
         patch.object(pipe.comfy, "execute_workflow", side_effect=fake_exec),
         patch.object(pipe.comfy, "free_vram", return_value=True),
         patch.object(pipe.vlm, "unload_vram", return_value=True),
-        patch("manga_remake.pipeline.auto_select_models", return_value={}),
-        patch("manga_remake.pipeline.build_noctq_workflow", return_value={"1": {}}),
+        patch("manga_remake.pipeline.auto_select_models", return_value=ResolvedModels(unet_name="u.safetensors", clip_name="c.safetensors", vae_name="v.safetensors")),
+        patch("manga_remake.rendering.build_noctq_workflow", return_value={"1": {}}),
     ):
         await pipe.translate_pages([0], force=True, auto_retypeset=False)
         await pipe.render_pages([0], force=True)
@@ -1482,15 +1539,15 @@ def test_compile_panel_prompt_anatomy_and_exposure_locks() -> None:
         "Faithfully re-render <image1> 1:1 as a school corridor still.",
         panel=PanelDetail(panel_index=1, location="school corridor", lighting="overhead fluorescent"),
     )
-    assert "ANATOMY INTEGRITY LOCK:" in lit_prompt
-    assert "EXPOSURE LOCK:" in lit_prompt
+    assert "ANATOMY INTEGRITY:" in lit_prompt
+    assert "EXPOSURE INTENT:" in lit_prompt
 
     night_prompt = compile_panel_prompt(
         "Faithfully re-render <image1> 1:1 on a night street exterior.",
         panel=PanelDetail(panel_index=1, location="night street", lighting="streetlights"),
     )
-    assert "ANATOMY INTEGRITY LOCK:" in night_prompt
-    assert "EXPOSURE LOCK:" not in night_prompt
+    assert "ANATOMY INTEGRITY:" in night_prompt
+    assert "EXPOSURE INTENT:" not in night_prompt
 
 
 @pytest.mark.asyncio
@@ -1530,8 +1587,8 @@ async def test_render_full_page_uses_full_page_resolution(tmp_path: Path) -> Non
         patch.object(pipe.comfy, "execute_workflow", return_value=(fake_png, {})),
         patch.object(pipe.comfy, "free_vram", return_value=True),
         patch.object(pipe.vlm, "unload_vram", return_value=True),
-        patch("manga_remake.pipeline.auto_select_models", return_value={}),
-        patch("manga_remake.pipeline.build_noctq_workflow", side_effect=fake_build_wf),
+        patch("manga_remake.pipeline.auto_select_models", return_value=ResolvedModels(unet_name="u.safetensors", clip_name="c.safetensors", vae_name="v.safetensors")),
+        patch("manga_remake.rendering.build_noctq_workflow", side_effect=fake_build_wf),
     ):
         await pipe.render_pages([0], force=True)
 
@@ -1588,8 +1645,8 @@ async def test_render_full_page_never_injects_other_page_as_image2(tmp_path: Pat
         patch.object(pipe.comfy, "execute_workflow", return_value=(fake_png, {})),
         patch.object(pipe.comfy, "free_vram", return_value=True),
         patch.object(pipe.vlm, "unload_vram", return_value=True),
-        patch("manga_remake.pipeline.auto_select_models", return_value={}),
-        patch("manga_remake.pipeline.build_noctq_workflow", side_effect=fake_build_wf),
+        patch("manga_remake.pipeline.auto_select_models", return_value=ResolvedModels(unet_name="u.safetensors", clip_name="c.safetensors", vae_name="v.safetensors")),
+        patch("manga_remake.rendering.build_noctq_workflow", side_effect=fake_build_wf),
     ):
         await pipe.render_pages([1], force=True)
 
@@ -1607,9 +1664,9 @@ def test_sanitize_negative_strips_double_negatives_and_photorealism_lock() -> No
         "Convert <image1> 1:1.",
         style_id="cinematic_live_action",
     )
-    assert "PHOTOREALISM LOCK:" in pr_prompt
-    assert "ANATOMY INTEGRITY LOCK:" in pr_prompt
-    assert "EXPOSURE LOCK:" in pr_prompt
+    assert "STYLE FIDELITY:" in pr_prompt
+    assert "ANATOMY INTEGRITY:" in pr_prompt
+    assert "EXPOSURE INTENT:" in pr_prompt
 
     anime_prompt = compile_panel_prompt(
         "Convert <image1> 1:1.",
@@ -1685,8 +1742,8 @@ async def test_render_four_candidates_select_and_lock_via_api(tmp_path: Path, mo
         patch.object(pipe.comfy, "execute_workflow", side_effect=fake_exec),
         patch.object(pipe.comfy, "free_vram", return_value=True),
         patch.object(pipe.vlm, "unload_vram", return_value=True),
-        patch("manga_remake.pipeline.auto_select_models", return_value={}),
-        patch("manga_remake.pipeline.build_noctq_workflow", side_effect=fake_build_wf),
+        patch("manga_remake.pipeline.auto_select_models", return_value=ResolvedModels(unet_name="u.safetensors", clip_name="c.safetensors", vae_name="v.safetensors")),
+        patch("manga_remake.rendering.build_noctq_workflow", side_effect=fake_build_wf),
     ):
         cands = await pipe.render_page_candidates(0, count=4)
 
@@ -1716,3 +1773,616 @@ async def test_render_four_candidates_select_and_lock_via_api(tmp_path: Path, mo
     assert r_sel.status_code == 200
     assert r_sel.json()["page"]["selected_candidate"] == 1
     assert r_sel.json()["page"]["locked"] is True
+
+
+def test_default_view_mode_is_side_and_settings_persist_to_new_projects(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from fastapi.testclient import TestClient
+    from manga_remake import server
+    from manga_remake.config import AppConfig
+
+    cfg = AppConfig(output_root=str(tmp_path / "out"))
+    assert cfg.default_view_mode == "side"
+    assert cfg.default_output_layer == "final"
+    assert cfg.default_split_pos == 50
+
+    html = (Path(__file__).resolve().parents[1] / "src" / "manga_remake" / "web" / "index.html").read_text(
+        encoding="utf-8"
+    )
+    assert 'value="side" checked' in html
+    assert 'data-mode="side"' in html
+    assert 'value="split" checked' not in html
+    assert 'id="candidate-dialog"' in html
+    assert 'id="btn-open-candidates"' in html
+    assert 'id="candidate-strip"' not in html
+
+    book_a = tmp_path / "book_a"
+    book_b = tmp_path / "book_b"
+    book_a.mkdir(parents=True)
+    book_b.mkdir(parents=True)
+    Image.new("RGB", (400, 600), (120, 120, 120)).save(book_a / "001.jpg", format="JPEG")
+    Image.new("RGB", (400, 600), (160, 160, 160)).save(book_b / "001.jpg", format="JPEG")
+
+    saved_cfgs: list[AppConfig] = []
+    monkeypatch.setattr(server, "save_config", lambda c: saved_cfgs.append(c.model_copy(deep=True)))
+
+    app = server.create_app(cfg)
+    client = TestClient(app)
+
+    r_cfg = client.put(
+        "/api/config",
+        json={
+            "default_view_mode": "split",
+            "default_output_layer": "clean",
+            "default_split_pos": 35,
+            "ui_open_panels": ["panel-memory", "panel-style"],
+            "default_agent_goal": "Keep lighting consistent",
+        },
+    )
+    assert r_cfg.status_code == 200
+    assert r_cfg.json()["default_view_mode"] == "split"
+    assert r_cfg.json()["default_output_layer"] == "clean"
+    assert r_cfg.json()["default_split_pos"] == 35
+    assert r_cfg.json()["ui_open_panels"] == ["panel-memory", "panel-style"]
+    assert r_cfg.json()["default_agent_goal"] == "Keep lighting consistent"
+
+    r_open_a = client.post("/api/projects/open", json={"path": str(book_a)})
+    assert r_open_a.status_code == 200
+
+    r_set_a = client.put(
+        "/api/project/settings",
+        json={
+            "style_preset": "full_color_anime",
+            "custom_style": "warm sunset tone",
+            "casting_note": "natural look",
+            "target_language": "en",
+            "text_mode": "preserve_original_bubbles",
+            "use_scene_anchor_ref": False,
+        },
+    )
+    assert r_set_a.status_code == 200
+    assert app.state.studio.config.default_style_preset == "full_color_anime"
+    assert app.state.studio.config.default_target_language == "en"
+    assert app.state.studio.config.default_text_mode == "preserve_original_bubbles"
+    assert app.state.studio.config.default_use_scene_anchor_ref is False
+
+    # Newly opened project inherits the user's latest settings.
+    r_open_b = client.post("/api/projects/open", json={"path": str(book_b)})
+    assert r_open_b.status_code == 200
+    proj_b = r_open_b.json()["project"]
+    assert proj_b["style_preset"] == "full_color_anime"
+    assert proj_b["custom_style"] == "warm sunset tone"
+    assert proj_b["casting_note"] == "natural look"
+    assert proj_b["target_language"] == "en"
+    assert proj_b["text_mode"] == "preserve_original_bubbles"
+    assert proj_b["use_scene_anchor_ref"] is False
+
+    # Changing settings on B does not overwrite A's already-saved manifest.
+    r_set_b = client.put("/api/project/settings", json={"target_language": "ja"})
+    assert r_set_b.status_code == 200
+    r_reopen_a = client.post("/api/projects/open", json={"path": str(book_a)})
+    assert r_reopen_a.status_code == 200
+    assert r_reopen_a.json()["project"]["target_language"] == "en"
+    assert saved_cfgs
+
+
+@pytest.mark.asyncio
+async def test_render_candidates_snapshots_baseline_and_appends_history(tmp_path: Path) -> None:
+    import io
+    from manga_remake.styles import TextMode
+
+    manga = tmp_path / "cand_hist_book"
+    out = tmp_path / "out"
+    manga.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (600, 900), (140, 140, 140)).save(manga / "001.jpg", format="JPEG")
+    manifest = open_or_create_project(manga, out)
+    manifest.text_mode = TextMode.CLEAN_TEXTLESS
+
+    existing_clean = out / "existing_clean.png"
+    Image.new("RGB", (200, 300), (10, 20, 30)).save(existing_clean, format="PNG")
+    manifest.pages[0].edit_prompt = "Convert <image1> 1:1 into real photo"
+    manifest.pages[0].seed = 100
+    manifest.pages[0].clean_output_path = str(existing_clean)
+    manifest.pages[0].output_path = str(existing_clean)
+    manifest.pages[0].elapsed_comfy_s = 12.5
+    manifest.pages[0].status = "done"
+    manifest.save()
+
+    pipe = MangaPipeline(AppConfig(output_root=str(out), panel_by_panel=False), manifest)
+    seeds_seen: list[int] = []
+
+    def fake_build_wf(**kw):
+        seeds_seen.append(int(kw["seed"]))
+        return {"1": {"seed": kw["seed"]}}
+
+    async def fake_exec(_url, wf, **kw):
+        val = 80 + (wf["1"]["seed"] % 150)
+        buf = io.BytesIO()
+        Image.new("RGB", (200, 300), (val, val, val)).save(buf, format="PNG")
+        return buf.getvalue(), {}
+
+    with (
+        patch.object(pipe, "_wait_for_external_gpu_lease", new_callable=AsyncMock),
+        patch.object(
+            pipe.comfy,
+            "probe",
+            return_value={
+                "ok": True,
+                "url": "http://127.0.0.1:8510",
+                "object_info": {},
+                "has_qwen21_node": True,
+                "has_qwen21_cache": False,
+            },
+        ),
+        patch.object(pipe.comfy, "upload_image", return_value="up.png"),
+        patch.object(pipe.comfy, "execute_workflow", side_effect=fake_exec),
+        patch.object(pipe.comfy, "free_vram", return_value=True),
+        patch.object(pipe.vlm, "unload_vram", return_value=True),
+        patch("manga_remake.pipeline.auto_select_models", return_value=ResolvedModels(unet_name="u.safetensors", clip_name="c.safetensors", vae_name="v.safetensors")),
+        patch("manga_remake.rendering.build_noctq_workflow", side_effect=fake_build_wf),
+    ):
+        batch1 = await pipe.render_page_candidates(0, count=2)
+        assert [c.index for c in batch1] == [1, 2]
+        assert [c.index for c in manifest.pages[0].candidates] == [0, 1, 2]
+        assert manifest.pages[0].candidates[0].label == "原结果"
+        assert manifest.pages[0].candidates[0].seed == 100
+        assert manifest.pages[0].selected_candidate == 0
+
+        batch2 = await pipe.render_page_candidates(0, count=2)
+        assert [c.index for c in batch2] == [3, 4]
+        all_cands = manifest.pages[0].candidates
+        assert [c.index for c in all_cands] == [0, 1, 2, 3, 4]
+        assert len({c.seed for c in all_cands}) == 5
+        assert all(Path(c.final_path).exists() for c in all_cands)
+
+        pipe.select_page_candidate(0, 0, lock_after=False)
+        assert manifest.pages[0].selected_candidate == 0
+        assert manifest.pages[0].seed == 100
+
+
+def test_merge_reduce_windows_female_not_flagged_as_male_conflict() -> None:
+    from manga_remake.memory import ChapterRecord, PageScanNote, ReduceWindow, merge_reduce_windows
+
+    w1 = ReduceWindow(
+        window_id="w1",
+        core_start=0,
+        core_end=1,
+        chapters=[ChapterRecord(chapter_id="c1", title="Story A", start_page=0, end_page=1)],
+        characters=[
+            CharacterProfile(
+                char_id="kase",
+                canonical_name="Kase",
+                chapter_ids=["c1"],
+                gender_and_pronouns="female (she/her)",
+                gender_status="confirmed",
+            )
+        ],
+    )
+    w2 = ReduceWindow(
+        window_id="w2",
+        core_start=2,
+        core_end=3,
+        chapters=[ChapterRecord(chapter_id="c1", title="Story A", start_page=2, end_page=3)],
+        characters=[
+            CharacterProfile(
+                char_id="kase",
+                canonical_name="Kase",
+                chapter_ids=["c1"],
+                gender_and_pronouns="female / 女",
+                gender_status="confirmed",
+            )
+        ],
+    )
+    notes = [PageScanNote(page_index=i, page_role="story") for i in range(4)]
+    mem = merge_reduce_windows([w1, w2], notes)
+    assert len(mem.characters) == 1
+    assert mem.characters[0].gender_status == "confirmed"
+
+    # Real female vs male conflict in the SAME chapter MUST still be caught.
+    w3 = ReduceWindow(
+        window_id="w3",
+        core_start=2,
+        core_end=3,
+        chapters=[ChapterRecord(chapter_id="c1", title="Story A", start_page=2, end_page=3)],
+        characters=[
+            CharacterProfile(
+                char_id="kase",
+                canonical_name="Kase",
+                chapter_ids=["c1"],
+                gender_and_pronouns="male (he/him)",
+                gender_status="confirmed",
+            )
+        ],
+    )
+    mem_conflict = merge_reduce_windows([w1, w3], notes)
+    assert mem_conflict.characters[0].gender_status == "conflict"
+
+
+def test_harness_false_pass_guards_and_image_budget() -> None:
+    from manga_remake.director import DirectorRunState, map_audit_to_repair_action
+    from manga_remake.harness.context import ContextManager
+    from manga_remake.memory import PanelAudit, PanelDefect
+
+    # Viewing outputs alone MUST NOT allow finishing.
+    st = DirectorRunState(target_pages=[0])
+    st.record_inspected_output(0)
+    ok, verified = st.can_finish([0])
+    assert ok is False
+    assert verified == []
+    st.record_verified_page(0)
+    ok2, verified2 = st.can_finish([0])
+    assert ok2 is True
+    assert verified2 == [0]
+
+    # New defect codes map to GPU panel repair.
+    for code in ("STYLE_DRIFT_CARTOON", "ANATOMY_DEFECT", "EXPOSURE_DARK"):
+        aud = PanelAudit(panel_index=1, verdict="fail", defects=[PanelDefect(code=code)])
+        assert map_audit_to_repair_action(aud) == "gpu_repair_panel"
+
+    # Image parts use realistic 2000-char budget.
+    ctx = ContextManager("sys")
+    ctx.append({"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,abc"}}]})
+    assert ctx.estimate_chars() >= 2000
+
+
+def test_cross_page_last_panel_continuity_and_full_page_prompt_compilation(tmp_path: Path) -> None:
+    from manga_remake.memory import ChapterRecord, PageScanNote
+
+    manga = tmp_path / "cont_book"
+    out = tmp_path / "out"
+    manga.mkdir(parents=True, exist_ok=True)
+    for name in ("001.jpg", "002.jpg", "003.jpg"):
+        Image.new("RGB", (400, 600), (180, 180, 180)).save(manga / name, format="JPEG")
+    manifest = open_or_create_project(manga, out)
+    manifest.book_memory.chapters = [ChapterRecord(chapter_id="ch1", title="Beach", start_page=0, end_page=2)]
+    manifest.book_memory.page_notes = [
+        PageScanNote(page_index=0, page_role="story", beat_summary="Ending in bright room"),
+        PageScanNote(page_index=1, page_role="story", beat_summary="Continues in bright room"),
+        PageScanNote(page_index=2, page_role="story", beat_summary="Walks outside to street"),
+    ]
+    manifest.pages[0].panel_breakdown = [
+        PanelDetail(
+            panel_index=1,
+            location="equipment room",
+            indoor_or_outdoor="indoor",
+            lighting="bright ceiling light",
+            characters_and_outfits=["Akira in white shirt and pleated skirt"],
+            action="standing beside locker",
+        )
+    ]
+    manifest.pages[2].panel_breakdown = [
+        PanelDetail(
+            panel_index=1,
+            location="school gate",
+            indoor_or_outdoor="outdoor",
+            lighting="daylight",
+            characters_and_outfits=["Akira in navy blazer"],
+            action="exiting school",
+        )
+    ]
+    sl = manifest.book_memory.build_context_slice(1, manifest.pages, window=2)
+    prompt_txt = sl.to_prompt_text("zh-CN")
+    assert "Prior Ending Panel Reference (Page 1 -> Page 2 Region 1)" in prompt_txt
+    assert "equipment room" in prompt_txt
+    assert "white shirt and pleated skirt" in prompt_txt
+    assert "Next Page Continuity (Page 2 -> Page 3" in prompt_txt
+    assert "school gate" in prompt_txt
+
+    compiled = compile_panel_prompt(
+        "Convert <image1> 1:1",
+        panels=[
+            PanelDetail(
+                panel_index=1,
+                location="beach court",
+                indoor_or_outdoor="outdoor",
+                lighting="bright sunlight",
+                characters_and_outfits=["Akira in orange bikini"],
+                action="diving for volleyball",
+            ),
+            PanelDetail(
+                panel_index=2,
+                location="office",
+                indoor_or_outdoor="indoor",
+                lighting="fluorescent ceiling light",
+                characters_and_outfits=["Akira in school blazer"],
+                action="bowing to coach",
+            ),
+        ],
+        style_id="cinematic_live_action",
+    )
+    assert "PER-PANEL CONTINUITY" in compiled
+    assert "P1 [outdoor|beach court|bright sunlight]: Akira in orange bikini" in compiled
+    assert "P2 [indoor|office|fluorescent ceiling light]: Akira in school blazer" in compiled
+
+
+@pytest.mark.asyncio
+async def test_audit_page_panels_full_page_hash_bound_and_verify_and_heal(tmp_path: Path) -> None:
+    from manga_remake.memory import PanelAudit, PanelDefect
+    from manga_remake.pipeline import PageCandidate
+    from manga_remake.styles import TextMode
+
+    manga = tmp_path / "qa_book"
+    out = tmp_path / "out"
+    manga.mkdir(parents=True, exist_ok=True)
+    for name in ("001.jpg", "002.jpg", "003.jpg"):
+        Image.new("RGB", (400, 600), (150, 150, 150)).save(manga / name, format="JPEG")
+    manifest = open_or_create_project(manga, out)
+    manifest.text_mode = TextMode.CLEAN_TEXTLESS
+    for i in range(3):
+        clean_p = out / f"clean_{i}.png"
+        Image.new("RGB", (200, 300), (100 + i * 20, 120, 140)).save(clean_p, format="PNG")
+        manifest.pages[i].edit_prompt = "Convert <image1> 1:1"
+        manifest.pages[i].clean_output_path = str(clean_p)
+        manifest.pages[i].output_path = str(clean_p)
+        manifest.pages[i].status = "done"
+    # Lock page 2 so QA skips it.
+    manifest.pages[2].locked = True
+    manifest.save()
+
+    pipe = MangaPipeline(AppConfig(output_root=str(out), panel_by_panel=False), manifest)
+    audit_calls: dict[int, int] = {}
+
+    async def fake_critique(source_crop, rendered_crop, expected_facts, panel_index=1, **kw):
+        assert panel_index == 0
+        # Identify page by checking prompt or counter via expected_facts/call order
+        # Use rendered image brightness isn't passed cleanly here; track via unique scene_summary.
+        sid = expected_facts.get("scene_summary", "")
+        c = audit_calls.get(sid, 0) + 1
+        audit_calls[sid] = c
+        if sid == "p0_cartoon" and c == 1:
+            return PanelAudit(
+                panel_index=0,
+                verdict="fail",
+                defects=[PanelDefect(code="STYLE_DRIFT_CARTOON", severity="major", observation="anime face")],
+                summary="Cartoon face",
+            )
+        if sid == "p1_cast":
+            return PanelAudit(
+                panel_index=0,
+                verdict="fail",
+                defects=[PanelDefect(code="WRONG_CHARACTER", severity="critical", observation="wrong gender")],
+                summary="Wrong cast",
+            )
+        return PanelAudit(panel_index=0, verdict="pass", summary="Looks real")
+
+    manifest.pages[0].scene_summary = "p0_cartoon"
+    manifest.pages[1].scene_summary = "p1_cast"
+    manifest.pages[2].scene_summary = "p2_locked"
+
+    async def fake_render_cands(page_index, count=4, cancel_event=None, **kw):
+        cands = []
+        for k in range(count):
+            cp = out / f"heal_{page_index}_{k}.png"
+            Image.new("RGB", (200, 300), (80 + k * 30, 90, 100)).save(cp, format="PNG")
+            cands.append(PageCandidate(index=k, seed=500 + k, clean_path=str(cp), final_path=str(cp)))
+        manifest.pages[page_index].candidates = cands
+        return cands
+
+    with (
+        patch.object(pipe, "_wait_for_external_gpu_lease", new_callable=AsyncMock),
+        patch.object(pipe.vlm, "critique_panel", side_effect=fake_critique),
+        patch.object(pipe.vlm, "unload_vram", new_callable=AsyncMock, return_value=True),
+        patch.object(pipe.vlm, "rank_candidates", new_callable=AsyncMock, return_value={"best_index": 1, "scores": [], "summary": "best"}),
+        patch.object(
+            pipe.comfy,
+            "probe",
+            new_callable=AsyncMock,
+            return_value={
+                "ok": True,
+                "url": "http://127.0.0.1:8510",
+                "object_info": {},
+                "has_qwen21_node": True,
+                "has_qwen21_cache": False,
+            },
+        ),
+        patch.object(pipe.comfy, "free_vram", new_callable=AsyncMock, return_value=True),
+        patch("manga_remake.pipeline.auto_select_models", return_value=ResolvedModels(unet_name="u.safetensors", clip_name="c.safetensors", vae_name="v.safetensors")),
+        patch.object(pipe, "render_page_candidates", side_effect=fake_render_cands),
+    ):
+        res = await pipe.verify_and_heal_pages([0, 1, 2], max_reroll_candidates=2)
+
+    assert res["skipped_locked"] == [2]
+    assert 0 in res["healed"] and 0 in res["verified"]
+    assert res["needs_review"] == [1]
+    assert manifest.pages[0].verification_status == "verified"
+    assert len(manifest.pages[0].verified_output_sha256) == 64
+    assert manifest.pages[0].selected_candidate == 1
+    assert manifest.pages[1].verification_status == "needs_review"
+
+    # Switching candidate invalidates verification stamp.
+    pipe.select_page_candidate(0, 0, lock_after=False)
+    assert manifest.pages[0].verification_status == "unverified"
+    assert manifest.pages[0].verified_output_sha256 == ""
+
+    report = pipe.build_quality_report()
+    assert report["locked_pages"] == [2]
+    assert report["done_count"] == 3
+
+
+def test_cast_quality_endpoints_and_mcp_jsonrpc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    from fastapi.testclient import TestClient
+    from manga_remake.mcp_server import handle_jsonrpc_message
+    from manga_remake.memory import ChapterRecord
+    from manga_remake.server import create_app
+
+    monkeypatch.setattr("manga_remake.server.save_config", lambda _cfg: None)
+    manga = tmp_path / "api_qa_book"
+    out = tmp_path / "out"
+    manga.mkdir(parents=True, exist_ok=True)
+    for name in ("000.png", "001.jpg", "002.jpg"):
+        Image.new("RGB", (300, 400), (160, 160, 160)).save(manga / name)
+
+    cfg = AppConfig(output_root=str(out))
+    app = create_app(initial_config=cfg)
+    client = TestClient(app)
+    assert client.post("/api/projects/open", json={"path": str(manga)}).status_code == 200
+
+    m = app.state.studio.manifest
+    m.pages[0].page_role = "cover"
+    m.pages[1].page_role = "story"
+    m.pages[1].chapter_id = "ch1"
+    m.pages[1].characters_present = ["kase"]
+    m.pages[2].page_role = "story"
+    m.pages[2].chapter_id = "ch1"
+    m.book_memory.chapters = [ChapterRecord(chapter_id="ch1", title="Vol 1", start_page=0, end_page=2)]
+    m.book_memory.characters = [
+        CharacterProfile(
+            char_id="kase",
+            canonical_name="Akira Kase",
+            chapter_ids=["ch1"],
+            gender_and_pronouns="female (she/her)",
+            gender_status="conflict",
+            evidence_quotes=["she is a high schooler"],
+        ),
+        CharacterProfile(
+            char_id="ghost_extra",
+            canonical_name="Unnamed bystander",
+            chapter_ids=["ch1"],
+            gender_and_pronouns="unknown",
+            gender_status="unknown",
+        ),
+    ]
+    m.save()
+
+    r_cast = client.get("/api/project/cast")
+    assert r_cast.status_code == 200
+    cast = r_cast.json()
+    assert cast["conflict_count"] == 1
+    # Cover page 0 MUST be excluded, and page 1 matched strictly for kase.
+    kase_item = next(c for c in cast["characters"] if c["char_id"] == "kase")
+    ghost_item = next(c for c in cast["characters"] if c["char_id"] == "ghost_extra")
+    assert 0 not in kase_item["sample_page_indices"]
+    assert kase_item["sample_page_indices"] == [1]
+    assert kase_item["is_minor_extra"] is False
+    # Unseen extra MUST NOT be filled with chapter-wide pages!
+    assert ghost_item["sample_page_indices"] == []
+    assert ghost_item["sample_refs"] == []
+    assert ghost_item["is_minor_extra"] is True
+
+    r_qr = client.get("/api/project/quality-report")
+    assert r_qr.status_code == 200
+    assert len(r_qr.json()["gender_conflicts"]) == 1
+
+    # Verify MCP JSON-RPC protocol over the TestClient directly.
+    init_resp = handle_jsonrpc_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+    assert init_resp["result"]["serverInfo"]["name"] == "manga-remake-studio"
+    list_resp = handle_jsonrpc_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+    tool_names = [t["name"] for t in list_resp["result"]["tools"]]
+    assert "review_chapter_cast" in tool_names
+    assert "get_quality_report" in tool_names
+
+    call_resp = handle_jsonrpc_message(
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "get_quality_report", "arguments": {}}},
+        client=client,
+    )
+    assert call_resp["result"]["isError"] is False
+    parsed = json.loads(call_resp["result"]["content"][0]["text"])
+    assert parsed["total_pages"] == 3
+    assert "resolve_cast_conflicts" in tool_names
+
+
+def test_merge_reduce_windows_merges_same_arc_and_keeps_cover_break_isolated() -> None:
+    from manga_remake.memory import ChapterRecord, PageScanNote, ReduceWindow, merge_reduce_windows
+
+    # Same story with subtitle variations and shared named character MUST merge when no cover break exists.
+    w1 = ReduceWindow(
+        window_id="w1",
+        core_start=0,
+        core_end=11,
+        chapters=[ChapterRecord(chapter_id="c1", title="奔ル女 — 器材室篇", start_page=0, end_page=11)],
+        characters=[
+            CharacterProfile(char_id="kashiki", canonical_name="鹿妻圭姫", chapter_ids=["c1"], gender_and_pronouns="female"),
+        ],
+    )
+    w2 = ReduceWindow(
+        window_id="w2",
+        core_start=12,
+        core_end=23,
+        chapters=[ChapterRecord(chapter_id="c2", title="更衣室：鹿妻圭姫與教練", start_page=12, end_page=23)],
+        characters=[
+            CharacterProfile(char_id="kashiki", canonical_name="鹿妻圭姫", chapter_ids=["c2"], gender_and_pronouns="female"),
+        ],
+    )
+    # After cover break on page 24, a different story MUST stay isolated.
+    w3 = ReduceWindow(
+        window_id="w3",
+        core_start=25,
+        core_end=30,
+        chapters=[ChapterRecord(chapter_id="c3", title="奔ル女 — 新章", start_page=25, end_page=30)],
+        characters=[
+            CharacterProfile(char_id="kashiki", canonical_name="鹿妻圭姫", chapter_ids=["c3"], gender_and_pronouns="female"),
+        ],
+    )
+    notes = [
+        PageScanNote(page_index=i, page_role="cover" if i == 24 else "story")
+        for i in range(31)
+    ]
+    bm = merge_reduce_windows([w1, w2, w3], notes)
+    assert len(bm.chapters) == 2
+    assert bm.chapters[0].start_page == 0 and bm.chapters[0].end_page == 23
+    assert bm.chapters[1].start_page == 25 and bm.chapters[1].end_page == 30
+
+
+@pytest.mark.asyncio
+async def test_resolve_cast_conflicts_updates_unlocked_and_skips_locked(tmp_path: Path) -> None:
+    from manga_remake.memory import ChapterRecord, CharacterOverride, PageScanNote
+
+    manga = tmp_path / "resolve_book"
+    out = tmp_path / "out"
+    manga.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (400, 600), (170, 170, 170)).save(manga / "001.jpg", format="JPEG")
+    manifest = open_or_create_project(manga, out)
+    manifest.pages[0].page_role = "story"
+    manifest.pages[0].chapter_id = "ch1"
+    manifest.pages[0].characters_present = ["blond_senior"]
+    manifest.book_memory.chapters = [ChapterRecord(chapter_id="ch1", title="Arc", start_page=0, end_page=0)]
+    manifest.book_memory.page_notes = [PageScanNote(page_index=0, page_role="story")]
+    manifest.book_memory.characters = [
+        CharacterProfile(
+            char_id="blond_senior",
+            canonical_name="金髮前輩",
+            chapter_ids=["ch1"],
+            gender_and_pronouns="male/female conflict",
+            gender_status="conflict",
+            evidence_quotes=["晨練加油哦"],
+        ),
+        CharacterProfile(
+            char_id="locked_char",
+            canonical_name="已锁定角色",
+            chapter_ids=["ch1"],
+            gender_and_pronouns="female",
+            gender_status="conflict",
+        ),
+    ]
+    manifest.book_memory.character_overrides = [
+        CharacterOverride(char_id="locked_char", fields={"gender_status": "conflict"}, locked=True)
+    ]
+    manifest.save()
+
+    pipe = MangaPipeline(AppConfig(output_root=str(out), panel_by_panel=False), manifest)
+    with (
+        patch.object(pipe, "_wait_for_external_gpu_lease", new_callable=AsyncMock),
+        patch.object(
+            pipe.vlm,
+            "resolve_character_conflict",
+            new_callable=AsyncMock,
+            return_value={
+                "gender_and_pronouns": "female (she/her)",
+                "gender_status": "confirmed",
+                "life_stage": "high_school_student",
+                "appearance": "Short blond hair, athletic build",
+                "reasoning": "根据制服与胸部解剖特征判定为女高中生",
+            },
+        ) as mock_res,
+    ):
+        result = await pipe.resolve_cast_conflicts()
+
+    assert result["resolved"] == ["blond_senior"]
+    assert result["skipped_locked"] == ["locked_char"]
+    assert mock_res.call_count == 1
+    prof = manifest.book_memory.character_by_id("blond_senior")
+    assert prof is not None and prof.gender_status == "confirmed"
+    assert prof.life_stage == "high_school_student"
+    assert "Short blond hair" in prof.appearance

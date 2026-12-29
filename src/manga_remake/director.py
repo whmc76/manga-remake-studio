@@ -22,7 +22,16 @@ from .memory import (
 )
 
 DirectorPhase = Literal["PREPARE", "RENDER", "AUDIT", "DONE", "NEEDS_REVIEW"]
-RepairAction = Literal["none", "cpu_retypeset", "gpu_repair_panel", "needs_review"]
+RepairAction = Literal[
+    "none",
+    "replan_and_rerender",
+    "resolve_memory",
+    "cpu_recomposite",
+    "cpu_retypeset",
+    "gpu_repair_panel",
+    "gpu_reroll_candidates",
+    "needs_review",
+]
 
 _PHASE_ALLOWED_TOOLS: dict[DirectorPhase, frozenset[str]] = {
     "PREPARE": frozenset(
@@ -39,6 +48,7 @@ _PHASE_ALLOWED_TOOLS: dict[DirectorPhase, frozenset[str]] = {
             "update_page_prompt",
             "update_panel_plan",
             "validate_page_gate",
+            "audit_page_panels",
             "translate_page_bubbles",
             "update_page_bubbles",
             "retypeset_page_cpu",
@@ -59,11 +69,13 @@ _PHASE_ALLOWED_TOOLS: dict[DirectorPhase, frozenset[str]] = {
             "inspect_page_image",
             "inspect_panel_crop",
             "audit_page_panels",
+            "plan_page",
             "update_character_profile",
             "update_panel_plan",
             "update_page_bubbles",
             "retypeset_page_cpu",
             "validate_page_gate",
+            "render_pages_batch_gpu",
             "repair_panels_gpu",
             "finish_task",
         }
@@ -110,10 +122,8 @@ def infer_backend_capabilities(config: AppConfig) -> BackendCapabilities:
 
 def extract_gender_tag(gender_str: str) -> Literal["female", "male", "unknown"]:
     low = (gender_str or "").lower()
-    has_female = any(tok in low for tok in ("female", "woman", "girl", "she/her", "女"))
-    has_male = any(tok in low for tok in ("male", "man", "boy", "he/him", "男")) and not (
-        "female" in low and low.replace("female", "").find("male") == -1
-    )
+    has_female = bool(re.search(r"\b(?:female|woman|girl)\b|she/her|女", low))
+    has_male = bool(re.search(r"\b(?:male|man|boy)\b|he/him|男", low))
     if has_female and not has_male:
         return "female"
     if has_male and not has_female:
@@ -229,10 +239,11 @@ def validate_director_plan(
     layout: list[Any],
     backend: BackendCapabilities | None = None,
 ) -> GateReport:
-    """Deterministic Pre-Render Director Gate — pure check with zero GPU/LLM cost."""
+    """Deterministic Pre-Render Director Gate — separates layout vs semantic validation."""
     page_idx = int(getattr(page, "index", 0))
     page_role = str(getattr(page, "page_role", "story") or "story")
     chapter_id = str(getattr(page, "chapter_id", "") or "")
+    scene_id = str(getattr(page, "scene_id", "") or "")
     page_prompt = str(getattr(page, "edit_prompt", "") or "").strip()
     panels: list[PanelDetail] = list(getattr(page, "panel_breakdown", []) or [])
     caps = backend or BackendCapabilities()
@@ -240,37 +251,91 @@ def validate_director_plan(
     issues: list[GateIssue] = []
     disabled_anchors: dict[int, list[str]] = {}
 
-    if page_role in NON_STORY_ROLES or len(layout) < 2:
-        if not page_prompt:
-            issues.append(
-                GateIssue(
-                    page_index=page_idx,
-                    code="MISSING_PAGE_PROMPT",
-                    expected="non-empty page.edit_prompt",
-                    actual="empty",
-                    repair="plan_page",
-                )
-            )
-        return GateReport(passed=not any(i.severity == "block" for i in issues), issues=issues)
-
-    # Strict 1:1 panel layout <-> breakdown check when panel_breakdown is provided or required.
-    expected_indices = [int(getattr(dp, "panel_index", i + 1)) for i, dp in enumerate(layout)]
-    actual_indices = [int(p.panel_index) for p in panels]
-    if len(panels) != len(layout) or actual_indices != expected_indices:
+    if not page_prompt:
         issues.append(
             GateIssue(
                 page_index=page_idx,
-                code="LAYOUT_MISMATCH",
-                expected=f"panel_indices={expected_indices}",
-                actual=f"panel_indices={actual_indices}",
+                code="MISSING_PAGE_PROMPT",
+                expected="non-empty page.edit_prompt",
+                actual="empty",
                 repair="plan_page",
             )
         )
-        return GateReport(passed=False, issues=issues)
 
+    # Validate registered chapter_id on ALL pages when a non-empty chapter_id is bound.
+    if chapter_id and memory.chapters:
+        valid_cids = {c.chapter_id for c in memory.chapters}
+        if chapter_id not in valid_cids:
+            issues.append(
+                GateIssue(
+                    page_index=page_idx,
+                    code="UNKNOWN_CHAPTER_ID",
+                    expected=f"registered chapter_id in {sorted(valid_cids)}",
+                    actual=chapter_id,
+                    repair="plan_page",
+                )
+            )
+
+    # Non-story pages (cover / extra / credits / chapter_title / frontispiece / blank):
+    # allowed to omit story chapter/scene/actors, BLOCKED if planner attaches bogus story bindings.
+    if page_role in NON_STORY_ROLES:
+        if scene_id:
+            issues.append(
+                GateIssue(
+                    page_index=page_idx,
+                    code="NON_STORY_REGISTRY_BINDING",
+                    expected="empty scene_id on non-story page",
+                    actual=scene_id,
+                    repair="plan_page",
+                )
+            )
+        for p_meta in panels:
+            for actor in p_meta.actors:
+                if actor.char_id:
+                    issues.append(
+                        GateIssue(
+                            page_index=page_idx,
+                            panel_index=int(p_meta.panel_index),
+                            code="NON_STORY_REGISTRY_BINDING",
+                            expected="no story char_id bindings on non-story page",
+                            actual=actor.char_id,
+                            repair="plan_page",
+                        )
+                    )
+        return GateReport(passed=not any(i.severity == "block" for i in issues), issues=issues)
+
+    # Story pages: ALWAYS run semantic registry validation (even on unsplit full-page renders!).
+    if scene_id and memory.scenes and memory.scene_by_id(scene_id) is None:
+        issues.append(
+            GateIssue(
+                page_index=page_idx,
+                code="INVALID_SCENE_ID",
+                expected="registered scene_id in BookMemory.scenes",
+                actual=scene_id,
+                repair="plan_page",
+            )
+        )
+
+    # Layout 1:1 validation applies when multi-panel layout is active.
+    if len(layout) >= 2:
+        expected_indices = [int(getattr(dp, "panel_index", i + 1)) for i, dp in enumerate(layout)]
+        actual_indices = [int(p.panel_index) for p in panels]
+        if len(panels) != len(layout) or actual_indices != expected_indices:
+            issues.append(
+                GateIssue(
+                    page_index=page_idx,
+                    code="LAYOUT_MISMATCH",
+                    expected=f"panel_indices={expected_indices}",
+                    actual=f"panel_indices={actual_indices}",
+                    repair="plan_page",
+                )
+            )
+            return GateReport(passed=False, issues=issues)
+
+    # Semantic validation for every declared panel (both multi-panel and full-page story plans).
     for p_meta in panels:
         p_idx = int(p_meta.panel_index)
-        if not (p_meta.edit_prompt or "").strip():
+        if len(layout) >= 2 and not (p_meta.edit_prompt or "").strip():
             issues.append(
                 GateIssue(
                     page_index=page_idx,
@@ -369,7 +434,7 @@ def validate_director_plan(
 
             low_prompt = (p_meta.edit_prompt or "").lower()
             if prof.life_stage == "high_school_student" and any(
-                bad in low_prompt for bad in ("middle-aged", "30s woman", "40s woman", "elderly woman")
+                bad in low_prompt for bad in ("middle-aged", "elderly", "aged wrinkles")
             ):
                 issues.append(
                     GateIssue(
@@ -465,33 +530,31 @@ def is_scene_anchor_compatible(
 
 
 _SFX_ERASURE_DIRECTIVE = (
-    "SFX & OVERLAY ERASURE: Completely erase all floating Japanese/Chinese sound-effect calligraphy "
-    "(kana/kanji SFX), diamond SFX boxes, speech bubbles, speed/tremble lines, and page numbers from <image1> — "
-    "restore clean unmarked bare skin, plain solid fabric, empty hands, and empty natural background underneath. "
-    "NEVER turn SFX ink strokes into real objects (scissors, tools), skin tattoos, body paint, or printed logos/emblems."
+    "OVERLAY REMOVAL: Remove floating speech bubbles, thought bubbles, narration boxes, "
+    "hand-drawn sound-effect calligraphy, and page numbers from <image1> — restore the underlying "
+    "artwork cleanly without inventing extra objects or surface markings. Preserve real in-world "
+    "props, signs, screen interfaces, and garment patterns."
 )
 
 
 _PHOTOREALISM_LOCK_DIRECTIVE = (
-    "PHOTOREALISM LOCK: 100% authentic live-action 35mm movie photography of real human actors — "
-    "completely replace ALL 2D manga line art, drawn anime eyes, cel shading, and flat comic faces "
-    "with real human facial anatomy, realistic eyes, natural skin pores, and film grain "
-    "(NEVER keep cartoon/anime faces or ink outlines)."
+    "STYLE FIDELITY: Render as authentic live-action 35mm cinema photography matching the requested "
+    "live-action style, replacing 2D ink linework and screentones with realistic materials, anatomy, "
+    "and photographic lighting."
 )
 
 _ANATOMY_INTEGRITY_DIRECTIVE = (
-    "ANATOMY INTEGRITY LOCK: Complete, naturally connected intact human anatomy, limbs, hands, "
-    "and feet strictly faithful to <image1> — never sever, detach, float, or fuse body parts."
+    "ANATOMY INTEGRITY: Keep subjects, limbs, hands, and proportions complete, naturally connected, "
+    "and faithful to <image1>."
 )
 
 _EXPOSURE_LOCK_DIRECTIVE = (
-    "EXPOSURE LOCK: Balanced, well-lit film exposure with indoor ceiling lights ON or natural "
-    "daylight and readable realistic shadows — avoid lights-off pitch darkness or heavy black "
-    "vignette, and avoid washed-out flat white comic shading."
+    "EXPOSURE INTENT: Preserve the source scene's lighting mood and readable balanced exposure; "
+    "do not introduce unmotivated darkness or flat washed-out shading."
 )
 
 _NIGHT_OR_DARK_RE = re.compile(
-    r"\b(?:night street|night exterior|outdoor.{0,20}night|at night|nighttime|midnight|blackout|pitch dark|lights (?:turned )?off|power out)\b",
+    r"\b(?:night|nighttime|midnight|noir|moonlit|dim|candle|dark alley|blackout|lights? off|power out)\b|夜|深夜|暗|黒|黑",
     re.IGNORECASE,
 )
 
@@ -507,6 +570,7 @@ def compile_panel_prompt(
     base_prompt: str,
     *,
     panel: PanelDetail | None = None,
+    panels: list[PanelDetail] | None = None,
     memory: BookMemory | None = None,
     has_scene_anchor: bool = False,
     has_char_anchor: bool = False,
@@ -515,7 +579,7 @@ def compile_panel_prompt(
     erase_sfx: bool = False,
     style_id: str = "",
 ) -> str:
-    """Compile final per-panel prompt with actor-scoped positive identity/age locks and safe ref bindings."""
+    """Compile final per-panel prompt with neutral, actor-scoped locks and safe ref bindings."""
     caps = backend or BackendCapabilities()
     notes: list[str] = []
 
@@ -529,33 +593,47 @@ def compile_panel_prompt(
     if not _is_explicit_night_or_blackout(base_prompt, panel):
         notes.append(_EXPOSURE_LOCK_DIRECTIVE)
 
+    if panel is None and panels:
+        panel_lines: list[str] = []
+        for p in panels[:8]:
+            env = (p.indoor_or_outdoor or "").strip()
+            loc = (p.location or "").strip()
+            lit = (p.lighting or "").strip()
+            tag = "|".join(x for x in (env, loc, lit) if x)
+            cast_outfits = "; ".join(str(x).strip() for x in (p.characters_and_outfits or [])[:4] if str(x).strip())
+            if not cast_outfits and p.characters_in_panel:
+                cast_outfits = ", ".join(str(x).strip() for x in p.characters_in_panel[:4] if str(x).strip())
+            act = (p.action or "").strip()
+            line = f"P{p.panel_index} [{tag}]: {cast_outfits}" if tag else f"P{p.panel_index}: {cast_outfits}"
+            if act:
+                line = f"{line} — {act}"
+            if len(line) > 140:
+                line = line[:137].rstrip() + "..."
+            panel_lines.append(line)
+        if panel_lines:
+            notes.append(
+                "PER-PANEL CONTINUITY (strictly match each panel in <image1>): "
+                + " || ".join(panel_lines)
+            )
+
     if panel is not None:
         actor_profs = _panel_actor_profiles(panel, memory) if memory is not None else []
         if panel.subject_gender == "male":
-            notes.append(
-                "SUBJECT GENDER LOCK: The human subject is MALE (young man/boy, flat chest, masculine jaw and build, "
-                "no makeup, NOT a woman or girl)."
-            )
+            notes.append("SUBJECT GENDER: MALE (preserve masculine features and build from <image1>).")
+        elif panel.subject_gender == "female":
+            notes.append("SUBJECT GENDER: FEMALE (preserve feminine features and build from <image1>).")
         elif len(actor_profs) == 1:
-            prof = actor_profs[0]
-            g_tag = extract_gender_tag(prof.gender_and_pronouns)
-            if g_tag == "male":
-                notes.append(
-                    "SUBJECT GENDER LOCK: The human subject is MALE (young man/boy, flat chest, masculine jaw and build, "
-                    "no makeup, NOT a woman or girl)."
-                )
-            elif g_tag == "female" and prof.life_stage == "high_school_student":
-                notes.append(
-                    "SUBJECT AGE & IDENTITY LOCK: Youthful 16-17yo Japanese high school girl with fresh teenage facial structure "
-                    "(NOT middle-aged or harsh-featured)."
-                )
+            prof_g = extract_gender_tag(actor_profs[0].gender_and_pronouns)
+            if prof_g == "male":
+                notes.append("SUBJECT GENDER: MALE (preserve masculine features and build from <image1>).")
+            elif prof_g == "female":
+                notes.append("SUBJECT GENDER: FEMALE (preserve feminine features and build from <image1>).")
 
-        if actor_profs and not any(
-            extract_gender_tag(p.gender_and_pronouns) == "female" and p.life_stage == "high_school_student"
-            for p in actor_profs
-        ):
-            if any(p.life_stage == "high_school_student" for p in actor_profs) and panel.subject_gender != "female":
-                notes.append("AGE LOCK: Youthful high-school-aged character (NOT middle-aged).")
+        if len(actor_profs) == 1 and actor_profs[0].life_stage != "unknown":
+            stage_label = actor_profs[0].life_stage.replace("_", " ")
+            notes.append(
+                f"SUBJECT LIFE STAGE: {stage_label} (match the character's drawn age and proportions in <image1>)."
+            )
 
     # Reference bindings strictly bounded by backend.max_refs so prompts never reference absent <image3>.
     if has_scene_anchor and has_char_anchor and caps.max_refs >= 2:
@@ -618,28 +696,68 @@ def compute_panel_input_hash(
     return hashlib.sha256(raw).hexdigest()[:24]
 
 
-def map_audit_to_repair_action(audit: PanelAudit) -> RepairAction:
-    if audit.verdict == "pass":
+def decide_repair_action(
+    audits: list[PanelAudit],
+    *,
+    split_mode: bool = False,
+    has_locked_override: bool = False,
+) -> RepairAction:
+    """Single authoritative root-cause repair router used by auto QA, Harness, Web, and MCP."""
+    if not audits:
+        return "needs_review"
+    fail_audits = [a for a in audits if a.verdict == "fail"]
+    if not fail_audits:
+        if any(a.verdict == "uncertain" for a in audits):
+            return "needs_review"
         return "none"
-    if audit.verdict == "uncertain":
+
+    defects = [d for a in fail_audits for d in a.defects]
+    if not defects:
         return "needs_review"
-    codes = {d.code for d in audit.defects}
-    if not codes:
-        return "needs_review"
-    if codes <= {"TEXT_OVERFLOW", "TRANSLATION_ERROR"}:
+
+    codes = {d.code for d in defects}
+    origins = {getattr(d, "origin", "uncertain") for d in defects}
+
+    # Explicit plan hallucination takes highest priority: NEVER reroll a wrong plan!
+    if "PLAN_HALLUCINATION" in codes or "plan" in origins:
+        return "replan_and_rerender"
+    if "memory" in origins:
+        return "needs_review" if has_locked_override else "resolve_memory"
+
+    text_codes = {"TEXT_OVERFLOW", "TEXT_MISSING", "TRANSLATION_ERROR"}
+    if codes <= text_codes or (origins == {"typeset"}):
         return "cpu_retypeset"
-    if "UNCERTAIN" in codes and len(codes) == 1:
+    if codes == {"COMPOSITE_ERROR"} or (origins == {"composite"}):
+        return "cpu_recomposite"
+    if codes == {"UNCERTAIN"}:
         return "needs_review"
-    if codes & {
+
+    upstream_codes = {
         "WRONG_CHARACTER",
         "AGE_STAGE_DRIFT",
         "WRONG_ENVIRONMENT",
         "WARDROBE_DRIFT",
+    }
+    if codes & upstream_codes:
+        if has_locked_override and split_mode:
+            return "gpu_repair_panel"
+        return "needs_review"
+
+    gen_codes = {
         "POSE_OR_PROP_LOSS",
+        "STYLE_DRIFT_CARTOON",
+        "ANATOMY_DEFECT",
+        "EXPOSURE_DARK",
         "LAYOUT_ERROR",
-    }:
-        return "gpu_repair_panel"
+    }
+    if "render" in origins or (codes & gen_codes):
+        return "gpu_repair_panel" if split_mode else "gpu_reroll_candidates"
     return "needs_review"
+
+
+def map_audit_to_repair_action(audit: PanelAudit) -> RepairAction:
+    """Delegate single-audit routing to the unified ``decide_repair_action`` policy."""
+    return decide_repair_action([audit], split_mode=True)
 
 
 class DirectorRunState(BaseModel):
@@ -659,9 +777,14 @@ class DirectorRunState(BaseModel):
     def allowed_tools(self) -> set[str]:
         return set(_PHASE_ALLOWED_TOOLS.get(self.phase, frozenset({"finish_task"})))
 
-    def bump_state(self) -> None:
+    def bump_state(self, page_index: int | None = None) -> None:
+        """Invalidate duplicate-call memory AND revoke stale verified eligibility."""
         self.state_version += 1
         self.seen_calls.clear()
+        if page_index is None:
+            self.verified_pages.clear()
+        else:
+            self.verified_pages = [p for p in self.verified_pages if int(p) != int(page_index)]
 
     def record_inspected_output(self, page_index: int) -> None:
         if page_index not in self.inspected_output_pages:
@@ -672,9 +795,19 @@ class DirectorRunState(BaseModel):
             self.verified_pages.append(page_index)
         self.record_inspected_output(page_index)
 
-    def can_finish(self, claimed_pages: list[int] | None = None) -> tuple[bool, list[int]]:
-        """Derive real verified pages strictly from inspected/audited output state."""
-        evidenced = sorted(set(self.verified_pages) | set(self.inspected_output_pages))
+    def revoke_verified_page(self, page_index: int) -> None:
+        self.verified_pages = [p for p in self.verified_pages if int(p) != int(page_index)]
+
+    def can_finish(
+        self,
+        claimed_pages: list[int] | None = None,
+        *,
+        allow_empty_evidence: bool = False,
+    ) -> tuple[bool, list[int]]:
+        """Derive real verified pages strictly from current audited/verified output state."""
+        evidenced = sorted(set(self.verified_pages))
+        if self.pending_panels:
+            return False, evidenced
         if claimed_pages:
             missing = [int(p) for p in claimed_pages if int(p) not in evidenced]
             if missing:
@@ -682,6 +815,8 @@ class DirectorRunState(BaseModel):
         if self.target_pages:
             all_covered = all(int(p) in evidenced for p in self.target_pages)
             return all_covered, [p for p in evidenced if p in set(self.target_pages)]
+        if not evidenced and not allow_empty_evidence:
+            return False, []
         return True, evidenced
 
     def compact_status(self) -> dict[str, Any]:

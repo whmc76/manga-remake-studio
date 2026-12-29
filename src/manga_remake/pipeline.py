@@ -18,6 +18,19 @@ import httpx
 from PIL import Image
 from pydantic import BaseModel, Field, model_validator
 
+from .artifacts import (
+    VerificationStamp,
+    VerifiedAnchor,
+    compute_layout_hash,
+    compute_memory_dependency_hash,
+    compute_plan_hash,
+    evaluate_page_verification,
+    is_anchor_valid,
+    make_anchor_key,
+    sha256_bytes,
+    sha256_file,
+    snapshot_immutable_anchor,
+)
 from .comfy_client import ComfyUIClient
 from .config import AppConfig
 from .director import (
@@ -25,6 +38,7 @@ from .director import (
     _panel_is_closeup,
     compile_panel_prompt,
     compute_panel_input_hash,
+    decide_repair_action,
     extract_gender_tag as _extract_gender_tag,
     infer_backend_capabilities,
     is_scene_anchor_compatible,
@@ -50,9 +64,19 @@ from .memory import (
     sanitize_negative_prompt,
     validate_understanding,
 )
-from .panels import DetectedPanel, composite_panels_to_page, crop_panel, detect_manga_panels
+from .panels import (
+    DetectedPanel,
+    OverlayRegion,
+    PageLayout,
+    composite_panels_to_page,
+    crop_panel,
+    detect_manga_panels,
+    detect_page_layout,
+)
+from .rendering import RenderReference, build_workflow_from_spec, compile_render_spec
 from .router import infer_content_rating, is_cloud_refusal_error, resolve_route
 from .styles import TextMode, get_style, migrate_bubble_policy_to_text_mode
+from .text_regions import TextComposeResult, compose_page_text, detect_confirmed_bubble_overlays
 from .translator import (
     BubbleItem,
     detect_language_from_texts,
@@ -72,11 +96,13 @@ from .workflows import (
 
 SUPPORTED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
 SUPPORTED_ARCHIVE_EXTS = {".cbz", ".zip"}
+CURRENT_SCHEMA_VERSION = 3
 
 PageStatus = Literal[
     "pending",
     "analyzing",
     "analyzed",
+    "blocked",
     "translating",
     "rendering",
     "done",
@@ -139,14 +165,147 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _invalidate_page_verification(page: PageRecord, *, lang: str | None = None) -> None:
+    """Clear hash-bound verification stamp(s) whenever output, plan, or bubbles change."""
+    if lang is not None:
+        page.final_verification_stamps.pop(lang, None)
+        cur_stamp = page.verification_stamp
+        if cur_stamp is not None and cur_stamp.language in ("", lang):
+            page.verification_status = "unverified"
+            page.verified_output_sha256 = ""
+            page.verified_plan_revision = ""
+            page.verification_stamp = None
+        return
+    page.verification_status = "unverified"
+    page.verified_output_sha256 = ""
+    page.verified_plan_revision = ""
+    page.verification_stamp = None
+    page.final_verification_stamps.clear()
+    page.page_audit = None
+
+
+def find_character_sample_refs(
+    manifest: ProjectManifest,
+    prof: CharacterProfile,
+    max_items: int = 4,
+) -> list[dict[str, Any]]:
+    """Return ONLY real story appearances for a character (solo panel crops first, zero chapter-wide filler)."""
+    tokens = {
+        str(t).strip().lower()
+        for t in [prof.char_id, prof.canonical_name, *(prof.aliases or [])]
+        if str(t).strip()
+    }
+    char_id_low = prof.char_id.strip().lower()
+    ev_snippets = [
+        re.sub(r"\s+", "", q)[:12]
+        for q in (prof.evidence_quotes or [])
+        if q and len(re.sub(r"\s+", "", q)) >= 4
+    ]
+
+    solo_refs: list[dict[str, Any]] = []
+    multi_refs: list[dict[str, Any]] = []
+    page_refs: list[dict[str, Any]] = []
+    seen_keys: set[tuple[int, int | None]] = set()
+
+    for pg in manifest.pages:
+        if pg.page_role in NON_STORY_ROLES:
+            continue
+        if prof.chapter_ids and pg.chapter_id and pg.chapter_id not in prof.chapter_ids:
+            continue
+
+        matched_panel = False
+        pg_layout: list[DetectedPanel] | None = None
+        for pm in (pg.panel_breakdown or []):
+            actor_ids = {(a.char_id or "").strip().lower() for a in (pm.actors or []) if a.char_id}
+            panel_names = {str(c).strip().lower() for c in (pm.characters_in_panel or []) if str(c).strip()}
+            hit = (char_id_low in actor_ids) or bool(panel_names & tokens)
+            if not hit:
+                continue
+            matched_panel = True
+            if pg_layout is None:
+                src_p = Path(pg.source_path)
+                if src_p.exists():
+                    try:
+                        ov = [OverlayRegion.model_validate(x) for x in detect_confirmed_bubble_overlays(src_p)]
+                        pg_layout = detect_page_layout(src_p, confirmed_overlays=ov).as_detected_panels()
+                    except Exception:
+                        pg_layout = []
+                else:
+                    pg_layout = []
+            has_crop = (
+                len(pg_layout) >= 2
+                and any(d.panel_index == pm.panel_index for d in pg_layout)
+            )
+            eff_panel_idx = pm.panel_index if has_crop else None
+            key = (pg.index, eff_panel_idx)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            is_solo = (len(actor_ids) <= 1 and len(panel_names) <= 1)
+            role_lbl = "单人格" if is_solo else "多人格"
+            if has_crop:
+                ref = {
+                    "page_index": pg.index,
+                    "panel_index": pm.panel_index,
+                    "is_solo": is_solo,
+                    "has_panel_crop": True,
+                    "label": f"{role_lbl} P{pg.index + 1}·格{pm.panel_index}",
+                    "thumb_url": f"/api/project/pages/{pg.index}/panels/{pm.panel_index}/image?layer=source",
+                    "full_url": f"/api/project/pages/{pg.index}/panels/{pm.panel_index}/image?layer=source",
+                }
+            else:
+                ref = {
+                    "page_index": pg.index,
+                    "panel_index": None,
+                    "is_solo": is_solo,
+                    "has_panel_crop": False,
+                    "label": f"{role_lbl}整页 P{pg.index + 1}",
+                    "thumb_url": f"/api/images/source/{pg.index}?thumb=1",
+                    "full_url": f"/api/images/source/{pg.index}",
+                }
+            if is_solo:
+                solo_refs.append(ref)
+            else:
+                multi_refs.append(ref)
+
+        if not matched_panel:
+            pres_hit = any(str(c).strip().lower() in tokens for c in (pg.characters_present or []))
+            dlg_blob = re.sub(r"\s+", "", " ".join(pg.dialogue_read or []))
+            ev_hit = bool(dlg_blob and any(sn in dlg_blob for sn in ev_snippets))
+            if pres_hit or ev_hit:
+                key = (pg.index, None)
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    page_refs.append(
+                        {
+                            "page_index": pg.index,
+                            "panel_index": None,
+                            "is_solo": False,
+                            "has_panel_crop": False,
+                            "label": f"正文页 P{pg.index + 1}",
+                            "thumb_url": f"/api/images/source/{pg.index}?thumb=1",
+                            "full_url": f"/api/images/source/{pg.index}",
+                        }
+                    )
+
+    combined = [*solo_refs, *multi_refs, *page_refs]
+    return combined[:max_items]
+
+
 class PageCandidate(BaseModel):
-    """One seed-distinct candidate render kept for quick user comparison and locking."""
+    """One seed-distinct candidate render kept for comparison, ranking, and full lineage switching."""
 
     index: int
     seed: int
     clean_path: str = ""
     final_path: str = ""
+    panel_artifacts: dict[int, PanelArtifact] = Field(default_factory=dict)
+    plan_hash: str = ""
+    language: str = ""
+    text_mode: str = ""
     elapsed_s: float = 0.0
+    label: str = ""
+    created_at: float = Field(default_factory=time.time)
 
 
 class PageRecord(BaseModel):
@@ -159,6 +318,8 @@ class PageRecord(BaseModel):
     status: PageStatus = "pending"
     page_role: PageRole = "story"
     page_type: str = ""
+    proposed_page_role: str = ""
+    classification_dispute: str = ""
     chapter_id: str = ""
     scene_id: str = ""
     scene_summary: str = ""
@@ -166,14 +327,18 @@ class PageRecord(BaseModel):
     panel_breakdown: list[PanelDetail] = Field(default_factory=list)
     panel_artifacts: dict[int, PanelArtifact] = Field(default_factory=dict)
     panel_audits: dict[int, PanelAudit] = Field(default_factory=dict)
+    layout: PageLayout | None = None
     plan_revision: str = ""
     plan_memory_revision: str = ""
     render_memory_revision: str = ""
+    gate_blocked: bool = False
+    gate_issues: list[dict[str, Any]] = Field(default_factory=list)
     color_decisions: dict[str, str] = Field(default_factory=dict)
     characters_present: list[str] = Field(default_factory=list)
     bubbles: list[BubbleItem] = Field(default_factory=list)
     bubble_boxes: list[list[float]] = Field(default_factory=list)
     bubbles_user_edited: bool = False
+    last_text_compose: TextComposeResult | None = None
     edit_prompt: str = ""
     negative_prompt: str = ""
     clean_output_path: str = ""
@@ -188,6 +353,13 @@ class PageRecord(BaseModel):
     locked: bool = False
     candidates: list[PageCandidate] = Field(default_factory=list)
     selected_candidate: int | None = None
+    verification_status: Literal["unverified", "verified", "failed", "needs_review"] = "unverified"
+    verified_output_sha256: str = ""
+    verified_plan_revision: str = ""
+    verification_stamp: VerificationStamp | None = None
+    final_verification_stamps: dict[str, VerificationStamp] = Field(default_factory=dict)
+    repair_history: list[dict[str, Any]] = Field(default_factory=list)
+    page_audit: PanelAudit | None = None
     error: str = ""
 
     def active_output_for(self, lang: str, text_mode: TextMode) -> str:
@@ -233,6 +405,7 @@ class ProjectManifest(BaseModel):
     character_anchors: dict[str, str] = Field(default_factory=dict)
     verified_scene_anchors: dict[str, str] = Field(default_factory=dict)
     verified_character_anchors: dict[str, str] = Field(default_factory=dict)
+    verified_anchors: dict[str, VerifiedAnchor] = Field(default_factory=dict)
     pages: list[PageRecord] = Field(default_factory=list)
     updated_at: float = Field(default_factory=time.time)
 
@@ -245,7 +418,12 @@ class ProjectManifest(BaseModel):
             k in data for k in ("bubble_policy", "series_bible", "use_first_output_as_ref")
         )
         raw_ver = data.get("schema_version")
-        if raw_ver is not None and int(raw_ver) >= 3 and not has_legacy_keys:
+        if raw_ver is not None and int(raw_ver) > CURRENT_SCHEMA_VERSION:
+            raise ValueError(
+                f"Unsupported future manifest schema_version={raw_ver} "
+                f"(supported <= {CURRENT_SCHEMA_VERSION}); refusing to load/overwrite."
+            )
+        if raw_ver is not None and int(raw_ver) >= CURRENT_SCHEMA_VERSION and not has_legacy_keys:
             return data
 
         migrated = dict(data)
@@ -312,53 +490,38 @@ class ProjectManifest(BaseModel):
 
     @classmethod
     def load(cls, path: Path) -> "ProjectManifest":
-        return cls.model_validate_json(path.read_text(encoding="utf-8"))
+        raw_text = path.read_text(encoding="utf-8")
+        try:
+            data = json.loads(raw_text)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(
+                f"Corrupt manifest at {path}; original file preserved untouched: {exc}"
+            ) from exc
+        if not isinstance(data, dict):
+            raise RuntimeError(f"Corrupt manifest at {path}: root JSON must be an object.")
+        sv = data.get("schema_version", 1)
+        try:
+            sv_int = int(sv)
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError(f"Corrupt manifest at {path}: invalid schema_version={sv!r}") from exc
+        if sv_int > CURRENT_SCHEMA_VERSION:
+            raise RuntimeError(
+                f"Manifest at {path} uses newer schema_version={sv_int} (supported <= {CURRENT_SCHEMA_VERSION})."
+            )
+        return cls.model_validate(data)
 
 
 def _is_portrait_anchor_candidate(panel_meta: PanelDetail | None) -> bool:
-    """Prefer clear front/close-up/mid-shot single-character panels as character identity anchors."""
+    """Prefer clear front/close-up/mid-shot single-subject regions as character identity anchors."""
     if panel_meta is None:
         return False
     blob = f"{panel_meta.action} {' '.join(panel_meta.characters_and_outfits)} {panel_meta.edit_prompt}".lower()
-    if any(bad in blob for bad in ("from behind", "rear view", "back turned", "extreme close-up of a female athlete's lower")):
+    if any(bad in blob for bad in ("from behind", "rear view", "back turned", "hands only", "feet only", "silhouette only")):
         return False
     return any(
         good in blob
         for good in ("close-up", "medium shot", "mid-shot", "portrait", "face", "upper body")
     )
-
-
-def _compose_anchor_bound_prompt(
-    base_prompt: str,
-    *,
-    has_scene_anchor: bool,
-    has_char_anchor: bool,
-    same_role_as_image2: str = "",
-) -> str:
-    """Bind semantic roles of <image2>/<image3> explicitly so cross-scene anchors never leak old outfits."""
-    notes: list[str] = []
-    if has_scene_anchor and has_char_anchor:
-        notes.append(
-            "REFERENCE ANCHOR BINDING: Match <image2> ONLY for environment color grading, lighting, and ground/material texture; "
-            "match <image3> ONLY for the character's facial identity, hair length/style, skin tone, and body proportions. "
-            "Keep composition, pose, camera angle, and scene-specific clothing strictly from <image1> and this prompt."
-        )
-    elif same_role_as_image2 == "char":
-        notes.append(
-            "CHARACTER IDENTITY ANCHOR: Match <image2> ONLY for the returning character's face, hair length/style, skin tone, "
-            "and body proportions — do NOT copy <image2>'s clothing, setting, or lighting! "
-            "Keep composition, pose, outfit, and environment strictly from <image1> and this prompt."
-        )
-    elif has_scene_anchor or same_role_as_image2 == "scene":
-        notes.append(
-            "SCENE CONTINUITY ANCHOR: Match <image2> for EXACT consistent outdoor/indoor daylight exposure, "
-            "brightness, color temperature, color grading, garment palette, and environment materials "
-            "(do NOT darken an outdoor daylight scene into a dim indoor room!), while strictly preserving "
-            "the exact layout, pose, and framing of <image1>."
-        )
-    if not notes:
-        return base_prompt
-    return f"{base_prompt.strip()}\n\n" + " ".join(notes)
 
 
 def select_scene_anchor_page(
@@ -410,26 +573,46 @@ def scan_manga_images(folder: Path) -> list[Path]:
 
 
 def extract_archive(archive_path: Path, dest_dir: Path) -> Path:
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(archive_path, "r") as zf:
-        for info in zf.infolist():
-            if info.is_dir():
-                continue
-            member_path = Path(info.filename)
-            if member_path.is_absolute() or ".." in member_path.parts:
-                continue
-            if member_path.suffix.lower() not in SUPPORTED_IMAGE_EXTS:
-                continue
-            target = (dest_dir / member_path).resolve()
-            if not str(target).startswith(str(dest_dir.resolve())):
-                continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with zf.open(info) as src, target.open("wb") as dst:
-                dst.write(src.read())
+    """Atomically extract archive into a staging dir and swap so removed files never linger."""
+    staging = dest_dir.with_name(f".{dest_dir.name}.staging_{int(time.time() * 1000)}")
+    if staging.exists():
+        shutil.rmtree(staging, ignore_errors=True)
+    staging.mkdir(parents=True, exist_ok=True)
+    try:
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                member_path = Path(info.filename)
+                if member_path.is_absolute() or ".." in member_path.parts:
+                    continue
+                if member_path.suffix.lower() not in SUPPORTED_IMAGE_EXTS:
+                    continue
+                target = (staging / member_path).resolve()
+                if not str(target).startswith(str(staging.resolve())):
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info) as src, target.open("wb") as dst:
+                    dst.write(src.read())
+        backup = dest_dir.with_name(f".{dest_dir.name}.old_{int(time.time() * 1000)}")
+        if dest_dir.exists():
+            os.replace(dest_dir, backup)
+        os.replace(staging, dest_dir)
+        if backup.exists():
+            shutil.rmtree(backup, ignore_errors=True)
+    except Exception:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+        raise
     return dest_dir
 
 
-def open_or_create_project(source_path: str | Path, output_root: str | Path) -> ProjectManifest:
+def open_or_create_project(
+    source_path: str | Path,
+    output_root: str | Path,
+    *,
+    defaults: dict[str, Any] | None = None,
+) -> ProjectManifest:
     """Open a manga folder or CBZ/ZIP archive and restore any existing project_manifest.json."""
     src = Path(source_path).expanduser().resolve()
     if not src.exists():
@@ -459,14 +642,20 @@ def open_or_create_project(source_path: str | Path, output_root: str | Path) -> 
         try:
             base_manifest = ProjectManifest.load(manifest_file)
             existing_by_name = {p.filename: p for p in base_manifest.pages}
-        except Exception:
-            base_manifest = None
+        except Exception as exc:
+            # NEVER silently swallow corrupt/future manifests and overwrite project state!
+            raise RuntimeError(
+                f"Manifest at {manifest_file} could not be loaded safely (original file preserved): {exc}"
+            ) from exc
 
     pages: list[PageRecord] = []
     for idx, img_path in enumerate(image_paths):
         rel_name = str(img_path.relative_to(scan_dir)).replace("\\", "/")
         prev = existing_by_name.get(rel_name)
-        width, height = (prev.width, prev.height) if prev else (0, 0)
+        cur_sha = _sha256_file(img_path)
+        source_changed = bool(prev and prev.sha256 and prev.sha256 != cur_sha)
+
+        width, height = (0, 0) if (not prev or source_changed) else (prev.width, prev.height)
         if not width or not height:
             try:
                 with Image.open(img_path) as im:
@@ -474,11 +663,12 @@ def open_or_create_project(source_path: str | Path, output_root: str | Path) -> 
             except Exception:
                 width, height = 0, 0
 
-        if prev:
+        if prev and not source_changed:
             rec = prev.model_copy(
                 update={
                     "index": idx,
                     "source_path": str(img_path),
+                    "sha256": cur_sha,
                     "width": width,
                     "height": height,
                 }
@@ -490,36 +680,87 @@ def open_or_create_project(source_path: str | Path, output_root: str | Path) -> 
             rec.final_outputs = {
                 k: v for k, v in rec.final_outputs.items() if v and Path(v).exists()
             }
+            rec.candidates = [
+                c
+                for c in (rec.candidates or [])
+                if (c.clean_path and Path(c.clean_path).exists())
+                or (c.final_path and Path(c.final_path).exists())
+            ]
+            if rec.selected_candidate is not None and not any(
+                c.index == rec.selected_candidate for c in rec.candidates
+            ):
+                rec.selected_candidate = None
             if rec.output_path and not Path(rec.output_path).exists():
                 rec.output_path = ""
             if not (rec.output_path or rec.clean_output_path or rec.final_output_path):
-                rec.status = "analyzed" if rec.edit_prompt else "pending"
+                if rec.gate_blocked:
+                    rec.status = "blocked"
+                else:
+                    rec.status = "analyzed" if rec.edit_prompt else "pending"
         else:
+            # New page OR same-named source image was replaced on disk -> fresh invalidated record!
             rec = PageRecord(
                 index=idx,
                 filename=rel_name,
                 source_path=str(img_path),
+                sha256=cur_sha,
                 width=width,
                 height=height,
             )
         pages.append(rec)
 
     if base_manifest:
+        # Prune broken/corrupt anchor keys (e.g. legacy "ch1:" / "ch1:w") on load.
+        clean_vscene = {
+            k: v
+            for k, v in (base_manifest.verified_scene_anchors or {}).items()
+            if ":" in k and len(k.split(":", 1)[1].strip("_")) >= 2 and v and Path(v).exists()
+        }
+        clean_vchar = {
+            k: v
+            for k, v in (base_manifest.verified_character_anchors or {}).items()
+            if ":" in k and len(k.split(":", 1)[1].strip("_")) >= 2 and v and Path(v).exists()
+        }
+        clean_va = {
+            k: a
+            for k, a in (base_manifest.verified_anchors or {}).items()
+            if is_anchor_valid(a)
+        }
         manifest = base_manifest.model_copy(
             update={
                 "source_dir": str(scan_dir),
                 "output_dir": str(project_out),
+                "verified_scene_anchors": clean_vscene,
+                "verified_character_anchors": clean_vchar,
+                "verified_anchors": clean_va,
                 "pages": pages,
             }
         )
     else:
-        manifest = ProjectManifest(
-            project_id=project_id,
-            name=display_name,
-            source_dir=str(scan_dir),
-            output_dir=str(project_out),
-            pages=pages,
-        )
+        manifest_kwargs: dict[str, Any] = {
+            "project_id": project_id,
+            "name": display_name,
+            "source_dir": str(scan_dir),
+            "output_dir": str(project_out),
+            "pages": pages,
+        }
+        if defaults:
+            if isinstance(defaults.get("style_preset"), str) and defaults["style_preset"].strip():
+                manifest_kwargs["style_preset"] = defaults["style_preset"].strip()
+            if isinstance(defaults.get("custom_style"), str):
+                manifest_kwargs["custom_style"] = defaults["custom_style"]
+            if isinstance(defaults.get("casting_note"), str):
+                manifest_kwargs["casting_note"] = defaults["casting_note"]
+            if isinstance(defaults.get("target_language"), str) and defaults["target_language"].strip():
+                manifest_kwargs["target_language"] = defaults["target_language"].strip()
+            if defaults.get("text_mode") is not None:
+                try:
+                    manifest_kwargs["text_mode"] = TextMode(defaults["text_mode"])
+                except ValueError:
+                    manifest_kwargs["text_mode"] = TextMode.TRANSLATE_RETYPESET
+            if isinstance(defaults.get("use_scene_anchor_ref"), bool):
+                manifest_kwargs["use_scene_anchor_ref"] = defaults["use_scene_anchor_ref"]
+        manifest = ProjectManifest(**manifest_kwargs)
     manifest.save()
     return manifest
 
@@ -582,10 +823,12 @@ class MangaPipeline:
         config: AppConfig,
         manifest: ProjectManifest,
         emit: EventCallback | None = None,
+        on_prompt_submitted: Callable[[str], None] | None = None,
     ) -> None:
         self.config = config
         self.manifest = manifest
         self.emit = emit or (lambda _evt: None)
+        self._on_prompt_submitted = on_prompt_submitted
         self.vlm = LocalVLMClient(
             base_url=config.llm_base_url,
             api_key=config.llm_api_key,
@@ -598,6 +841,38 @@ class MangaPipeline:
             base_url=config.comfy_url,
             timeout_seconds=config.comfy_timeout_seconds,
         )
+
+    def _detect_page_layout_with_overlays(
+        self,
+        src_path: Path,
+        page: PageRecord | None = None,
+    ) -> PageLayout:
+        """Detect panel layout using ONLY strictly confirmed bubble overlays (never unknown boxes)."""
+        overlays: list[OverlayRegion] = []
+        if src_path.exists():
+            try:
+                overlays.extend(
+                    OverlayRegion.model_validate(item)
+                    for item in detect_confirmed_bubble_overlays(src_path)
+                )
+            except Exception:
+                pass
+        if page is not None:
+            for b in (page.bubbles or []):
+                if (
+                    getattr(b, "render", True)
+                    and getattr(b, "bubble_type", "") != "sfx"
+                    and (getattr(b, "source_text", "") or "").strip()
+                    and len(getattr(b, "bbox", []) or []) == 4
+                ):
+                    overlays.append(
+                        OverlayRegion(
+                            region_id=str(getattr(b, "id", "bubble")),
+                            bbox=list(b.bbox),
+                            confirmed=True,
+                        )
+                    )
+        return detect_page_layout(src_path, confirmed_overlays=overlays)
 
     def _active_vlm_for(self, force_local: bool = False) -> LocalVLMClient:
         decision = resolve_route(
@@ -663,6 +938,7 @@ class MangaPipeline:
         cancel_event: asyncio.Event | None = None,
         *,
         poll_interval_s: float = 5.0,
+        max_wait_seconds: float = 300.0,
     ) -> None:
         """Cooperatively wait when local-inference (:30500) reports an active external GPU lease."""
         base_url = (self.config.llm_base_url or "").strip()
@@ -671,6 +947,7 @@ class MangaPipeline:
 
         waited_since: float | None = None
         last_notice = 0.0
+        deadline = time.monotonic() + max(1.0, float(max_wait_seconds))
         while True:
             if cancel_event and cancel_event.is_set():
                 raise asyncio.CancelledError("Cancelled while waiting for external GPU lease.")
@@ -697,6 +974,11 @@ class MangaPipeline:
                 return
 
             now = time.monotonic()
+            if now >= deadline:
+                raise TimeoutError(
+                    f"Timed out waiting for external GPU lease after {max_wait_seconds:.0f}s "
+                    f"(held by {blocker.get('owner') or 'external'})."
+                )
             if waited_since is None:
                 waited_since = now
             if (now - last_notice) >= 60.0 or last_notice == 0.0:
@@ -708,7 +990,7 @@ class MangaPipeline:
                     stage="gpu_wait",
                     message=f"GPU 正被外部任务占用（{owner}/{resource}），等待其自动释放后继续...",
                 )
-            await asyncio.sleep(poll_interval_s)
+            await asyncio.sleep(min(poll_interval_s, max(0.1, deadline - now)))
 
     async def ensure_whole_book_understood(
         self,
@@ -1171,9 +1453,7 @@ class MangaPipeline:
                 len(set(n.page_index for n in memory.page_notes)) == total_pages
                 and validate_understanding(memory, total_pages) == []
             )
-        memory.understanding_revision = hashlib.sha256(
-            f"{fp}:{UNDERSTANDING_VERSION}:{len(memory.chapters)}:{len(memory.characters)}:{manual_notes}".encode("utf-8")
-        ).hexdigest()[:16]
+        memory.understanding_revision = compute_memory_dependency_hash(memory)
         self.manifest.book_memory = memory
 
         # Propagate authoritative page_role and chapter_id to PageRecords.
@@ -1189,6 +1469,20 @@ class MangaPipeline:
                 pg.chapter_id = ""
         self.manifest.save()
 
+        # Automatically resolve conflicting character profiles via VLM Agent on whole-book runs.
+        if is_whole_book and any(c.gender_status == "conflict" for c in memory.characters):
+            try:
+                await self.resolve_cast_conflicts(cancel_event=cancel_event)
+                memory = self.manifest.book_memory
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._emit_status(
+                    type="warning",
+                    stage="resolve_cast",
+                    message=f"自动消解角色冲突未完成（可稍后重试）：{exc}",
+                )
+
         self._emit_status(
             type="memory_ready",
             book_memory=memory.model_dump(),
@@ -1202,6 +1496,87 @@ class MangaPipeline:
             ),
         )
         return memory
+
+    async def resolve_cast_conflicts(
+        self,
+        char_ids: list[str] | None = None,
+        cancel_event: asyncio.Event | None = None,
+    ) -> dict[str, Any]:
+        """Use the local VLM agent to inspect real panel crops & dialogue evidence and resolve gender conflicts."""
+        bm = self.manifest.book_memory
+        locked_ids = {ov.char_id for ov in (bm.character_overrides or []) if ov.locked}
+        ch_by_id = {c.chapter_id: c.title for c in (bm.chapters or [])}
+
+        wanted = set(char_ids) if char_ids else None
+        targets: list[CharacterProfile] = []
+        skipped_locked: list[str] = []
+        for prof in (bm.characters or []):
+            if wanted is not None and prof.char_id not in wanted:
+                continue
+            if wanted is None and prof.gender_status != "conflict":
+                continue
+            if prof.char_id in locked_ids:
+                skipped_locked.append(prof.char_id)
+                continue
+            targets.append(prof)
+
+        resolved: list[str] = []
+        remaining: list[str] = []
+        details: dict[str, Any] = {}
+
+        for pos, prof in enumerate(targets, start=1):
+            if cancel_event and cancel_event.is_set():
+                raise asyncio.CancelledError("Cast conflict resolution cancelled.")
+            refs = find_character_sample_refs(self.manifest, prof, max_items=3)
+            crops: list[tuple[str, bytes]] = []
+            for ref in refs:
+                pg = self.manifest.pages[ref["page_index"]]
+                src = Path(pg.source_path)
+                if not src.exists():
+                    continue
+                if ref.get("panel_index") is not None:
+                    try:
+                        layout = self._detect_page_layout_with_overlays(src, pg).as_detected_panels()
+                        dp = next((d for d in layout if d.panel_index == ref["panel_index"]), None)
+                        if dp is not None:
+                            crops.append((ref["label"], crop_panel(src, dp)))
+                            continue
+                    except Exception:
+                        pass
+                crops.append((ref["label"], src.read_bytes()))
+
+            ch_title = " / ".join(ch_by_id[cid] for cid in (prof.chapter_ids or []) if cid in ch_by_id)
+            self._emit_status(
+                type="stage",
+                stage="resolve_cast",
+                current=pos,
+                total=len(targets),
+                message=f"Agent 自动核验角色 {prof.canonical_name}（{pos}/{len(targets)}，{len(crops)} 张参考图）...",
+            )
+            await self._wait_for_external_gpu_lease(cancel_event)
+            verdict = await self.vlm.resolve_character_conflict(prof, crops, chapter_title=ch_title)
+
+            prof.gender_and_pronouns = verdict["gender_and_pronouns"]
+            prof.gender_status = verdict["gender_status"]  # type: ignore[assignment]
+            if verdict["life_stage"] != "unknown":
+                prof.life_stage = verdict["life_stage"]  # type: ignore[assignment]
+            if verdict["appearance"]:
+                prof.appearance = verdict["appearance"]
+            details[prof.char_id] = verdict
+            if prof.gender_status == "confirmed":
+                resolved.append(prof.char_id)
+            else:
+                remaining.append(prof.char_id)
+
+        bm.understanding_revision = compute_memory_dependency_hash(bm)
+        bm.updated_at = time.time()
+        self.manifest.save()
+        return {
+            "resolved": resolved,
+            "remaining_conflicts": remaining,
+            "skipped_locked": skipped_locked,
+            "details": details,
+        }
 
     def _is_same_language_for_page(self, page: PageRecord, lang: str) -> tuple[bool, str]:
         note = self.manifest.book_memory.note_for_page(page.index)
@@ -1223,11 +1598,33 @@ class MangaPipeline:
         return same_lang, detected_src
 
     def _apply_page_plan(self, page: PageRecord, plan: Any, elapsed_s: float) -> None:
+        """Apply a Gate-approved plan while keeping BookMemory page_role & chapter_id authoritative."""
         page.elapsed_vlm_s = round(elapsed_s, 2)
-        page.page_role = plan.page_role
-        page.page_type = plan.page_role
-        page.chapter_id = plan.chapter_id
-        page.scene_id = plan.scene_id
+        bm = self.manifest.book_memory
+        note = bm.note_for_page(page.index)
+        auth_role = note.page_role if note is not None else page.page_role
+        proposed_role = str(getattr(plan, "proposed_page_role", "") or getattr(plan, "page_role", "") or "")
+        if auth_role in NON_STORY_ROLES:
+            page.page_role = auth_role
+            page.page_type = auth_role
+            page.chapter_id = ""
+            page.scene_id = ""
+            if proposed_role and proposed_role != auth_role:
+                page.proposed_page_role = proposed_role
+                page.classification_dispute = (
+                    str(getattr(plan, "classification_dispute", "") or "")
+                    or f"planner suggested {proposed_role} for authoritative {auth_role}"
+                )
+        else:
+            page.page_role = auth_role or plan.page_role
+            page.page_type = page.page_role
+            auth_ch = bm.chapter_for_page(page.index)
+            page.chapter_id = auth_ch.chapter_id if auth_ch is not None else plan.chapter_id
+            page.scene_id = plan.scene_id
+            if proposed_role and proposed_role != page.page_role:
+                page.proposed_page_role = proposed_role
+                page.classification_dispute = str(getattr(plan, "classification_dispute", "") or "")
+
         page.dialogue_read = plan.dialogue_read
         page.bubble_boxes = list(getattr(plan, "bubble_boxes", []) or [])
         page.panel_breakdown = plan.panel_breakdown
@@ -1236,7 +1633,11 @@ class MangaPipeline:
         page.characters_present = plan.characters_present
         page.edit_prompt = plan.edit_prompt
         page.negative_prompt = plan.negative_prompt
-        page.plan_memory_revision = self.manifest.book_memory.understanding_revision
+        page.gate_blocked = False
+        page.gate_issues = []
+        page.plan_memory_revision = bm.understanding_revision
+        page.plan_revision = compute_plan_hash(page)
+        _invalidate_page_verification(page)
         page.status = (
             "done"
             if page.active_output_for(
@@ -1244,6 +1645,23 @@ class MangaPipeline:
             )
             else "analyzed"
         )
+
+    def _draft_and_validate_plan(
+        self,
+        page: PageRecord,
+        plan: Any,
+        layout: list[DetectedPanel],
+    ) -> tuple[PageRecord, GateReport]:
+        """Apply candidate plan onto an isolated draft copy and run the deterministic Pre-Render Gate."""
+        draft = page.model_copy(deep=True)
+        self._apply_page_plan(draft, plan, 0.0)
+        gate = validate_director_plan(
+            self.manifest.book_memory,
+            draft,
+            layout,
+            backend=infer_backend_capabilities(self.config),
+        )
+        return draft, gate
 
     async def plan_whole_book(
         self,
@@ -1313,7 +1731,7 @@ class MangaPipeline:
         context_indices: list[int] | None = None,
         force: bool = False,
         extra_guidance: str = "",
-        batch_size: int = 2,
+        batch_size: int = 1,
     ) -> None:
         indices = self._validate_indices(page_indices)
         style = get_style(self.manifest.style_preset)
@@ -1336,7 +1754,8 @@ class MangaPipeline:
                 )
                 continue
             stale_plan = bool(cur_rev and page.plan_memory_revision and page.plan_memory_revision != cur_rev)
-            if page.edit_prompt and not force and not stale_plan:
+            is_blocked = bool(page.gate_blocked or page.status == "blocked")
+            if page.edit_prompt and not force and not stale_plan and not is_blocked:
                 self._emit_status(
                     type="page_skipped",
                     stage="analyze",
@@ -1354,10 +1773,35 @@ class MangaPipeline:
         effective_batch = max(1, int(batch_size))
         has_ref = bool(self.manifest.reference_image_path or self.manifest.use_scene_anchor_ref)
         pos_map = {idx: pos for pos, idx in enumerate(indices, start=1)}
+        casting_guidance = (
+            f"Project casting note: {self.manifest.casting_note.strip()}"
+            if (self.manifest.casting_note or "").strip()
+            else ""
+        )
+
+        def _gate_constraint_text(ctx_slice: Any, gate: GateReport) -> str:
+            detail = "; ".join(
+                f"P{iss.panel_index or '-'}:{iss.code} expected={iss.expected} actual={iss.actual}"
+                for iss in gate.blocking_issues()
+            )
+            allowed_chars = [c.char_id for c in (ctx_slice.characters or [])]
+            allowed_scenes = [s.scene_id for s in (ctx_slice.scenes or [])]
+            if ctx_slice.page_role in NON_STORY_ROLES:
+                role_hint = (
+                    f"This page has authoritative non-story role='{ctx_slice.page_role}'. "
+                    "Set chapter_id='', scene_id='', and do NOT bind story char_id values in actors[]."
+                )
+            else:
+                role_hint = (
+                    f"Allowed scene_id values: {allowed_scenes}. "
+                    f"Allowed char_id values: {allowed_chars} (use char_id=null, resolution='unknown' for anyone else)."
+                )
+            return f"PREVIOUS PLAN FAILED PRE-RENDER GATE ({detail}). {role_hint}"
 
         async def _plan_single_page(idx: int, *, _heal_guidance: str = "", _healed: bool = False) -> None:
             pos = pos_map[idx]
             page = self.manifest.pages[idx]
+            # Keep previous valid plan intact until the draft passes Gate!
             page.status = "analyzing"
             page.error = ""
             self.manifest.save()
@@ -1373,20 +1817,24 @@ class MangaPipeline:
             t0 = time.monotonic()
             try:
                 src_path = Path(page.source_path)
-                if not page.sha256:
-                    page.sha256 = _sha256_file(src_path)
+                cur_sha = _sha256_file(src_path)
+                page.sha256 = cur_sha
+                note = self.manifest.book_memory.note_for_page(idx)
+                auth_role = note.page_role if note is not None else page.page_role
+                page.page_role = auth_role
+                page.page_type = auth_role
                 ctx_slice = self.manifest.book_memory.build_context_slice(
                     idx,
                     self.manifest.pages,
                     window=self.config.context_window,
                 )
                 detected_panels = (
-                    detect_manga_panels(src_path)
-                    if (self.config.panel_by_panel and page.page_role not in NON_STORY_ROLES)
+                    self._detect_page_layout_with_overlays(src_path, page).as_detected_panels()
+                    if (self.config.panel_by_panel and auth_role not in NON_STORY_ROLES)
                     else []
                 )
                 merged_guidance = "\n".join(
-                    g for g in (extra_guidance.strip(), _heal_guidance.strip()) if g
+                    g for g in (casting_guidance, extra_guidance.strip(), _heal_guidance.strip()) if g
                 )
                 await self._wait_for_external_gpu_lease(cancel_event)
                 active_vlm = self._active_vlm_for()
@@ -1423,14 +1871,11 @@ class MangaPipeline:
                         )
                     else:
                         raise
-                self._apply_page_plan(page, plan, time.monotonic() - t0)
-                if not _healed and page.page_role not in NON_STORY_ROLES and len(detected_panels) >= 2:
-                    gate = self.validate_page_plan(idx)
-                    if not gate.passed:
-                        detail = "; ".join(
-                            f"P{iss.panel_index or '-'}:{iss.code} expected={iss.expected} actual={iss.actual}"
-                            for iss in gate.blocking_issues()
-                        )
+
+                # ALWAYS validate draft BEFORE publishing — on BOTH first attempt AND retry!
+                _draft, gate = self._draft_and_validate_plan(page, plan, detected_panels)
+                if not gate.passed:
+                    if not _healed:
                         self._emit_status(
                             type="warning",
                             stage="analyze",
@@ -1439,10 +1884,30 @@ class MangaPipeline:
                         )
                         await _plan_single_page(
                             idx,
-                            _heal_guidance=f"PREVIOUS PLAN FAILED PRE-RENDER GATE ({detail}). Fix every blocking issue strictly using registered BookMemory char_id/scene_id and exact panel_index list!",
+                            _heal_guidance=_gate_constraint_text(ctx_slice, gate),
                             _healed=True,
                         )
                         return
+                    # Second Gate failure: BLOCK page, NEVER publish invalid draft as analyzed!
+                    page.status = "blocked"
+                    page.gate_blocked = True
+                    page.gate_issues = [i.model_dump() for i in gate.blocking_issues()]
+                    page.error = gate.summary_text()
+                    self.manifest.save()
+                    self._emit_status(
+                        type="page_update",
+                        stage="gate",
+                        index=idx,
+                        status="blocked",
+                        current=pos,
+                        total=len(indices),
+                        error=page.error,
+                        gate=gate.model_dump(),
+                        message=f"门禁拦截（草稿未发布）{page.filename}: {page.error}",
+                    )
+                    return
+
+                self._apply_page_plan(page, plan, time.monotonic() - t0)
                 self.manifest.save()
                 self._emit_status(
                     type="page_update",
@@ -1486,7 +1951,7 @@ class MangaPipeline:
             pg = self.manifest.pages[idx]
             src_path = Path(pg.source_path)
             dps = (
-                detect_manga_panels(src_path)
+                self._detect_page_layout_with_overlays(src_path, pg).as_detected_panels()
                 if (self.config.panel_by_panel and pg.page_role not in NON_STORY_ROLES)
                 else []
             )
@@ -1596,26 +2061,24 @@ class MangaPipeline:
                     missing.append(idx)
                     continue
                 page = self.manifest.pages[idx]
+                _draft, gate = self._draft_and_validate_plan(page, plan, [])
+                if not gate.passed:
+                    ctx_s = self.manifest.book_memory.build_context_slice(
+                        idx, self.manifest.pages, window=self.config.context_window
+                    )
+                    self._emit_status(
+                        type="warning",
+                        stage="analyze",
+                        index=idx,
+                        message=f"批量规划 {page.filename} 触发门禁，自动单页自愈：{gate.summary_text()}",
+                    )
+                    await _plan_single_page(
+                        idx,
+                        _heal_guidance=_gate_constraint_text(ctx_s, gate),
+                        _healed=True,
+                    )
+                    continue
                 self._apply_page_plan(page, plan, per_page_elapsed)
-                if page.page_role not in NON_STORY_ROLES:
-                    gate = self.validate_page_plan(idx)
-                    if not gate.passed:
-                        detail = "; ".join(
-                            f"P{iss.panel_index or '-'}:{iss.code} expected={iss.expected} actual={iss.actual}"
-                            for iss in gate.blocking_issues()
-                        )
-                        self._emit_status(
-                            type="warning",
-                            stage="analyze",
-                            index=idx,
-                            message=f"批量规划 {page.filename} 触发门禁，自动单页自愈：{gate.summary_text()}",
-                        )
-                        await _plan_single_page(
-                            idx,
-                            _heal_guidance=f"PREVIOUS PLAN FAILED PRE-RENDER GATE ({detail}). Fix every blocking issue strictly using registered BookMemory char_id/scene_id and exact panel_index list!",
-                            _healed=True,
-                        )
-                        continue
                 self.manifest.save()
                 self._emit_status(
                     type="page_update",
@@ -1817,7 +2280,7 @@ class MangaPipeline:
                 )
 
     def retypeset_page(self, page_index: int, target_language: str | None = None) -> Path:
-        """Pure CPU instant re-typesetting from clean base image + cached bubbles (zero GPU cost)."""
+        """Pure CPU instant re-typesetting using unified text_regions.compose_page_text()."""
         if not (0 <= page_index < len(self.manifest.pages)):
             raise IndexError(f"Page index out of range: {page_index}")
         page = self.manifest.pages[page_index]
@@ -1833,43 +2296,7 @@ class MangaPipeline:
         out_file = Path(self.manifest.output_dir) / "pages_final" / safe_lang / f"{page_index:04d}_{stem}.png"
 
         t0 = time.monotonic()
-        src_path = Path(page.source_path)
-        panel_bboxes: list[list[int]] = []
-        if src_path.exists():
-            try:
-                panel_bboxes = [list(dp.bbox) for dp in detect_manga_panels(src_path)]
-            except Exception:
-                panel_bboxes = []
-
-        same_lang, _detected_src = self._is_same_language_for_page(page, lang)
-        use_original_overlay = (
-            same_lang
-            and not page.bubbles_user_edited
-            and src_path.exists()
-            and base_path.resolve() != src_path.resolve()
-        )
-        pasted_count = 0
-        if use_original_overlay:
-            seed_boxes = page.bubble_boxes or [
-                list(b.bbox) for b in page.bubbles if b.render and b.bubble_type != "sfx"
-            ]
-            _out, pasted_count = composite_original_bubbles_from_source(
-                source_path=src_path,
-                base_image_path=base_path,
-                output_path=out_file,
-                seed_boxes=seed_boxes or None,
-            )
-
-        if not use_original_overlay or (pasted_count == 0 and page.bubbles):
-            render_typeset_page(
-                base_image_path=base_path,
-                bubbles=page.bubbles,
-                target_language=lang,
-                output_path=out_file,
-                custom_font_path=self.config.font_path,
-                source_image_path=src_path if src_path.exists() else None,
-                panel_bboxes=panel_bboxes or None,
-            )
+        self._typeset_base_to_path(page_index, base_path, out_file, lang)
         page.elapsed_typeset_s = round(time.monotonic() - t0, 3)
         page.final_outputs[lang] = str(out_file)
         if lang == self.manifest.target_language:
@@ -1877,6 +2304,8 @@ class MangaPipeline:
             page.output_path = str(out_file)
         elif not page.output_path:
             page.output_path = str(out_file)
+        # Invalidate ONLY the affected final language variant (never clobber unrelated language stamps).
+        _invalidate_page_verification(page, lang=lang)
         if page.clean_output_path and Path(page.clean_output_path).exists():
             page.status = "done"
         self.manifest.save()
@@ -1892,19 +2321,31 @@ class MangaPipeline:
         text_mode = self.manifest.text_mode
         lang = self.manifest.target_language
 
-        # Fast-path: if every page already has a clean base and we're not forcing GPU rerender,
+        # Fast-path: if every unlocked page already has a clean base and we're not forcing GPU rerender,
         # re-typeset on CPU without even probing ComfyUI!
         if text_mode == TextMode.TRANSLATE_RETYPESET and not force:
             needs_gpu = [
                 i
                 for i in indices
-                if not (
+                if not self.manifest.pages[i].locked
+                and not (
                     self.manifest.pages[i].clean_output_path
                     and Path(self.manifest.pages[i].clean_output_path).exists()
                 )
             ]
             if not needs_gpu:
                 for pos, idx in enumerate(indices, start=1):
+                    pg_cur = self.manifest.pages[idx]
+                    if pg_cur.locked:
+                        self._emit_status(
+                            type="page_skipped",
+                            stage="typeset",
+                            index=idx,
+                            current=pos,
+                            total=len(indices),
+                            message=f"跳过已锁定页面 {pg_cur.filename} 🔒",
+                        )
+                        continue
                     out_file = self.retypeset_page(idx, target_language=lang)
                     self._emit_status(
                         type="page_update",
@@ -1914,8 +2355,8 @@ class MangaPipeline:
                         current=pos,
                         total=len(indices),
                         output_ready=True,
-                        elapsed_typeset_s=self.manifest.pages[idx].elapsed_typeset_s,
-                        message=f"无 GPU 即时重排：{self.manifest.pages[idx].filename} -> {out_file.parent.name} ({self.manifest.pages[idx].elapsed_typeset_s}s)",
+                        elapsed_typeset_s=pg_cur.elapsed_typeset_s,
+                        message=f"无 GPU 即时重排：{pg_cur.filename} -> {out_file.parent.name} ({pg_cur.elapsed_typeset_s}s)",
                     )
                 return
 
@@ -1935,7 +2376,7 @@ class MangaPipeline:
                         "Upgrade ComfyUI to v0.48+ or switch workflow preset."
                     )
 
-        # Phase 1 -> Phase 2 boundary: release LLM VRAM before handing GPU to ComfyUI batch.
+        # Phase 1 -> Phase 2 boundary: REQUIRE confirmed LLM VRAM release before handing GPU to ComfyUI.
         self._emit_status(
             type="stage",
             stage="vram_handoff",
@@ -1945,10 +2386,8 @@ class MangaPipeline:
         )
         unloaded = await self.vlm.unload_vram()
         if not unloaded:
-            self._emit_status(
-                type="warning",
-                stage="vram_handoff",
-                message="警告：未能确认 LLM 显存已释放（unload_vram 返回 False）",
+            raise RuntimeError(
+                "VLM VRAM unload could not be confirmed; blocking ComfyUI submission to protect single-GPU memory."
             )
 
         clean_dir = Path(self.manifest.output_dir) / "pages_clean"
@@ -2070,81 +2509,13 @@ class MangaPipeline:
                             **pinfo,
                         )
 
-                    def _build_wf(
-                        prompt_text: str,
-                        neg_text: str,
-                        up_page: str,
-                        up_ref: str | None,
-                        item_seed: int,
-                        prefix: str,
-                        extra_refs: list[str] | None = None,
-                        res_override: int | None = None,
-                    ) -> dict[str, Any]:
-                        eff_res = int(res_override) if res_override else int(self.config.resolution)
-                        if use_custom:
-                            if not self.config.custom_workflow_path:
-                                raise ValueError("workflow_preset='custom' requires custom_workflow_path.")
-                            return build_custom_workflow(
-                                self.config.custom_workflow_path,
-                                {
-                                    "{{PROMPT}}": prompt_text,
-                                    "{{NEGATIVE_PROMPT}}": neg_text,
-                                    "{{IMAGE_1}}": up_page,
-                                    "{{IMAGE_2}}": up_ref or "",
-                                    "{{SEED}}": item_seed,
-                                    "{{STEPS}}": self.config.steps,
-                                    "{{CFG}}": self.config.cfg,
-                                    "{{RESOLUTION}}": eff_res,
-                                },
-                            )
-                        if self.config.workflow_preset == "flux3_klein":
-                            assert models is not None
-                            klein_steps = 16 if self.config.steps == 20 else self.config.steps
-                            klein_cfg = 1.0 if self.config.cfg in (2.0, 2.8, 4.0) else self.config.cfg
-                            return build_flux3_klein_workflow(
-                                models=models,
-                                prompt=prompt_text,
-                                negative_prompt=neg_text,
-                                page_image_name=up_page,
-                                ref_image_name=up_ref,
-                                extra_ref_image_names=extra_refs,
-                                seed=item_seed,
-                                steps=klein_steps,
-                                cfg=klein_cfg,
-                                sampler_name=self.config.sampler_name,
-                                scheduler=self.config.scheduler,
-                                resolution=eff_res,
-                                lora_strength=self.config.lora_strength,
-                                filename_prefix=prefix,
-                            )
-                        assert models is not None
-                        return build_noctq_workflow(
-                            models=models,
-                            prompt=prompt_text,
-                            negative_prompt=neg_text,
-                            page_image_name=up_page,
-                            ref_image_name=up_ref,
-                            extra_ref_image_names=extra_refs,
-                            seed=item_seed,
-                            steps=self.config.steps,
-                            cfg=self.config.cfg,
-                            sampler_name=self.config.sampler_name,
-                            scheduler=self.config.scheduler,
-                            resolution=eff_res,
-                            lora_strength=self.config.lora_strength,
-                            cache_device=self.config.cache_device,
-                            cache_dtype=self.config.cache_dtype,
-                            use_cache_node=bool(probe["has_qwen21_cache"]),
-                            filename_prefix=prefix,
-                        )
-
                     detected_panels: list[DetectedPanel] = []
                     if (
                         self.config.panel_by_panel
                         and page.page_role not in NON_STORY_ROLES
                         and text_mode != TextMode.PRESERVE_ORIGINAL_BUBBLES
                     ):
-                        detected_panels = detect_manga_panels(src_path)
+                        detected_panels = self._detect_page_layout_with_overlays(src_path, page).as_detected_panels()
 
                     if len(detected_panels) >= 2:
                         # Pre-Render Director Gate — block structurally invalid/conflicting plans before ANY GPU call.
@@ -2177,6 +2548,8 @@ class MangaPipeline:
                         page_panel_dir.mkdir(parents=True, exist_ok=True)
                         ch_prefix = page.chapter_id or "default"
                         uploaded_cache: dict[str, str] = {}
+                        layout_hash = compute_layout_hash(detected_panels)
+                        plan_hash = compute_plan_hash(page)
 
                         async def _upload_cached(local_path_str: str, remote_name: str) -> str | None:
                             if not local_path_str or not Path(local_path_str).exists():
@@ -2189,6 +2562,7 @@ class MangaPipeline:
 
                         rendered_pairs: list[tuple[DetectedPanel, bytes]] = []
                         panel_anchors: dict[str, str] = {}
+                        panel_anchor_shas: dict[str, str] = {}
                         panel_anchor_actors: dict[str, list[str]] = {}
                         panel_anchor_meta: dict[str, PanelDetail | None] = {}
                         panel_anchor_bbox: dict[str, list[int]] = {}
@@ -2246,17 +2620,9 @@ class MangaPipeline:
                             global_scene_key = f"{ch_prefix}:{scene_key}" if scene_key else ""
                             allow_scene_anchor = trans_kind not in ("hard_scene_cut", "time_skip")
 
-                            def _scene_anchor_safe(anchor_actors: list[str]) -> bool:
-                                # Block scene anchor if it prominently contains a DIFFERENT character!
-                                if not anchor_actors:
-                                    return True
-                                if not cur_actor_ids:
-                                    return False
-                                return bool(set(anchor_actors) & set(cur_actor_ids)) and set(anchor_actors) <= set(cur_actor_ids)
-
                             scene_ref_up: str | None = None
                             char_ref_up: str | None = None
-                            anchor_hash_inputs: list[str] = []
+                            refs_meta: list[RenderReference] = []
                             if self.manifest.use_scene_anchor_ref and not uploaded_ref_name:
                                 if allow_scene_anchor:
                                     if (
@@ -2272,10 +2638,16 @@ class MangaPipeline:
                                         )
                                     ):
                                         scene_ref_up = panel_anchors[scene_key]
-                                        anchor_hash_inputs.append(f"pscene:{scene_key}")
+                                        refs_meta.append(
+                                            RenderReference(
+                                                role="scene",
+                                                key=f"page:{idx}:scene:{scene_key}",
+                                                path="",
+                                                sha256=panel_anchor_shas.get(scene_key, ""),
+                                            )
+                                        )
                                     elif (
                                         global_scene_key
-                                        and global_scene_key in self.manifest.verified_scene_anchors
                                         and is_scene_anchor_compatible(
                                             None,
                                             list(dp.bbox),
@@ -2285,26 +2657,69 @@ class MangaPipeline:
                                             cur_actor_ids,
                                         )
                                     ):
-                                        s_slug = re.sub(r"[^\w]+", "_", global_scene_key).strip("_")
-                                        s_local = self.manifest.verified_scene_anchors[global_scene_key]
-                                        scene_ref_up = await _upload_cached(
-                                            s_local,
-                                            f"sanchor_{self.manifest.project_id}_{s_slug}.png",
+                                        s_va_key = make_anchor_key(ch_prefix, scene_key)
+                                        s_va = self.manifest.verified_anchors.get(s_va_key)
+                                        s_local = ""
+                                        s_sha = ""
+                                        if s_va is not None and is_anchor_valid(s_va):
+                                            s_local = s_va.snapshot_path
+                                            s_sha = s_va.image_sha256
+                                        elif global_scene_key in self.manifest.verified_scene_anchors:
+                                            cand_p = self.manifest.verified_scene_anchors[global_scene_key]
+                                            if Path(cand_p).exists():
+                                                s_local = cand_p
+                                                s_sha = sha256_file(Path(cand_p))
+                                        if s_local:
+                                            s_slug = re.sub(r"[^\w]+", "_", global_scene_key).strip("_")
+                                            scene_ref_up = await _upload_cached(
+                                                s_local,
+                                                f"sanchor_{self.manifest.project_id}_{s_slug}.png",
+                                            )
+                                            if scene_ref_up:
+                                                refs_meta.append(
+                                                    RenderReference(
+                                                        role="scene",
+                                                        key=global_scene_key,
+                                                        path=s_local,
+                                                        sha256=s_sha,
+                                                    )
+                                                )
+                                if panel_char_key:
+                                    c_va = self.manifest.verified_anchors.get(panel_char_key)
+                                    c_local = ""
+                                    c_sha = ""
+                                    if c_va is not None and is_anchor_valid(c_va):
+                                        c_local = c_va.snapshot_path
+                                        c_sha = c_va.image_sha256
+                                    elif panel_char_key in self.manifest.verified_character_anchors:
+                                        cand_c = self.manifest.verified_character_anchors[panel_char_key]
+                                        if Path(cand_c).exists():
+                                            c_local = cand_c
+                                            c_sha = sha256_file(Path(cand_c))
+                                    if c_local:
+                                        c_slug = re.sub(r"[^\w]+", "_", panel_char_key).strip("_")
+                                        char_ref_up = await _upload_cached(
+                                            c_local,
+                                            f"canchor_{self.manifest.project_id}_{c_slug}.png",
                                         )
-                                        if scene_ref_up:
-                                            anchor_hash_inputs.append(f"vscene:{global_scene_key}")
-                                if (
-                                    panel_char_key
-                                    and panel_char_key in self.manifest.verified_character_anchors
-                                ):
-                                    c_slug = re.sub(r"[^\w]+", "_", panel_char_key).strip("_")
-                                    c_local = self.manifest.verified_character_anchors[panel_char_key]
-                                    char_ref_up = await _upload_cached(
-                                        c_local,
-                                        f"canchor_{self.manifest.project_id}_{c_slug}.png",
+                                        if char_ref_up:
+                                            refs_meta.append(
+                                                RenderReference(
+                                                    role="char",
+                                                    key=panel_char_key,
+                                                    path=c_local,
+                                                    sha256=c_sha,
+                                                )
+                                            )
+                            elif uploaded_ref_name and self.manifest.reference_image_path and Path(self.manifest.reference_image_path).exists():
+                                refs_meta.append(
+                                    RenderReference(
+                                        role="style",
+                                        key="project_ref",
+                                        path=self.manifest.reference_image_path,
+                                        sha256=sha256_file(Path(self.manifest.reference_image_path)),
                                     )
-                                    if char_ref_up:
-                                        anchor_hash_inputs.append(f"vchar:{panel_char_key}")
+                                )
 
                             active_ref = uploaded_ref_name
                             extra_refs: list[str] = []
@@ -2331,6 +2746,21 @@ class MangaPipeline:
                                 erase_sfx=(text_mode != TextMode.PRESERVE_ORIGINAL_BUBBLES),
                                 style_id=self.manifest.style_preset,
                             )
+                            spec = compile_render_spec(
+                                source_hash=src_sha,
+                                region_id=f"p{dp.panel_index:02d}",
+                                layout_hash=layout_hash,
+                                plan_hash=plan_hash,
+                                prompt=bound_prompt,
+                                negative_prompt=p_neg,
+                                config=self.config,
+                                models=models,
+                                resolution=self.config.resolution,
+                                seed=seed + p_i,
+                                references=refs_meta,
+                                use_cache_node=bool(probe["has_qwen21_cache"]),
+                                filename_prefix=f"manga_remake/{self.manifest.project_id}_{idx:04d}_p{dp.panel_index}",
+                            )
 
                             self._emit_status(
                                 type="page_update",
@@ -2344,17 +2774,15 @@ class MangaPipeline:
                             await self._wait_for_external_gpu_lease(cancel_event)
                             p_bytes, _meta = await self.comfy.execute_workflow(
                                 comfy_url,
-                                _build_wf(
-                                    bound_prompt,
-                                    p_neg,
-                                    up_panel,
-                                    active_ref,
-                                    seed + p_i,
-                                    f"manga_remake/{self.manifest.project_id}_{idx:04d}_p{dp.panel_index}",
-                                    extra_refs=extra_refs or None,
+                                build_workflow_from_spec(
+                                    spec,
+                                    page_image_name=up_panel,
+                                    ref_image_name=active_ref,
+                                    extra_ref_image_names=extra_refs or None,
                                 ),
                                 on_progress=_on_prog,
                                 cancel_event=cancel_event,
+                                on_prompt_submitted=self._on_prompt_submitted,
                             )
                             rendered_pairs.append((dp, p_bytes))
 
@@ -2363,27 +2791,12 @@ class MangaPipeline:
                             p_tmp = p_file.with_suffix(".png.tmp")
                             p_tmp.write_bytes(p_bytes)
                             os.replace(p_tmp, p_file)
-                            p_sha = hashlib.sha256(p_bytes).hexdigest()
-                            in_hash = compute_panel_input_hash(
-                                source_sha256=src_sha,
-                                bbox=list(dp.bbox),
-                                panel_prompt=bound_prompt,
-                                negative_prompt=p_neg,
-                                actor_ids=cur_actor_ids,
-                                scene_id=(p_meta.scene_id or "") if p_meta else "",
-                                anchor_hashes=anchor_hash_inputs,
-                                workflow_preset=self.config.workflow_preset,
-                                model_name=self.config.unet_name,
-                                resolution=self.config.resolution,
-                                steps=self.config.steps,
-                                cfg=backend_caps.effective_cfg,
-                                seed=seed + p_i,
-                            )
+                            p_sha = sha256_bytes(p_bytes)
                             page.panel_artifacts[dp.panel_index] = PanelArtifact(
                                 panel_index=dp.panel_index,
                                 image_path=str(p_file),
                                 image_sha256=p_sha,
-                                input_hash=in_hash,
+                                input_hash=spec.input_hash,
                                 seed=seed + p_i,
                                 audit_status="pending",
                             )
@@ -2395,6 +2808,7 @@ class MangaPipeline:
                                     p_bytes,
                                     f"panchor_{self.manifest.project_id}_{idx:04d}_p{dp.panel_index}.png",
                                 )
+                                panel_anchor_shas[scene_key] = p_sha
                                 panel_anchor_actors[scene_key] = list(cur_actor_ids)
                                 panel_anchor_meta[scene_key] = p_meta
                                 panel_anchor_bbox[scene_key] = list(dp.bbox)
@@ -2430,14 +2844,36 @@ class MangaPipeline:
                         else:
                             self.retypeset_page(idx, target_language=lang)
                     else:
+                        # Enforce Pre-Render Gate on FULL-PAGE renders too (non-story & unsplit story)!
+                        full_gate = validate_director_plan(
+                            self.manifest.book_memory,
+                            page,
+                            detected_panels,
+                            backend=backend_caps,
+                        )
+                        if not full_gate.passed:
+                            page.status = "blocked"
+                            page.gate_blocked = True
+                            page.gate_issues = [i.model_dump() for i in full_gate.blocking_issues()]
+                            page.error = full_gate.summary_text()
+                            self.manifest.save()
+                            self._emit_status(
+                                type="page_update",
+                                stage="gate",
+                                index=idx,
+                                status="blocked",
+                                current=pos,
+                                total=len(indices),
+                                error=page.error,
+                                gate=full_gate.model_dump(),
+                                message=f"导演门禁拦截（整页）{page.filename}: {page.error}",
+                            )
+                            continue
+
                         uploaded_page = await self.comfy.upload_image(
                             comfy_url, src_path, f"page_{self.manifest.project_id}_{idx:04d}.png"
                         )
-                        # NEVER inject another entire multi-panel rendered page as <image2> on full-page renders:
-                        # NoctQ_V4 splices <image2>'s VAE latents straight into the sequence and overwrites
-                        # <image1>'s layout, fusing/severing limbs across pages and spreading dark exposure.
                         active_ref = uploaded_ref_name
-
                         full_res = (
                             max(self.config.resolution, self.config.full_page_resolution)
                             if page.page_role not in NON_STORY_ROLES
@@ -2445,26 +2881,52 @@ class MangaPipeline:
                         )
                         full_prompt = compile_panel_prompt(
                             page.edit_prompt,
+                            panels=page.panel_breakdown,
                             memory=self.manifest.book_memory,
                             has_scene_anchor=False,
                             backend=backend_caps,
                             erase_sfx=(text_mode != TextMode.PRESERVE_ORIGINAL_BUBBLES),
                             style_id=self.manifest.style_preset,
                         )
+                        full_neg = sanitize_negative_prompt(page.negative_prompt, page.panel_breakdown)
+                        refs_meta = (
+                            [
+                                RenderReference(
+                                    role="style",
+                                    key="project_ref",
+                                    path=self.manifest.reference_image_path,
+                                    sha256=sha256_file(Path(self.manifest.reference_image_path)),
+                                )
+                            ]
+                            if (active_ref and self.manifest.reference_image_path and Path(self.manifest.reference_image_path).exists())
+                            else []
+                        )
+                        spec = compile_render_spec(
+                            source_hash=page.sha256 or sha256_file(src_path),
+                            region_id="full_page",
+                            layout_hash=compute_layout_hash(detected_panels),
+                            plan_hash=compute_plan_hash(page),
+                            prompt=full_prompt,
+                            negative_prompt=full_neg,
+                            config=self.config,
+                            models=models,
+                            resolution=full_res,
+                            seed=seed,
+                            references=refs_meta,
+                            use_cache_node=bool(probe["has_qwen21_cache"]),
+                            filename_prefix=f"manga_remake/{self.manifest.project_id}_{idx:04d}",
+                        )
                         await self._wait_for_external_gpu_lease(cancel_event)
                         img_bytes, _meta = await self.comfy.execute_workflow(
                             comfy_url,
-                            _build_wf(
-                                full_prompt,
-                                sanitize_negative_prompt(page.negative_prompt, page.panel_breakdown),
-                                uploaded_page,
-                                active_ref,
-                                seed,
-                                f"manga_remake/{self.manifest.project_id}_{idx:04d}",
-                                res_override=full_res,
+                            build_workflow_from_spec(
+                                spec,
+                                page_image_name=uploaded_page,
+                                ref_image_name=active_ref,
                             ),
                             on_progress=_on_prog,
                             cancel_event=cancel_event,
+                            on_prompt_submitted=self._on_prompt_submitted,
                         )
 
                         stem = Path(page.filename).stem
@@ -2487,6 +2949,7 @@ class MangaPipeline:
                             else:
                                 self.retypeset_page(idx, target_language=lang)
 
+                    _invalidate_page_verification(page)
                     page.status = "done"
                     page.render_memory_revision = self.manifest.book_memory.understanding_revision
                     page.elapsed_comfy_s = round(time.monotonic() - t0, 2)
@@ -2573,10 +3036,17 @@ class MangaPipeline:
             )
         self.manifest.book_memory.apply_overrides()
 
-        # Invalidate anchors belonging to this character when identity/gender/age changes.
+        # Invalidate anchors, memory revision, and dependent page verifications when identity/gender/age changes.
+        self.manifest.book_memory.understanding_revision = compute_memory_dependency_hash(
+            self.manifest.book_memory
+        )
         if set(clean_fields) & {"gender_and_pronouns", "gender_status", "life_stage", "appearance"}:
-            suffix = f":{re.sub(r'[^\\w\\-]+', '_', char_id.lower()).strip('_')}"
-            for store in (self.manifest.character_anchors, self.manifest.verified_character_anchors):
+            suffix = f":{re.sub(r'[^\w\-]+', '_', char_id.lower()).strip('_')}"
+            for store in (
+                self.manifest.character_anchors,
+                self.manifest.verified_character_anchors,
+                self.manifest.verified_anchors,
+            ):
                 for k in list(store):
                     if k.endswith(suffix):
                         store.pop(k, None)
@@ -2586,7 +3056,8 @@ class MangaPipeline:
                     for pm in pg.panel_breakdown
                     for a in pm.actors
                 ):
-                    pg.plan_revision = f"ov_{int(time.time() * 1000)}"
+                    pg.plan_revision = compute_plan_hash(pg) + f"_ov{int(time.time() * 1000)}"
+                    _invalidate_page_verification(pg)
         self.manifest.save()
         return profile
 
@@ -2628,7 +3099,8 @@ class MangaPipeline:
             if p.panel_index == panel_index:
                 page.panel_breakdown[i] = new_detail
                 break
-        page.plan_revision = f"p{panel_index}_{int(time.time() * 1000)}"
+        page.plan_revision = compute_plan_hash(page)
+        _invalidate_page_verification(page)
         self.manifest.save()
         return new_detail
 
@@ -2638,7 +3110,7 @@ class MangaPipeline:
             raise IndexError(f"Page index out of range: {page_index}")
         page = self.manifest.pages[page_index]
         layout = (
-            detect_manga_panels(Path(page.source_path))
+            self._detect_page_layout_with_overlays(Path(page.source_path), page).as_detected_panels()
             if (self.config.panel_by_panel and page.page_role not in NON_STORY_ROLES)
             else []
         )
@@ -2653,61 +3125,230 @@ class MangaPipeline:
         self,
         page_index: int,
         panel_indices: list[int] | None = None,
+        cancel_event: asyncio.Event | None = None,
     ) -> list[PanelAudit]:
-        """Run structured VLM visual audit on persisted panel renders and promote passed anchors."""
+        """Run root-cause VLM visual audit and issue hash-bound VerificationStamp ONLY when all checks pass."""
         if not (0 <= page_index < len(self.manifest.pages)):
             raise IndexError(f"Page index out of range: {page_index}")
         page = self.manifest.pages[page_index]
         src_path = Path(page.source_path)
-        layout = detect_manga_panels(src_path)
-        layout_by_idx = {dp.panel_index: dp for dp in layout}
-        wanted = set(panel_indices) if panel_indices else set(page.panel_artifacts.keys())
         audits: list[PanelAudit] = []
         ch_prefix = page.chapter_id or "default"
+        lang = self.manifest.target_language
+        text_mode = self.manifest.text_mode
+        style_obj = get_style(self.manifest.style_preset)
+        src_sha = sha256_file(src_path) if src_path.exists() else ""
+        mem_hash = compute_memory_dependency_hash(self.manifest.book_memory, page.chapter_id)
+        plan_hash = compute_plan_hash(page)
+        layout: list[DetectedPanel] = []
+        reviewed_layer: Literal["panel", "clean", "final", "composite"] = "final"
+        reviewed_sha = ""
+        covered_ids: list[int] = []
+        artifact_hashes: dict[int, str] = {}
+        all_expected_ok = False
+        any_failed = False
 
-        for p_idx in sorted(wanted):
-            art = page.panel_artifacts.get(p_idx)
-            dp = layout_by_idx.get(p_idx)
-            if art is None or dp is None or not art.image_path or not Path(art.image_path).exists():
-                continue
-            p_meta = next((p for p in page.panel_breakdown if p.panel_index == p_idx), None)
-            expected_facts = {
-                "scene_id": p_meta.scene_id if p_meta else page.scene_id,
-                "indoor_or_outdoor": p_meta.indoor_or_outdoor if p_meta else "unknown",
-                "subject_gender": p_meta.subject_gender if p_meta else "unknown",
-                "characters_in_panel": p_meta.characters_in_panel if p_meta else [],
-                "actors": [a.model_dump() for a in (p_meta.actors if p_meta else [])],
-                "action": p_meta.action if p_meta else "",
-            }
-            src_crop = crop_panel(src_path, dp)
-            ren_bytes = Path(art.image_path).read_bytes()
-            await self._wait_for_external_gpu_lease(cancel_event=None)
-            audit = await self.vlm.critique_panel(
-                source_crop=src_crop,
-                rendered_crop=ren_bytes,
-                expected_facts=expected_facts,
-                panel_index=p_idx,
+        if page.panel_artifacts:
+            layout = self._detect_page_layout_with_overlays(src_path, page).as_detected_panels()
+            layout_by_idx = {dp.panel_index: dp for dp in layout}
+            expected_ids = sorted(layout_by_idx.keys()) if layout else sorted(page.panel_artifacts.keys())
+            wanted = sorted(set(int(x) for x in panel_indices)) if panel_indices else sorted(page.panel_artifacts.keys())
+            reviewed_layer = "panel"
+
+            for p_idx in wanted:
+                if cancel_event and cancel_event.is_set():
+                    raise asyncio.CancelledError("Audit cancelled.")
+                art = page.panel_artifacts.get(p_idx)
+                dp = layout_by_idx.get(p_idx)
+                if art is None or dp is None or not art.image_path or not Path(art.image_path).exists():
+                    continue
+                p_meta = next((p for p in page.panel_breakdown if p.panel_index == p_idx), None)
+                expected_facts = {
+                    "scene_id": p_meta.scene_id if p_meta else page.scene_id,
+                    "indoor_or_outdoor": p_meta.indoor_or_outdoor if p_meta else "unknown",
+                    "subject_gender": p_meta.subject_gender if p_meta else "unknown",
+                    "characters_in_panel": p_meta.characters_in_panel if p_meta else [],
+                    "actors": [a.model_dump() for a in (p_meta.actors if p_meta else [])],
+                    "action": p_meta.action if p_meta else "",
+                }
+                src_crop = crop_panel(src_path, dp)
+                ren_bytes = Path(art.image_path).read_bytes()
+                reviewed_sha = sha256_bytes(ren_bytes)
+                await self._wait_for_external_gpu_lease(cancel_event=cancel_event)
+                audit = await self.vlm.critique_panel(
+                    source_crop=src_crop,
+                    rendered_crop=ren_bytes,
+                    expected_facts=expected_facts,
+                    panel_index=p_idx,
+                    style_id=style_obj.id,
+                    style_directive=style_obj.style_directive,
+                )
+                page.panel_audits[p_idx] = audit
+                art.image_sha256 = reviewed_sha
+                art.audit_status = (
+                    "passed"
+                    if audit.verdict == "pass"
+                    else ("failed" if audit.verdict == "fail" else "needs_review")
+                )
+                # Promote ONLY audited-PASS panels into IMMUTABLE content-addressed anchors!
+                if audit.verdict == "pass" and page.page_role not in NON_STORY_ROLES and p_meta is not None:
+                    c_key = resolve_panel_character_anchor_key(ch_prefix, p_meta, self.manifest.book_memory)
+                    if c_key and _is_portrait_anchor_candidate(p_meta):
+                        snap_p, snap_sha = snapshot_immutable_anchor(Path(self.manifest.output_dir), Path(art.image_path))
+                        self.manifest.verified_character_anchors[c_key] = str(snap_p)
+                        self.manifest.verified_anchors[c_key] = VerifiedAnchor(
+                            key=c_key,
+                            kind="character",
+                            snapshot_path=str(snap_p),
+                            image_sha256=snap_sha,
+                            source_page_index=page_index,
+                            source_panel_index=p_idx,
+                            actor_ids=[a.char_id for a in p_meta.actors if a.char_id],
+                            memory_dependency_hash=mem_hash,
+                            plan_hash=plan_hash,
+                        )
+                    s_id = (p_meta.scene_id or p_meta.scene_group or "").strip().lower()
+                    if s_id:
+                        gs_key = make_anchor_key(ch_prefix, s_id)
+                        if gs_key and gs_key not in self.manifest.verified_scene_anchors:
+                            snap_p, snap_sha = snapshot_immutable_anchor(Path(self.manifest.output_dir), Path(art.image_path))
+                            self.manifest.verified_scene_anchors[gs_key] = str(snap_p)
+                            self.manifest.scene_anchor_actors[gs_key] = [
+                                a.char_id for a in p_meta.actors if a.char_id
+                            ]
+                            self.manifest.verified_anchors[gs_key] = VerifiedAnchor(
+                                key=gs_key,
+                                kind="scene",
+                                snapshot_path=str(snap_p),
+                                image_sha256=snap_sha,
+                                source_page_index=page_index,
+                                source_panel_index=p_idx,
+                                actor_ids=[a.char_id for a in p_meta.actors if a.char_id],
+                                memory_dependency_hash=mem_hash,
+                                plan_hash=plan_hash,
+                            )
+                audits.append(audit)
+
+            # Evaluate WHOLE-PAGE coverage against ALL expected panels (NEVER just the audited subset!).
+            for e_idx in expected_ids:
+                e_art = page.panel_artifacts.get(e_idx)
+                e_aud = page.panel_audits.get(e_idx)
+                if e_art is not None and e_art.image_path and Path(e_art.image_path).exists():
+                    e_sha = sha256_file(Path(e_art.image_path))
+                    artifact_hashes[e_idx] = e_sha
+                    if e_aud is not None:
+                        covered_ids.append(e_idx)
+                        if e_aud.verdict == "fail":
+                            any_failed = True
+            all_expected_ok = (
+                bool(expected_ids)
+                and set(covered_ids) == set(expected_ids)
+                and all(
+                    page.panel_audits.get(e_idx) is not None
+                    and page.panel_audits[e_idx].verdict == "pass"
+                    for e_idx in expected_ids
+                )
             )
-            page.panel_audits[p_idx] = audit
-            art.audit_status = (
-                "passed"
-                if audit.verdict == "pass"
-                else ("failed" if audit.verdict == "fail" else "needs_review")
+            if any(page.panel_audits.get(e_idx) is not None and page.panel_audits[e_idx].verdict == "fail" for e_idx in expected_ids):
+                any_failed = True
+        else:
+            # Full-page QA path: audit the actual ACTIVE output layer when available so
+            # reviewed bytes match the signed artifact (never silently reviewing clean while signing final!).
+            active_out_str = page.active_output_for(lang, text_mode)
+            clean_str = page.clean_output_path
+            if text_mode == TextMode.CLEAN_TEXTLESS:
+                ren_path_str = clean_str or active_out_str
+                reviewed_layer = "clean"
+            elif active_out_str and Path(active_out_str).exists():
+                ren_path_str = active_out_str
+                reviewed_layer = "final"
+            else:
+                ren_path_str = clean_str
+                reviewed_layer = "clean"
+
+            if ren_path_str and Path(ren_path_str).exists() and src_path.exists():
+                expected_facts = {
+                    "scene_id": page.scene_id,
+                    "scene_summary": page.scene_summary,
+                    "characters_present": list(page.characters_present),
+                    "panels": [
+                        {
+                            "panel_index": p.panel_index,
+                            "location": p.location,
+                            "indoor_or_outdoor": p.indoor_or_outdoor,
+                            "lighting": p.lighting,
+                            "characters_and_outfits": list(p.characters_and_outfits)[:4],
+                            "subject_gender": p.subject_gender,
+                            "action": p.action,
+                        }
+                        for p in (page.panel_breakdown or [])[:8]
+                    ],
+                }
+                ren_bytes = Path(ren_path_str).read_bytes()
+                reviewed_sha = sha256_bytes(ren_bytes)
+                await self._wait_for_external_gpu_lease(cancel_event=cancel_event)
+                audit = await self.vlm.critique_panel(
+                    source_crop=src_path.read_bytes(),
+                    rendered_crop=ren_bytes,
+                    expected_facts=expected_facts,
+                    panel_index=0,
+                    style_id=style_obj.id,
+                    style_directive=style_obj.style_directive,
+                )
+                page.page_audit = audit
+                audits.append(audit)
+                covered_ids = [0]
+                all_expected_ok = audit.verdict == "pass"
+                any_failed = audit.verdict == "fail"
+
+        # Hash-bound page-level verification stamp (strictly distinct from `done`).
+        active_out = page.active_output_for(lang, text_mode)
+        active_sha = sha256_file(Path(active_out)) if (active_out and Path(active_out).exists()) else ""
+        clean_sha = (
+            sha256_file(Path(page.clean_output_path))
+            if (page.clean_output_path and Path(page.clean_output_path).exists())
+            else ""
+        )
+        text_complete = True
+        if text_mode != TextMode.CLEAN_TEXTLESS and page.last_text_compose is not None:
+            text_complete = bool(page.last_text_compose.complete)
+
+        if not audits:
+            _invalidate_page_verification(page)
+        elif any_failed:
+            page.verification_status = "failed"
+            page.verified_output_sha256 = ""
+            page.verified_plan_revision = ""
+            page.verification_stamp = None
+            page.final_verification_stamps.pop(lang, None)
+        elif all_expected_ok and active_sha and (text_mode == TextMode.CLEAN_TEXTLESS or text_complete):
+            stamp = VerificationStamp(
+                source_sha256=src_sha,
+                layout_hash=compute_layout_hash(layout),
+                plan_hash=plan_hash,
+                memory_dependency_hash=mem_hash,
+                artifact_hashes=artifact_hashes,
+                clean_sha256=clean_sha,
+                final_sha256=active_sha if text_mode != TextMode.CLEAN_TEXTLESS else clean_sha,
+                reviewed_layer=reviewed_layer,
+                reviewed_sha256=reviewed_sha,
+                language=lang,
+                text_mode=text_mode.value,
+                covered_region_ids=sorted(set(covered_ids)),
+                text_complete=text_complete,
             )
-            # Only audited-PASS panels may promote into verified anchors!
-            if audit.verdict == "pass" and page.page_role not in NON_STORY_ROLES and p_meta is not None:
-                c_key = resolve_panel_character_anchor_key(ch_prefix, p_meta, self.manifest.book_memory)
-                if c_key and _is_portrait_anchor_candidate(p_meta):
-                    self.manifest.verified_character_anchors[c_key] = art.image_path
-                s_id = (p_meta.scene_id or p_meta.scene_group or "").strip().lower()
-                if s_id:
-                    gs_key = f"{ch_prefix}:{re.sub(r'[^\\w:\\-]+', '_', s_id).strip('_')}"
-                    if gs_key not in self.manifest.verified_scene_anchors:
-                        self.manifest.verified_scene_anchors[gs_key] = art.image_path
-                        self.manifest.scene_anchor_actors[gs_key] = [
-                            a.char_id for a in p_meta.actors if a.char_id
-                        ]
-            audits.append(audit)
+            page.verification_status = "verified"
+            page.verified_output_sha256 = active_sha
+            page.verified_plan_revision = page.plan_revision or plan_hash
+            page.verification_stamp = stamp
+            if text_mode != TextMode.CLEAN_TEXTLESS:
+                page.final_verification_stamps[lang] = stamp
+        else:
+            page.verification_status = "needs_review"
+            page.verified_output_sha256 = ""
+            page.verified_plan_revision = ""
+            page.verification_stamp = None
+            page.final_verification_stamps.pop(lang, None)
 
         self.manifest.save()
         return audits
@@ -2717,16 +3358,23 @@ class MangaPipeline:
         page_index: int,
         panel_indices: list[int],
         cancel_event: asyncio.Event | None = None,
+        *,
+        manage_vram: bool = True,
+        comfy_url_override: str = "",
+        models_override: Any = None,
+        has_cache_node: bool = False,
     ) -> Path:
-        """Re-render ONLY the specified panel_indices and re-composite untouched panels on CPU."""
+        """Re-render ONLY the specified panel_indices using unified RenderSpec and re-composite on CPU."""
         if not (0 <= page_index < len(self.manifest.pages)):
             raise IndexError(f"Page index out of range: {page_index}")
         page = self.manifest.pages[page_index]
+        if page.locked:
+            raise ValueError("当前页面已锁定，请先解锁再修复。")
         if self.manifest.text_mode == TextMode.PRESERVE_ORIGINAL_BUBBLES:
             raise ValueError("Single-panel repair is not supported in preserve_original_bubbles mode.")
 
         src_path = Path(page.source_path)
-        detected_panels = detect_manga_panels(src_path)
+        detected_panels = self._detect_page_layout_with_overlays(src_path, page).as_detected_panels()
         if len(detected_panels) < 2:
             raise ValueError("Page does not have multiple panels for single-panel repair.")
 
@@ -2736,7 +3384,6 @@ class MangaPipeline:
             raise ValueError(f"Pre-render gate blocked repair: {gate.summary_text()}")
 
         target_set = set(int(i) for i in panel_indices)
-        # Ensure untouched panels exist on disk before submitting ANY GPU job!
         for dp in detected_panels:
             if dp.panel_index in target_set:
                 continue
@@ -2746,17 +3393,35 @@ class MangaPipeline:
                     f"Cannot run single-panel repair: untouched panel {dp.panel_index} artifact missing."
                 )
 
-        probe = await self.comfy.probe()
-        if not probe["ok"]:
-            raise RuntimeError(f"ComfyUI unreachable: {probe['error']}")
-        comfy_url = probe["url"]
-        models = auto_select_models(probe["object_info"], self.config) if self.config.workflow_preset != "custom" else None
+        if comfy_url_override:
+            comfy_url = comfy_url_override
+            models = models_override
+            use_cache_flag = has_cache_node
+        else:
+            probe = await self.comfy.probe()
+            if not probe["ok"]:
+                raise RuntimeError(f"ComfyUI unreachable: {probe['error']}")
+            comfy_url = probe["url"]
+            models = (
+                auto_select_models(probe["object_info"], self.config)
+                if self.config.workflow_preset != "custom"
+                else None
+            )
+            use_cache_flag = bool(probe.get("has_qwen21_cache"))
 
-        await self.vlm.unload_vram()
+        if manage_vram:
+            unloaded = await self.vlm.unload_vram()
+            if not unloaded:
+                raise RuntimeError(
+                    "VLM VRAM unload could not be confirmed; blocking panel repair submission."
+                )
+
         page_panel_dir = Path(self.manifest.output_dir) / "panels" / f"{page_index:04d}_{Path(page.filename).stem}"
         page_panel_dir.mkdir(parents=True, exist_ok=True)
         ch_prefix = page.chapter_id or "default"
         src_sha = page.sha256 or _sha256_file(src_path)
+        layout_hash = compute_layout_hash(detected_panels)
+        plan_hash = compute_plan_hash(page)
         meta_by_idx = {p.panel_index: p for p in page.panel_breakdown}
         base_seed = page.seed if page.seed is not None else (self.config.base_seed + page_index)
 
@@ -2780,15 +3445,25 @@ class MangaPipeline:
                     else resolve_panel_character_anchor_key(ch_prefix, p_meta, self.manifest.book_memory)
                 )
                 active_ref: str | None = None
+                refs_meta: list[RenderReference] = []
                 if (
                     self.manifest.use_scene_anchor_ref
                     and panel_char_key
                     and panel_char_key in self.manifest.verified_character_anchors
                 ):
                     c_path = Path(self.manifest.verified_character_anchors[panel_char_key])
-                    if c_path.exists():
+                    va = self.manifest.verified_anchors.get(panel_char_key)
+                    if c_path.exists() and (va is None or is_anchor_valid(va)):
                         active_ref = await self.comfy.upload_image(
                             comfy_url, c_path, f"rchar_{self.manifest.project_id}_{dp.panel_index}.png"
+                        )
+                        refs_meta.append(
+                            RenderReference(
+                                role="char",
+                                key=panel_char_key,
+                                path=str(c_path),
+                                sha256=va.image_sha256 if va else sha256_file(c_path),
+                            )
                         )
                 bound_prompt = compile_panel_prompt(
                     p_prompt,
@@ -2810,46 +3485,34 @@ class MangaPipeline:
                 item_seed = base_seed + p_i + next_repairs * 100
                 prefix = f"manga_remake/repair_{self.manifest.project_id}_{page_index:04d}_p{dp.panel_index}"
 
-                if self.config.workflow_preset == "flux3_klein":
-                    assert models is not None
-                    wf = build_flux3_klein_workflow(
-                        models=models,
-                        prompt=bound_prompt,
-                        negative_prompt=p_neg,
-                        page_image_name=up_panel,
-                        ref_image_name=active_ref,
-                        seed=item_seed,
-                        steps=16 if self.config.steps == 20 else self.config.steps,
-                        cfg=backend_caps.effective_cfg,
-                        sampler_name=self.config.sampler_name,
-                        scheduler=self.config.scheduler,
-                        resolution=self.config.resolution,
-                        lora_strength=self.config.lora_strength,
-                        filename_prefix=prefix,
-                    )
-                else:
-                    assert models is not None
-                    wf = build_noctq_workflow(
-                        models=models,
-                        prompt=bound_prompt,
-                        negative_prompt=p_neg,
-                        page_image_name=up_panel,
-                        ref_image_name=active_ref,
-                        seed=item_seed,
-                        steps=self.config.steps,
-                        cfg=backend_caps.effective_cfg,
-                        sampler_name=self.config.sampler_name,
-                        scheduler=self.config.scheduler,
-                        resolution=self.config.resolution,
-                        lora_strength=self.config.lora_strength,
-                        cache_device=self.config.cache_device,
-                        cache_dtype=self.config.cache_dtype,
-                        use_cache_node=bool(probe["has_qwen21_cache"]),
-                        filename_prefix=prefix,
-                    )
+                spec = compile_render_spec(
+                    source_hash=src_sha,
+                    region_id=f"p{dp.panel_index:02d}",
+                    layout_hash=layout_hash,
+                    plan_hash=plan_hash,
+                    prompt=bound_prompt,
+                    negative_prompt=p_neg,
+                    config=self.config,
+                    models=models,
+                    resolution=self.config.resolution,
+                    seed=item_seed,
+                    references=refs_meta,
+                    use_cache_node=use_cache_flag,
+                    filename_prefix=prefix,
+                )
+                wf = build_workflow_from_spec(
+                    spec,
+                    page_image_name=up_panel,
+                    ref_image_name=active_ref,
+                )
 
                 await self._wait_for_external_gpu_lease(cancel_event)
-                p_bytes, _meta = await self.comfy.execute_workflow(comfy_url, wf, cancel_event=cancel_event)
+                p_bytes, _meta = await self.comfy.execute_workflow(
+                    comfy_url,
+                    wf,
+                    cancel_event=cancel_event,
+                    on_prompt_submitted=self._on_prompt_submitted,
+                )
                 p_file = page_panel_dir / f"p{dp.panel_index:02d}.png"
                 p_tmp = p_file.with_suffix(".png.tmp")
                 p_tmp.write_bytes(p_bytes)
@@ -2857,22 +3520,8 @@ class MangaPipeline:
                 page.panel_artifacts[dp.panel_index] = PanelArtifact(
                     panel_index=dp.panel_index,
                     image_path=str(p_file),
-                    image_sha256=hashlib.sha256(p_bytes).hexdigest(),
-                    input_hash=compute_panel_input_hash(
-                        source_sha256=src_sha,
-                        bbox=list(dp.bbox),
-                        panel_prompt=bound_prompt,
-                        negative_prompt=p_neg,
-                        actor_ids=[a.char_id for a in (p_meta.actors if p_meta else []) if a.char_id],
-                        scene_id=(p_meta.scene_id or "") if p_meta else "",
-                        anchor_hashes=[panel_char_key] if active_ref else [],
-                        workflow_preset=self.config.workflow_preset,
-                        model_name=self.config.unet_name,
-                        resolution=self.config.resolution,
-                        steps=self.config.steps,
-                        cfg=backend_caps.effective_cfg,
-                        seed=item_seed,
-                    ),
+                    image_sha256=sha256_bytes(p_bytes),
+                    input_hash=spec.input_hash,
                     seed=item_seed,
                     audit_status="pending",
                     repair_count=next_repairs,
@@ -2888,11 +3537,420 @@ class MangaPipeline:
                 out_path = clean_file
             else:
                 out_path = self.retypeset_page(page_index, target_language=self.manifest.target_language)
+            _invalidate_page_verification(page)
             page.status = "done"
             self.manifest.save()
             return out_path
         finally:
-            await self.comfy.free_vram(comfy_url)
+            if manage_vram:
+                await self.comfy.free_vram(comfy_url)
+
+    async def verify_and_heal_pages(
+        self,
+        page_indices: list[int],
+        *,
+        max_reroll_candidates: int = 3,
+        cancel_event: asyncio.Event | None = None,
+    ) -> dict[str, Any]:
+        """Closed-loop 3-phase QA using single authoritative ``decide_repair_action()`` router."""
+        locked_char_ids = {
+            ov.char_id
+            for ov in (self.manifest.book_memory.character_overrides or [])
+            if ov.locked
+        }
+        style_obj = get_style(self.manifest.style_preset)
+        lang = self.manifest.target_language
+
+        verified: list[int] = []
+        healed: list[int] = []
+        failed: list[int] = []
+        needs_review: list[int] = []
+        skipped_locked: list[int] = []
+        details: dict[str, Any] = {}
+
+        panel_repairs: list[tuple[int, list[int]]] = []
+        full_rerolls: list[int] = []
+        replanned_renders: list[int] = []
+
+        def _already_attempted(page: PageRecord, input_hash: str, action: str) -> bool:
+            return any(
+                h.get("input_hash") == input_hash and h.get("action") == action
+                for h in (page.repair_history or [])
+            )
+
+        def _record_attempt(page: PageRecord, input_hash: str, action: str, origin: str) -> None:
+            page.repair_history.append(
+                {
+                    "input_hash": input_hash,
+                    "action": action,
+                    "origin": origin,
+                    "ts": time.time(),
+                }
+            )
+
+        # Phase A: Batch VLM audit & root-cause routing (VLM stays hot!).
+        valid_indices = [i for i in page_indices if 0 <= i < len(self.manifest.pages)]
+        for pos, idx in enumerate(valid_indices, start=1):
+            if cancel_event and cancel_event.is_set():
+                raise asyncio.CancelledError("QA verification cancelled.")
+            page = self.manifest.pages[idx]
+            if page.locked:
+                skipped_locked.append(idx)
+                details[str(idx)] = {"status": "skipped_locked", "reason": "页面已锁定"}
+                continue
+            active_out = page.active_output_for(lang, self.manifest.text_mode)
+            if not active_out:
+                details[str(idx)] = {"status": "skipped_unrendered", "reason": "尚未出图"}
+                continue
+
+            self._emit_status(
+                type="stage",
+                stage="qa_audit",
+                index=idx,
+                current=pos,
+                total=len(valid_indices),
+                message=f"VLM 视觉审片 {page.filename}（{pos}/{len(valid_indices)}）...",
+            )
+            audits = await self.audit_page_panels(idx, cancel_event=cancel_event)
+            if page.verification_status == "verified":
+                verified.append(idx)
+                details[str(idx)] = {
+                    "status": "verified",
+                    "audits": [a.model_dump() for a in audits],
+                }
+                continue
+
+            fail_audits = [a for a in audits if a.verdict == "fail"]
+            has_locked_ov = False
+            for fa in fail_audits:
+                pm = next((p for p in page.panel_breakdown if p.panel_index == fa.panel_index), None)
+                if pm and any(a.char_id in locked_char_ids for a in pm.actors if a.char_id):
+                    has_locked_ov = True
+
+            action = decide_repair_action(
+                audits,
+                split_mode=(len(page.panel_artifacts) >= 2),
+                has_locked_override=has_locked_ov,
+            )
+            cur_hash = compute_plan_hash(page)
+
+            if action == "cpu_retypeset":
+                if not _already_attempted(page, cur_hash, action):
+                    _record_attempt(page, cur_hash, action, "typeset")
+                    self.retypeset_page(idx, target_language=lang)
+                    re_audits = await self.audit_page_panels(idx, cancel_event=cancel_event)
+                    if page.verification_status == "verified":
+                        healed.append(idx)
+                        verified.append(idx)
+                        details[str(idx)] = {"status": "healed_cpu_retypeset", "audits": [a.model_dump() for a in re_audits]}
+                        continue
+                page.verification_status = "needs_review"
+                needs_review.append(idx)
+                details[str(idx)] = {"status": "needs_review", "action": action, "reason": "CPU 重排后仍未通过验收"}
+            elif action == "replan_and_rerender":
+                if not _already_attempted(page, cur_hash, action):
+                    _record_attempt(page, cur_hash, action, "plan")
+                    feedback_lines = [
+                        f"P{a.panel_index} {d.code}: source='{d.source_fact}' planned='{d.planned_fact}' rendered='{d.rendered_fact}' ({d.observation})"
+                        for a in fail_audits
+                        for d in a.defects
+                    ]
+                    self._emit_status(
+                        type="stage",
+                        stage="qa_replan",
+                        index=idx,
+                        message=f"检测到计划幻觉，正在按源图纠偏重规划 {page.filename}...",
+                    )
+                    await self.analyze_pages(
+                        [idx],
+                        cancel_event=cancel_event,
+                        auto_understand=False,
+                        force=True,
+                        extra_guidance=(
+                            "QA DETECTED PLAN_HALLUCINATION (source pixels disagree with prior plan). "
+                            "Re-observe <image1> strictly and correct: " + "; ".join(feedback_lines[:6])
+                        ),
+                        batch_size=1,
+                    )
+                    if not page.gate_blocked and page.status != "blocked" and page.edit_prompt.strip():
+                        replanned_renders.append(idx)
+                        details[str(idx)] = {"status": "queued_replan_rerender", "action": action}
+                        continue
+                page.verification_status = "needs_review"
+                needs_review.append(idx)
+                details[str(idx)] = {"status": "needs_review", "action": action, "reason": "重规划预算耗尽或门禁未过"}
+            elif action == "resolve_memory":
+                char_targets = sorted(
+                    {
+                        a.char_id
+                        for fa in fail_audits
+                        for pm in page.panel_breakdown
+                        if pm.panel_index == fa.panel_index
+                        for a in pm.actors
+                        if a.char_id and a.char_id not in locked_char_ids
+                    }
+                )
+                if char_targets and not _already_attempted(page, cur_hash, action):
+                    _record_attempt(page, cur_hash, action, "memory")
+                    await self.resolve_cast_conflicts(char_ids=char_targets, cancel_event=cancel_event)
+                    for dep_pg in self.manifest.pages:
+                        if any(a.char_id in set(char_targets) for pm in dep_pg.panel_breakdown for a in pm.actors):
+                            _invalidate_page_verification(dep_pg)
+                page.verification_status = "needs_review"
+                needs_review.append(idx)
+                details[str(idx)] = {"status": "needs_review", "action": action, "reason": "已触发角色记忆重核，待确认后重绘"}
+            elif action == "gpu_repair_panel":
+                failed_panels = [a.panel_index for a in fail_audits if a.panel_index > 0]
+                if failed_panels and not _already_attempted(page, cur_hash, action):
+                    _record_attempt(page, cur_hash, action, "render")
+                    panel_repairs.append((idx, failed_panels))
+                    details[str(idx)] = {"status": "queued_panel_repair", "panels": failed_panels}
+                else:
+                    page.verification_status = "needs_review"
+                    needs_review.append(idx)
+                    details[str(idx)] = {"status": "needs_review", "action": action, "reason": "局部修复预算耗尽"}
+            elif action == "gpu_reroll_candidates":
+                if not _already_attempted(page, cur_hash, action):
+                    _record_attempt(page, cur_hash, action, "render")
+                    full_rerolls.append(idx)
+                    details[str(idx)] = {"status": "queued_full_reroll", "action": action}
+                else:
+                    page.verification_status = "needs_review"
+                    needs_review.append(idx)
+                    details[str(idx)] = {"status": "needs_review", "action": action, "reason": "抽卡预算耗尽"}
+            else:
+                page.verification_status = "needs_review"
+                needs_review.append(idx)
+                details[str(idx)] = {
+                    "status": "needs_review",
+                    "action": action,
+                    "reason": "检测到需人工复核缺陷或审片不确定",
+                    "audits": [a.model_dump() for a in audits],
+                }
+        self.manifest.save()
+
+        # Phase B: SINGLE VRAM handoff -> ComfyUI batch healing -> SINGLE /free!
+        reroll_n = max(2, min(3, int(max_reroll_candidates)))
+        healed_panel_pages: list[int] = []
+        healed_full_pages: list[int] = []
+        healed_replan_pages: list[int] = []
+
+        if replanned_renders:
+            self._emit_status(
+                type="stage",
+                stage="qa_rerender_replanned",
+                message=f"正在按纠偏后的计划重绘 {len(replanned_renders)} 页...",
+            )
+            await self.render_pages(replanned_renders, cancel_event=cancel_event, force=True)
+            healed_replan_pages.extend(replanned_renders)
+
+        if panel_repairs or full_rerolls:
+            probe = await self.comfy.probe()
+            if not probe["ok"]:
+                raise RuntimeError(f"ComfyUI unreachable for QA healing: {probe['error']}")
+            comfy_url = probe["url"]
+            models = (
+                auto_select_models(probe["object_info"], self.config)
+                if self.config.workflow_preset != "custom"
+                else None
+            )
+            has_cache = bool(probe.get("has_qwen21_cache"))
+            unloaded = await self.vlm.unload_vram()
+            if not unloaded:
+                raise RuntimeError(
+                    "VLM VRAM unload could not be confirmed; blocking QA Phase B ComfyUI batch."
+                )
+            try:
+                for idx, f_panels in panel_repairs:
+                    if cancel_event and cancel_event.is_set():
+                        raise asyncio.CancelledError("QA repair cancelled.")
+                    page = self.manifest.pages[idx]
+                    self._emit_status(
+                        type="stage",
+                        stage="qa_repair",
+                        index=idx,
+                        message=f"正在定向修复 {page.filename} 的失败格 {f_panels}...",
+                    )
+                    try:
+                        await self.repair_panels(
+                            idx,
+                            f_panels,
+                            cancel_event=cancel_event,
+                            manage_vram=False,
+                            comfy_url_override=comfy_url,
+                            models_override=models,
+                            has_cache_node=has_cache,
+                        )
+                        healed_panel_pages.append(idx)
+                    except Exception as exc:
+                        page.verification_status = "failed"
+                        failed.append(idx)
+                        details[str(idx)] = {"status": "repair_error", "error": str(exc)}
+
+                for idx in full_rerolls:
+                    if cancel_event and cancel_event.is_set():
+                        raise asyncio.CancelledError("QA reroll cancelled.")
+                    page = self.manifest.pages[idx]
+                    self._emit_status(
+                        type="stage",
+                        stage="qa_reroll",
+                        index=idx,
+                        message=f"正在为 {page.filename} 自动追加 {reroll_n} 张候选捞图...",
+                    )
+                    try:
+                        await self.render_page_candidates(
+                            idx,
+                            count=reroll_n,
+                            cancel_event=cancel_event,
+                            manage_vram=False,
+                            comfy_url_override=comfy_url,
+                            models_override=models,
+                            has_cache_node=has_cache,
+                        )
+                        healed_full_pages.append(idx)
+                    except Exception as exc:
+                        page.verification_status = "failed"
+                        failed.append(idx)
+                        details[str(idx)] = {"status": "reroll_error", "error": str(exc)}
+            finally:
+                await self.comfy.free_vram(comfy_url)
+
+        # Phase C: VLM style-aware ranking (filtered strictly to current plan_hash + lang!) & final re-audit.
+        for idx in healed_full_pages:
+            if cancel_event and cancel_event.is_set():
+                raise asyncio.CancelledError("QA ranking cancelled.")
+            page = self.manifest.pages[idx]
+            cur_plan_h = compute_plan_hash(page)
+            recent_cands = [
+                c
+                for c in (page.candidates or [])
+                if (c.final_path or c.clean_path)
+                and (not c.plan_hash or c.plan_hash == cur_plan_h)
+                and (not c.language or c.language == lang)
+            ][-4:]
+            cand_paths = [
+                Path(c.final_path if (c.final_path and Path(c.final_path).exists()) else c.clean_path)
+                for c in recent_cands
+            ]
+            # Preserve prior valid output until winning candidate passes re-audit.
+            prev_sel = page.selected_candidate
+            if len(cand_paths) >= 2:
+                self._emit_status(
+                    type="stage",
+                    stage="qa_rank",
+                    index=idx,
+                    message=f"VLM 正在 2×2 对比优选 {page.filename} 的最佳候选...",
+                )
+                await self._wait_for_external_gpu_lease(cancel_event=cancel_event)
+                rank = await self.vlm.rank_candidates(
+                    source_path=Path(page.source_path),
+                    candidate_paths=cand_paths,
+                    expected_summary=page.scene_summary or page.edit_prompt[:160],
+                    style_id=style_obj.id,
+                    style_directive=style_obj.style_directive,
+                )
+                slot = int(rank.get("best_index", 0))
+                chosen_cand = recent_cands[slot] if 0 <= slot < len(recent_cands) else recent_cands[0]
+                self.select_page_candidate(idx, chosen_cand.index, lock_after=False)
+                details.setdefault(str(idx), {})["ranking"] = rank
+            elif len(recent_cands) == 1:
+                self.select_page_candidate(idx, recent_cands[0].index, lock_after=False)
+
+            re_audits = await self.audit_page_panels(idx, cancel_event=cancel_event)
+            if page.verification_status == "verified":
+                healed.append(idx)
+                verified.append(idx)
+                details.setdefault(str(idx), {})["final_status"] = "healed_verified"
+            else:
+                if prev_sel is not None and any(c.index == prev_sel for c in page.candidates):
+                    self.select_page_candidate(idx, prev_sel, lock_after=False)
+                if page.verification_status == "failed":
+                    failed.append(idx)
+                    details.setdefault(str(idx), {})["final_status"] = "failed"
+                else:
+                    needs_review.append(idx)
+                    details.setdefault(str(idx), {})["final_status"] = "needs_review"
+            details.setdefault(str(idx), {})["re_audits"] = [a.model_dump() for a in re_audits]
+
+        for idx in [*healed_panel_pages, *healed_replan_pages]:
+            if cancel_event and cancel_event.is_set():
+                raise asyncio.CancelledError("QA re-audit cancelled.")
+            page = self.manifest.pages[idx]
+            re_audits = await self.audit_page_panels(idx, cancel_event=cancel_event)
+            if page.verification_status == "verified":
+                healed.append(idx)
+                verified.append(idx)
+                details.setdefault(str(idx), {})["final_status"] = "healed_verified"
+            elif page.verification_status == "failed":
+                failed.append(idx)
+                details.setdefault(str(idx), {})["final_status"] = "failed"
+            else:
+                needs_review.append(idx)
+                details.setdefault(str(idx), {})["final_status"] = "needs_review"
+            details.setdefault(str(idx), {})["re_audits"] = [a.model_dump() for a in re_audits]
+
+        self.manifest.save()
+        return {
+            "verified": sorted(set(verified)),
+            "healed": sorted(set(healed)),
+            "failed": sorted(set(failed)),
+            "needs_review": sorted(set(needs_review)),
+            "skipped_locked": sorted(set(skipped_locked)),
+            "details": details,
+        }
+
+    def build_quality_report(self) -> dict[str, Any]:
+        """Build a live hash-verified quality summary across the current project."""
+        by_status: dict[str, list[int]] = {
+            "verified": [],
+            "failed": [],
+            "needs_review": [],
+            "unverified": [],
+        }
+        defect_counts: dict[str, int] = {}
+        done_pages: list[int] = []
+        locked_pages: list[int] = []
+        blocked_pages: list[int] = []
+        for p in self.manifest.pages:
+            if p.status == "done":
+                done_pages.append(p.index)
+            if p.gate_blocked or p.status == "blocked":
+                blocked_pages.append(p.index)
+            if p.locked:
+                locked_pages.append(p.index)
+            st, _reasons = evaluate_page_verification(p, self.manifest, lang=self.manifest.target_language)
+            by_status.setdefault(st, []).append(p.index)
+            if p.page_audit:
+                for d in p.page_audit.defects:
+                    defect_counts[d.code] = defect_counts.get(d.code, 0) + 1
+            for aud in (p.panel_audits or {}).values():
+                for d in aud.defects:
+                    defect_counts[d.code] = defect_counts.get(d.code, 0) + 1
+
+        gender_conflicts = [
+            {
+                "char_id": ch.char_id,
+                "canonical_name": ch.canonical_name,
+                "chapter_ids": list(ch.chapter_ids),
+                "gender_and_pronouns": ch.gender_and_pronouns,
+                "evidence_quotes": list(ch.evidence_quotes[:4]),
+            }
+            for ch in (self.manifest.book_memory.characters or [])
+            if ch.gender_status == "conflict"
+        ]
+        return {
+            "total_pages": len(self.manifest.pages),
+            "done_count": len(done_pages),
+            "blocked_count": len(blocked_pages),
+            "blocked_pages": blocked_pages,
+            "locked_count": len(locked_pages),
+            "locked_pages": locked_pages,
+            "verification_counts": {k: len(v) for k, v in by_status.items()},
+            "pages_by_verification": by_status,
+            "defect_counts": defect_counts,
+            "gender_conflicts": gender_conflicts,
+            "understanding_complete": bool(self.manifest.book_memory.understanding_complete),
+        }
 
     async def auto_convert(
         self,
@@ -2902,7 +3960,9 @@ class MangaPipeline:
         context_indices: list[int] | None = None,
         force: bool = False,
         extra_guidance: str = "",
-    ) -> None:
+        verify_qa: bool = False,
+        max_reroll_candidates: int = 3,
+    ) -> dict[str, Any] | None:
         if auto_understand:
             await self.ensure_whole_book_understood(cancel_event=cancel_event, force=False)
 
@@ -2922,6 +3982,13 @@ class MangaPipeline:
                 auto_retypeset=False,
             )
         await self.render_pages(page_indices, cancel_event=cancel_event, force=force)
+        if verify_qa:
+            return await self.verify_and_heal_pages(
+                page_indices,
+                max_reroll_candidates=max_reroll_candidates,
+                cancel_event=cancel_event,
+            )
+        return None
 
     def set_page_locked(self, page_index: int, locked: bool) -> PageRecord:
         if not (0 <= page_index < len(self.manifest.pages)):
@@ -2931,45 +3998,35 @@ class MangaPipeline:
         self.manifest.save()
         return page
 
-    def _typeset_base_to_path(self, page_index: int, base_path: Path, out_file: Path, lang: str) -> None:
+    def _typeset_base_to_path(self, page_index: int, base_path: Path, out_file: Path, lang: str) -> TextComposeResult:
         page = self.manifest.pages[page_index]
         src_path = Path(page.source_path)
         panel_bboxes: list[list[int]] = []
         if src_path.exists():
             try:
-                panel_bboxes = [list(dp.bbox) for dp in detect_manga_panels(src_path)]
+                panel_bboxes = [list(dp.bbox) for dp in self._detect_page_layout_with_overlays(src_path, page).as_detected_panels()]
             except Exception:
                 panel_bboxes = []
 
         same_lang, _detected_src = self._is_same_language_for_page(page, lang)
-        use_original_overlay = (
-            same_lang
-            and not page.bubbles_user_edited
-            and src_path.exists()
-            and base_path.resolve() != src_path.resolve()
+        seed_boxes = page.bubble_boxes or [
+            list(b.bbox) for b in page.bubbles if b.render and b.bubble_type != "sfx"
+        ]
+        res = compose_page_text(
+            source_path=src_path if src_path.exists() else None,
+            base_image_path=base_path,
+            output_path=out_file,
+            bubbles=page.bubbles,
+            seed_boxes=seed_boxes or None,
+            target_language=lang,
+            text_mode=self.manifest.text_mode.value,
+            same_language=same_lang,
+            bubbles_user_edited=page.bubbles_user_edited,
+            custom_font_path=self.config.font_path,
+            panel_bboxes=panel_bboxes or None,
         )
-        pasted_count = 0
-        if use_original_overlay:
-            seed_boxes = page.bubble_boxes or [
-                list(b.bbox) for b in page.bubbles if b.render and b.bubble_type != "sfx"
-            ]
-            _out, pasted_count = composite_original_bubbles_from_source(
-                source_path=src_path,
-                base_image_path=base_path,
-                output_path=out_file,
-                seed_boxes=seed_boxes or None,
-            )
-
-        if not use_original_overlay or (pasted_count == 0 and page.bubbles):
-            render_typeset_page(
-                base_image_path=base_path,
-                bubbles=page.bubbles,
-                target_language=lang,
-                output_path=out_file,
-                custom_font_path=self.config.font_path,
-                source_image_path=src_path if src_path.exists() else None,
-                panel_bboxes=panel_bboxes or None,
-            )
+        page.last_text_compose = res
+        return res
 
     def select_page_candidate(
         self,
@@ -3010,8 +4067,19 @@ class MangaPipeline:
         elif page.clean_output_path:
             page.output_path = page.clean_output_path
 
+        # Keep panel artifact lineage strictly matched to the selected candidate!
+        if cand.panel_artifacts:
+            page.panel_artifacts = {
+                int(k): v.model_copy(deep=True)
+                for k, v in cand.panel_artifacts.items()
+            }
+        else:
+            page.panel_artifacts = {}
+        page.panel_audits = {}
+
         page.seed = cand.seed
         page.selected_candidate = candidate_index
+        _invalidate_page_verification(page)
         page.status = "done"
         page.error = ""
         if lock_after:
@@ -3024,8 +4092,13 @@ class MangaPipeline:
         page_index: int,
         count: int = 4,
         cancel_event: asyncio.Event | None = None,
+        *,
+        manage_vram: bool = True,
+        comfy_url_override: str = "",
+        models_override: Any = None,
+        has_cache_node: bool = False,
     ) -> list[PageCandidate]:
-        """Generate N seed-distinct candidates for one page without clobbering existing output."""
+        """Generate N seed-distinct candidates using unified RenderSpec and Pre-Render Gate."""
         if not (0 <= page_index < len(self.manifest.pages)):
             raise IndexError(f"Page index out of range: {page_index}")
         page = self.manifest.pages[page_index]
@@ -3034,23 +4107,9 @@ class MangaPipeline:
         if not page.edit_prompt.strip():
             raise ValueError("当前页面尚未规划提示词，请先规划后再抽候选。")
 
-        n = max(1, min(8, int(count)))
+        src_path = Path(page.source_path)
         text_mode = self.manifest.text_mode
         lang = self.manifest.target_language
-        safe_lang = re.sub(r"[^\w\-]+", "_", lang) or "zh-CN"
-        stem = Path(page.filename).stem
-        src_path = Path(page.source_path)
-
-        probe = await self.comfy.probe()
-        if not probe["ok"]:
-            raise RuntimeError(f"ComfyUI unreachable: {probe['error']}")
-        comfy_url = probe["url"]
-        use_custom = self.config.workflow_preset == "custom"
-        models = None if use_custom else auto_select_models(probe["object_info"], self.config)
-
-        await self.vlm.unload_vram()
-        cand_dir = Path(self.manifest.output_dir) / "pages_candidates" / f"{page_index:04d}_{stem}"
-        cand_dir.mkdir(parents=True, exist_ok=True)
         backend_caps = infer_backend_capabilities(self.config)
         detected_panels: list[DetectedPanel] = []
         if (
@@ -3058,83 +4117,94 @@ class MangaPipeline:
             and page.page_role not in NON_STORY_ROLES
             and text_mode != TextMode.PRESERVE_ORIGINAL_BUBBLES
         ):
-            detected_panels = detect_manga_panels(src_path)
+            detected_panels = self._detect_page_layout_with_overlays(src_path, page).as_detected_panels()
 
-        # Advance seed base when re-rolling so every 4-card roll explores fresh seeds.
-        if page.candidates:
-            base_seed = max(c.seed for c in page.candidates) + 17
+        # Gate check BEFORE any ComfyUI call (candidate generation cannot bypass Gate!).
+        gate = validate_director_plan(self.manifest.book_memory, page, detected_panels, backend=backend_caps)
+        if not gate.passed:
+            raise ValueError(f"Pre-render gate blocked candidate generation: {gate.summary_text()}")
+
+        n = max(1, min(8, int(count)))
+        safe_lang = re.sub(r"[^\w\-]+", "_", lang) or "zh-CN"
+        stem = Path(page.filename).stem
+
+        if comfy_url_override:
+            comfy_url = comfy_url_override
+            models = models_override
+            use_cache_flag = has_cache_node
+        else:
+            probe = await self.comfy.probe()
+            if not probe["ok"]:
+                raise RuntimeError(f"ComfyUI unreachable: {probe['error']}")
+            comfy_url = probe["url"]
+            models = (
+                None
+                if self.config.workflow_preset == "custom"
+                else auto_select_models(probe["object_info"], self.config)
+            )
+            use_cache_flag = bool(probe.get("has_qwen21_cache"))
+
+        if manage_vram:
+            unloaded = await self.vlm.unload_vram()
+            if not unloaded:
+                raise RuntimeError(
+                    "VLM VRAM unload could not be confirmed; blocking candidate generation."
+                )
+
+        cand_dir = Path(self.manifest.output_dir) / "pages_candidates" / f"{page_index:04d}_{stem}"
+        cand_dir.mkdir(parents=True, exist_ok=True)
+        src_sha = page.sha256 or sha256_file(src_path)
+        layout_hash = compute_layout_hash(detected_panels)
+        plan_hash = compute_plan_hash(page)
+
+        existing_candidates = [
+            c
+            for c in (page.candidates or [])
+            if (c.clean_path and Path(c.clean_path).exists())
+            or (c.final_path and Path(c.final_path).exists())
+        ]
+        had_existing_output = bool(page.active_output_for(lang, text_mode))
+
+        if existing_candidates:
+            base_seed = max(c.seed for c in existing_candidates) + 17
+        elif had_existing_output and page.seed is not None:
+            base_seed = int(page.seed) + 17
         elif page.seed is not None:
             base_seed = int(page.seed)
         else:
             base_seed = int(self.config.base_seed) + page_index * 100
 
-        def _build_wf_cand(
-            prompt_text: str,
-            neg_text: str,
-            up_page: str,
-            item_seed: int,
-            prefix: str,
-            res_val: int,
-        ) -> dict[str, Any]:
-            if use_custom:
-                if not self.config.custom_workflow_path:
-                    raise ValueError("workflow_preset='custom' requires custom_workflow_path.")
-                return build_custom_workflow(
-                    self.config.custom_workflow_path,
-                    {
-                        "{{PROMPT}}": prompt_text,
-                        "{{NEGATIVE_PROMPT}}": neg_text,
-                        "{{IMAGE_1}}": up_page,
-                        "{{IMAGE_2}}": "",
-                        "{{SEED}}": item_seed,
-                        "{{STEPS}}": self.config.steps,
-                        "{{CFG}}": self.config.cfg,
-                        "{{RESOLUTION}}": res_val,
-                    },
+        if had_existing_output and not existing_candidates:
+            base_clean_path = ""
+            if page.clean_output_path and Path(page.clean_output_path).exists():
+                dst_c0 = cand_dir / "cand_0_clean.png"
+                shutil.copyfile(page.clean_output_path, dst_c0)
+                base_clean_path = str(dst_c0)
+            base_final_path = ""
+            active_out = page.active_output_for(lang, text_mode)
+            if active_out and Path(active_out).exists():
+                dst_f0 = cand_dir / f"cand_0_final_{safe_lang}.png"
+                shutil.copyfile(active_out, dst_f0)
+                base_final_path = str(dst_f0)
+            existing_candidates.append(
+                PageCandidate(
+                    index=0,
+                    seed=int(page.seed) if page.seed is not None else 0,
+                    clean_path=base_clean_path,
+                    final_path=base_final_path,
+                    panel_artifacts={k: v.model_copy(deep=True) for k, v in (page.panel_artifacts or {}).items()},
+                    plan_hash=plan_hash,
+                    language=lang,
+                    text_mode=text_mode.value,
+                    elapsed_s=float(page.elapsed_comfy_s or 0.0),
+                    label="原结果",
                 )
-            if self.config.workflow_preset == "flux3_klein":
-                assert models is not None
-                klein_steps = 16 if self.config.steps == 20 else self.config.steps
-                klein_cfg = 1.0 if self.config.cfg in (2.0, 2.8, 4.0) else self.config.cfg
-                return build_flux3_klein_workflow(
-                    models=models,
-                    prompt=prompt_text,
-                    negative_prompt=neg_text,
-                    page_image_name=up_page,
-                    ref_image_name=None,
-                    seed=item_seed,
-                    steps=klein_steps,
-                    cfg=klein_cfg,
-                    sampler_name=self.config.sampler_name,
-                    scheduler=self.config.scheduler,
-                    resolution=res_val,
-                    lora_strength=self.config.lora_strength,
-                    filename_prefix=prefix,
-                )
-            assert models is not None
-            return build_noctq_workflow(
-                models=models,
-                prompt=prompt_text,
-                negative_prompt=neg_text,
-                page_image_name=up_page,
-                ref_image_name=None,
-                seed=item_seed,
-                steps=self.config.steps,
-                cfg=self.config.cfg,
-                sampler_name=self.config.sampler_name,
-                scheduler=self.config.scheduler,
-                resolution=res_val,
-                lora_strength=self.config.lora_strength,
-                cache_device=self.config.cache_device,
-                cache_dtype=self.config.cache_dtype,
-                use_cache_node=bool(probe["has_qwen21_cache"]),
-                filename_prefix=prefix,
             )
+            page.selected_candidate = 0
 
-        had_existing_output = bool(page.active_output_for(lang, text_mode))
+        next_idx = max((c.index for c in existing_candidates), default=-1) + 1
         new_candidates: list[PageCandidate] = []
-        page.candidates = []
-        page.selected_candidate = None
+        page.candidates = list(existing_candidates)
         self.manifest.save()
 
         def _on_prog(pinfo: dict[str, Any]) -> None:
@@ -3176,8 +4246,10 @@ class MangaPipeline:
                     message=f"正在为 {page.filename} 抽候选 {k + 1}/{n}（seed={cand_seed}）...",
                 )
 
-                clean_file = cand_dir / f"cand_{k}_clean.png"
-                final_file = cand_dir / f"cand_{k}_final_{safe_lang}.png"
+                cand_idx = next_idx + k
+                clean_file = cand_dir / f"cand_{cand_idx}_clean.png"
+                final_file = cand_dir / f"cand_{cand_idx}_final_{safe_lang}.png"
+                cand_panel_artifacts: dict[int, PanelArtifact] = {}
 
                 if len(detected_panels) >= 2:
                     rendered_pairs: list[tuple[DetectedPanel, bytes]] = []
@@ -3197,19 +4269,39 @@ class MangaPipeline:
                             erase_sfx=(text_mode != TextMode.PRESERVE_ORIGINAL_BUBBLES),
                             style_id=self.manifest.style_preset,
                         )
+                        spec = compile_render_spec(
+                            source_hash=src_sha,
+                            region_id=f"p{dp.panel_index:02d}",
+                            layout_hash=layout_hash,
+                            plan_hash=plan_hash,
+                            prompt=bound,
+                            negative_prompt=p_neg,
+                            config=self.config,
+                            models=models,
+                            resolution=int(self.config.resolution),
+                            seed=cand_seed + p_i,
+                            use_cache_node=use_cache_flag,
+                            filename_prefix=f"manga_remake/cand_{self.manifest.project_id}_{page_index:04d}_{cand_idx}_p{dp.panel_index}",
+                        )
                         await self._wait_for_external_gpu_lease(cancel_event)
                         p_bytes, _meta = await self.comfy.execute_workflow(
                             comfy_url,
-                            _build_wf_cand(
-                                bound,
-                                p_neg,
-                                panel_uploads[dp.panel_index],
-                                cand_seed + p_i,
-                                f"manga_remake/cand_{self.manifest.project_id}_{page_index:04d}_{k}_p{dp.panel_index}",
-                                int(self.config.resolution),
-                            ),
+                            build_workflow_from_spec(spec, page_image_name=panel_uploads[dp.panel_index]),
                             on_progress=_on_prog,
                             cancel_event=cancel_event,
+                            on_prompt_submitted=self._on_prompt_submitted,
+                        )
+                        cp_file = cand_dir / f"cand_{cand_idx}_p{dp.panel_index:02d}.png"
+                        cp_tmp = cp_file.with_suffix(".png.tmp")
+                        cp_tmp.write_bytes(p_bytes)
+                        os.replace(cp_tmp, cp_file)
+                        cand_panel_artifacts[dp.panel_index] = PanelArtifact(
+                            panel_index=dp.panel_index,
+                            image_path=str(cp_file),
+                            image_sha256=sha256_bytes(p_bytes),
+                            input_hash=spec.input_hash,
+                            seed=cand_seed + p_i,
+                            audit_status="pending",
                         )
                         rendered_pairs.append((dp, p_bytes))
                     composite_panels_to_page(src_path, rendered_pairs, clean_file)
@@ -3221,6 +4313,7 @@ class MangaPipeline:
                     )
                     full_prompt = compile_panel_prompt(
                         page.edit_prompt,
+                        panels=page.panel_breakdown,
                         memory=self.manifest.book_memory,
                         has_scene_anchor=False,
                         backend=backend_caps,
@@ -3228,19 +4321,27 @@ class MangaPipeline:
                         style_id=self.manifest.style_preset,
                     )
                     clean_neg = sanitize_negative_prompt(page.negative_prompt, page.panel_breakdown)
+                    spec = compile_render_spec(
+                        source_hash=src_sha,
+                        region_id="full_page",
+                        layout_hash=layout_hash,
+                        plan_hash=plan_hash,
+                        prompt=full_prompt,
+                        negative_prompt=clean_neg,
+                        config=self.config,
+                        models=models,
+                        resolution=int(full_res),
+                        seed=cand_seed,
+                        use_cache_node=use_cache_flag,
+                        filename_prefix=f"manga_remake/cand_{self.manifest.project_id}_{page_index:04d}_{cand_idx}",
+                    )
                     await self._wait_for_external_gpu_lease(cancel_event)
                     img_bytes, _meta = await self.comfy.execute_workflow(
                         comfy_url,
-                        _build_wf_cand(
-                            full_prompt,
-                            clean_neg,
-                            full_page_uploaded or "",
-                            cand_seed,
-                            f"manga_remake/cand_{self.manifest.project_id}_{page_index:04d}_{k}",
-                            int(full_res),
-                        ),
+                        build_workflow_from_spec(spec, page_image_name=full_page_uploaded or ""),
                         on_progress=_on_prog,
                         cancel_event=cancel_event,
+                        on_prompt_submitted=self._on_prompt_submitted,
                     )
                     tmp_c = clean_file.with_suffix(".png.tmp")
                     tmp_c.write_bytes(img_bytes)
@@ -3252,16 +4353,20 @@ class MangaPipeline:
                     self._typeset_base_to_path(page_index, clean_file, final_file, lang)
 
                 cand = PageCandidate(
-                    index=k,
+                    index=cand_idx,
                     seed=cand_seed,
                     clean_path=str(clean_file),
                     final_path=str(final_file),
+                    panel_artifacts=cand_panel_artifacts,
+                    plan_hash=plan_hash,
+                    language=lang,
+                    text_mode=text_mode.value,
                     elapsed_s=round(time.monotonic() - t0, 2),
                 )
                 new_candidates.append(cand)
-                page.candidates = list(new_candidates)
-                if k == 0 and not had_existing_output:
-                    self.select_page_candidate(page_index, 0, lock_after=False)
+                page.candidates = [*existing_candidates, *new_candidates]
+                if k == 0 and not had_existing_output and page.selected_candidate is None:
+                    self.select_page_candidate(page_index, cand_idx, lock_after=False)
                 else:
                     self.manifest.save()
 
@@ -3277,4 +4382,5 @@ class MangaPipeline:
                 )
             return new_candidates
         finally:
-            await self.comfy.free_vram(comfy_url)
+            if manage_vram:
+                await self.comfy.free_vram(comfy_url)

@@ -95,10 +95,14 @@ async def _cmd_understand(args: argparse.Namespace) -> int:
     if args.output:
         cfg.output_root = args.output
     manifest = open_or_create_project(args.input_dir, cfg.output_root)
-    indices = parse_page_range(args.pages, len(manifest.pages))
-    if not indices:
-        print("No pages matched the requested range.", file=sys.stderr)
-        return 1
+    raw_pages = str(args.pages or "all").strip()
+    if raw_pages.lower() == "all":
+        indices = None
+    else:
+        indices = parse_page_range(raw_pages, len(manifest.pages))
+        if not indices:
+            print("No pages matched the requested range.", file=sys.stderr)
+            return 1
     pipe = MangaPipeline(cfg, manifest, emit=_make_logger())
     memory = await pipe.understand_book(indices, force=args.force)
     print(
@@ -130,50 +134,6 @@ async def _cmd_translate(args: argparse.Namespace) -> int:
     print(f"[done] Manifest: {manifest.manifest_path}")
     errors = [p for p in manifest.pages if p.index in indices and p.status == "error"]
     return 1 if errors else 0
-
-
-async def _cmd_agent(args: argparse.Namespace) -> int:
-    cfg = load_config()
-    if args.output:
-        cfg.output_root = args.output
-    if args.preset:
-        cfg.workflow_preset = args.preset
-    if args.resolution:
-        cfg.resolution = args.resolution
-    if args.steps:
-        cfg.steps = args.steps
-    if args.cfg is not None:
-        cfg.cfg = args.cfg
-
-    manifest = open_or_create_project(args.input_dir, cfg.output_root)
-    if args.style:
-        manifest.style_preset = args.style
-    if args.custom_style:
-        manifest.custom_style = args.custom_style
-    if args.lang:
-        manifest.target_language = args.lang
-    if args.text_mode:
-        manifest.text_mode = TextMode(args.text_mode)
-    manifest.use_scene_anchor_ref = not args.no_scene_anchor
-    manifest.save()
-
-    target_pages = (
-        parse_page_range(args.pages, len(manifest.pages)) if args.pages else None
-    )
-    goal = args.goal.strip() if args.goal else (
-        f"Remake pages {args.pages or '1-3'} using BookMemory, produce clean base + {manifest.target_language} "
-        "typeset output, visually inspect the final renders, and call finish_task."
-    )
-    if args.context_pages:
-        goal = f"{goal}\nIf BookMemory does not cover pages {args.context_pages}, call scan_book_pages('{args.context_pages}') first."
-
-    pipe = MangaPipeline(cfg, manifest, emit=_make_logger())
-    harness = MangaRemakeHarness(pipe, max_turns=args.max_turns)
-    summary = await harness.run(goal=goal, target_pages=target_pages)
-    print(f"[agent] status={summary.status} turns={summary.turns} calls={summary.tool_calls_count} elapsed={summary.elapsed_s}s")
-    print(f"[agent] trace={summary.trace_path}")
-    print(f"[agent] summary={summary.final_summary}")
-    return 0 if summary.status == "done" else 1
 
 
 def _cmd_retypeset(args: argparse.Namespace) -> int:
@@ -360,6 +320,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_ag.add_argument("--cfg", type=float, default=None)
     p_ag.add_argument("--no-scene-anchor", action="store_true")
 
+    p_mcp = sub.add_parser("mcp", help="Run zero-dependency stdio MCP control plane talking to the Studio HTTP API")
+    p_mcp.add_argument("--api-url", default="http://127.0.0.1:7868", help="Base URL of running Manga Remake Studio server")
+
     return parser
 
 
@@ -378,6 +341,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return asyncio.run(_cmd_run(args))
     if args.command == "agent":
         return asyncio.run(_cmd_agent(args))
+    if args.command == "mcp":
+        from .mcp_server import run_mcp_stdio
+
+        run_mcp_stdio(api_url=args.api_url)
+        return 0
     if args.command == "serve":
         app = create_app()
         url = f"http://{args.host}:{args.port}"

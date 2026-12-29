@@ -50,10 +50,25 @@ DefectCode = Literal[
     "WRONG_ENVIRONMENT",
     "WARDROBE_DRIFT",
     "POSE_OR_PROP_LOSS",
+    "STYLE_DRIFT_CARTOON",
+    "ANATOMY_DEFECT",
+    "EXPOSURE_DARK",
+    "PLAN_HALLUCINATION",
     "TEXT_OVERFLOW",
+    "TEXT_MISSING",
     "TRANSLATION_ERROR",
+    "COMPOSITE_ERROR",
     "LAYOUT_ERROR",
     "UNCERTAIN",
+]
+DefectOrigin = Literal[
+    "layout",
+    "memory",
+    "plan",
+    "render",
+    "composite",
+    "typeset",
+    "uncertain",
 ]
 
 ALLOWED_CHARACTER_OVERRIDE_FIELDS: frozenset[str] = frozenset(
@@ -150,11 +165,15 @@ class PanelArtifact(BaseModel):
 
 
 class PanelDefect(BaseModel):
-    """Structured defect emitted by post-render visual audit."""
+    """Structured defect emitted by post-render visual audit with root-cause origin."""
 
     code: DefectCode = "UNCERTAIN"
+    origin: DefectOrigin = "uncertain"
     severity: Literal["minor", "major", "critical"] = "major"
     observation: str = ""
+    source_fact: str = ""
+    planned_fact: str = ""
+    rendered_fact: str = ""
     evidence_ids: list[str] = Field(default_factory=list)
 
 
@@ -348,9 +367,8 @@ class ContextSlice(BaseModel):
                     pal_pairs = "; ".join(f"{k}={v}" for k, v in ch.canonical_palette.items() if v)
                     if pal_pairs:
                         lines.append(
-                            "  Official Color Palette (from book color pages — apply ONLY to garments "
-                            "actually drawn on this page; NEVER default to monochrome 'grey' when an "
-                            f"official color is known, and NEVER import outfits/bib numbers from another story): {pal_pairs}"
+                            "  Color-page palette evidence (apply ONLY to items visibly present "
+                            f"on this page; never import unshown outfits from other chapters): {pal_pairs}"
                         )
                 for sid, outfit in ch.wardrobe_by_scene.items():
                     lines.append(f"  Wardrobe in [{sid}]: {outfit}")
@@ -372,7 +390,7 @@ class ContextSlice(BaseModel):
                 lines.extend(g_lines)
 
         if self.rolling_prev:
-            lines.append("Recent Previous Pages (rolling memory):")
+            lines.append("Recent Previous Pages (rolling context):")
             for prev in self.rolling_prev:
                 pno = int(prev["page_index"]) + 1
                 sid = prev.get("scene_id") or ""
@@ -380,23 +398,74 @@ class ContextSlice(BaseModel):
                 lines.append(f"- Page {pno}{f' [{sid}]' if sid else ''}: {summary}")
                 cdec = prev.get("color_decisions") or {}
                 if cdec:
-                    locked = "; ".join(f"{k}={v}" for k, v in list(cdec.items())[:8])
-                    lines.append(f"  Locked colors: {locked}")
+                    label = "Verified colors" if prev.get("is_verified_or_locked") else "Provisional palette hint"
+                    vals = "; ".join(f"{k}={v}" for k, v in list(cdec.items())[:8])
+                    lines.append(f"  {label}: {vals}")
                 dlg = prev.get("dialogue") or []
                 if dlg:
                     lines.append(f"  Dialogue: {' / '.join(str(x) for x in dlg[:6])}")
+                lp = prev.get("last_panel")
+                if isinstance(lp, dict) and lp:
+                    env = lp.get("indoor_or_outdoor") or ""
+                    loc = lp.get("location") or ""
+                    lit = lp.get("lighting") or ""
+                    tag = " | ".join(x for x in (env, loc, lit) if x)
+                    cast_items = lp.get("characters_and_outfits") or []
+                    cast_str = "; ".join(str(x) for x in cast_items[:4])
+                    act_str = str(lp.get("action") or "").strip()
+                    parts = []
+                    if tag:
+                        parts.append(f"[{tag}]")
+                    if cast_str:
+                        parts.append(f"Cast/Outfits: {cast_str}")
+                    if act_str:
+                        parts.append(f"Action: {act_str[:120]}")
+                    if parts:
+                        lines.append(f"  End-of-page panel state: {' '.join(parts)}")
+            last_prev = self.rolling_prev[-1]
+            lp_last = last_prev.get("last_panel")
+            if isinstance(lp_last, dict) and lp_last:
+                prev_pno = int(last_prev["page_index"]) + 1
+                cur_pno = self.page_index + 1
+                env = lp_last.get("indoor_or_outdoor") or "unknown"
+                loc = lp_last.get("location") or ""
+                lit = lp_last.get("lighting") or ""
+                cast_items = lp_last.get("characters_and_outfits") or []
+                cast_str = "; ".join(str(x) for x in cast_items[:5])
+                act_str = str(lp_last.get("action") or "").strip()
+                lines.append(
+                    f"Prior Ending Panel Reference (Page {prev_pno} -> Page {cur_pno} Region 1): "
+                    f"location={loc or 'unspecified'} ({env}), lighting={lit or 'unspecified'}, "
+                    f"cast/outfits=[{cast_str or 'unspecified'}], action={act_str[:140] or 'unspecified'}. "
+                    "Source pixels always take priority over prior context: inherit only details not contradicted by visible artwork."
+                )
 
         if self.lookahead_next:
             nxt = self.lookahead_next
             pno = int(nxt["page_index"]) + 1
+            cur_pno = self.page_index + 1
             trans = " [SCENE TRANSITION]" if nxt.get("is_scene_transition") else ""
-            lines.append(f"Next Page Lookahead (Page {pno}{trans}):")
+            lines.append(f"Next Page Continuity (Page {cur_pno} -> Page {pno}{trans}):")
             if nxt.get("beat_summary"):
                 lines.append(f"  Summary: {nxt['beat_summary']}")
-            if nxt.get("visible_environment"):
-                lines.append(f"  Environment: {nxt['visible_environment']}")
-            if nxt.get("visible_outfits"):
-                lines.append(f"  Outfits: {'; '.join(nxt['visible_outfits'][:4])}")
+            fp = nxt.get("first_panel")
+            if isinstance(fp, dict) and fp:
+                env = fp.get("indoor_or_outdoor") or ""
+                loc = fp.get("location") or ""
+                lit = fp.get("lighting") or ""
+                tag = " | ".join(x for x in (env, loc, lit) if x)
+                cast_items = fp.get("characters_and_outfits") or []
+                cast_str = "; ".join(str(x) for x in cast_items[:4])
+                act_str = str(fp.get("action") or "").strip()
+                lines.append(
+                    f"  First panel hint: [{tag}] Cast/Outfits: {cast_str or 'unspecified'}"
+                    + (f" | Action: {act_str[:120]}" if act_str else "")
+                )
+            else:
+                if nxt.get("visible_environment"):
+                    lines.append(f"  Environment: {nxt['visible_environment']}")
+                if nxt.get("visible_outfits"):
+                    lines.append(f"  Outfits: {'; '.join(nxt['visible_outfits'][:4])}")
 
         if self.manual_notes.strip():
             lines.append(f"User Override Notes:\n{self.manual_notes.strip()}")
@@ -611,14 +680,43 @@ class BookMemory(BaseModel):
                     (list(getattr(p_rec, "dialogue_read", []) or []) if p_rec else [])
                     or (list(p_note.dialogue_snippets) if p_note else [])
                 )
+                is_ver_or_lock = bool(
+                    p_rec
+                    and (
+                        getattr(p_rec, "locked", False)
+                        or getattr(p_rec, "verification_status", "") == "verified"
+                    )
+                )
                 color_decisions = (
-                    dict(getattr(p_rec, "color_decisions", {}) or {}) if p_rec else {}
+                    dict(getattr(p_rec, "color_decisions", {}) or {})
+                    if (p_rec and is_ver_or_lock)
+                    else {}
                 )
                 scene_id = (
                     (getattr(p_rec, "scene_id", "") if p_rec else "")
                     or (p_note.scene_hint if p_note else "")
                 )
-                if summary or dialogue or color_decisions:
+                last_panel: dict[str, Any] | None = None
+                p_panels = list(getattr(p_rec, "panel_breakdown", []) or []) if p_rec else []
+                if p_panels:
+                    lp = p_panels[-1]
+                    last_panel = {
+                        "panel_index": getattr(lp, "panel_index", 0),
+                        "scene_id": getattr(lp, "scene_id", "") or scene_id,
+                        "location": getattr(lp, "location", ""),
+                        "indoor_or_outdoor": getattr(lp, "indoor_or_outdoor", "unknown"),
+                        "lighting": getattr(lp, "lighting", ""),
+                        "characters_and_outfits": list(getattr(lp, "characters_and_outfits", []) or []),
+                        "subject_gender": getattr(lp, "subject_gender", "unknown"),
+                        "action": getattr(lp, "action", ""),
+                    }
+                elif p_note and (p_note.visible_environment or p_note.visible_outfits or p_note.beat_summary):
+                    last_panel = {
+                        "location": p_note.visible_environment,
+                        "characters_and_outfits": list(p_note.visible_outfits),
+                        "action": p_note.beat_summary,
+                    }
+                if summary or dialogue or color_decisions or last_panel:
                     collected.append(
                         {
                             "page_index": p_idx,
@@ -626,6 +724,8 @@ class BookMemory(BaseModel):
                             "summary": summary,
                             "dialogue": dialogue,
                             "color_decisions": color_decisions,
+                            "is_verified_or_locked": is_ver_or_lock,
+                            "last_panel": last_panel,
                         }
                     )
             rolling_prev = list(reversed(collected))
@@ -637,16 +737,35 @@ class BookMemory(BaseModel):
             n_ch = self.chapter_for_page(next_idx)
             same_ch = (not chapter) or (not n_ch) or (n_ch.chapter_id == chapter.chapter_id)
             n_note = self.note_for_page(next_idx)
-            if same_ch and n_note and n_note.page_role not in NON_STORY_ROLES:
-                lookahead_next = {
-                    "page_index": next_idx,
-                    "page_role": n_note.page_role,
-                    "is_scene_transition": n_note.is_scene_transition,
-                    "visible_environment": n_note.visible_environment,
-                    "visible_outfits": list(n_note.visible_outfits),
-                    "beat_summary": n_note.beat_summary,
-                    "dialogue_snippets": list(n_note.dialogue_snippets),
-                }
+            n_rec = pages[next_idx] if 0 <= next_idx < len(pages) else None
+            n_role = (
+                n_note.page_role
+                if n_note
+                else (getattr(n_rec, "page_role", "") or "")
+            )
+            if same_ch and n_role not in NON_STORY_ROLES and (n_note or n_rec):
+                n_panels = list(getattr(n_rec, "panel_breakdown", []) or []) if n_rec else []
+                first_panel: dict[str, Any] | None = None
+                if n_panels:
+                    fp = n_panels[0]
+                    first_panel = {
+                        "location": getattr(fp, "location", ""),
+                        "indoor_or_outdoor": getattr(fp, "indoor_or_outdoor", "unknown"),
+                        "lighting": getattr(fp, "lighting", ""),
+                        "characters_and_outfits": list(getattr(fp, "characters_and_outfits", []) or []),
+                        "action": getattr(fp, "action", ""),
+                    }
+                if n_note or first_panel:
+                    lookahead_next = {
+                        "page_index": next_idx,
+                        "page_role": n_role or "story",
+                        "is_scene_transition": n_note.is_scene_transition if n_note else False,
+                        "visible_environment": n_note.visible_environment if n_note else "",
+                        "visible_outfits": list(n_note.visible_outfits) if n_note else [],
+                        "beat_summary": n_note.beat_summary if n_note else (getattr(n_rec, "scene_summary", "") or ""),
+                        "dialogue_snippets": list(n_note.dialogue_snippets) if n_note else [],
+                        "first_panel": first_panel,
+                    }
 
         return ContextSlice(
             page_index=page_index,
@@ -696,11 +815,10 @@ def sanitize_negative_prompt(
         panel_blob,
     )
 
-    # Keep SFX-artifact bans unless a panel legitimately depicts that object/marking.
+    # Keep artifact bans neutral unless the panel visibly depicts that object/marking.
     conditional_guards = {
         "tattoo": ("tattoo", "inked skin"),
-        "scissors": ("scissor", "shear"),
-        "logo": ("logo", "brand print", "jersey number", "bib"),
+        "logo": ("logo", "brand print", "emblem", "number"),
         "emblem": ("emblem", "crest", "badge", "patch"),
     }
     dark_scene_blob = " ".join(
@@ -809,6 +927,35 @@ def _dedup_list(items: list[str]) -> list[str]:
     return out
 
 
+_EXTRA_CHAR_RE = re.compile(
+    r"\b(?:unnamed|unidentified|bystander|off[-_\s]?panel|pin[-_\s]?up|crowd|extra|mob|commuter|passerby|colophon)\b|路人|旁观|旁觀|画外|畫外|封底",
+    re.IGNORECASE,
+)
+
+
+def is_minor_extra_character(ch: CharacterProfile) -> bool:
+    """Return True for background extras, unnamed mobs, off-panel hands, or pin-up placeholders."""
+    blob = f"{ch.char_id} {ch.canonical_name} {' '.join(ch.aliases)}"
+    return bool(_EXTRA_CHAR_RE.search(blob))
+
+
+def _title_shares_main_arc(title_a: str, title_b: str) -> bool:
+    ka = _norm_key(title_a)
+    kb = _norm_key(title_b)
+    if not ka or not kb:
+        return False
+    if ka == kb:
+        return True
+    shorter, longer = (ka, kb) if len(ka) <= len(kb) else (kb, ka)
+    if len(shorter) >= 6 and shorter in longer:
+        return True
+    # Shared exact title segments separated by punctuation (ignoring short generic tokens).
+    sep_re = re.compile(r"[\s\-_/\\:：·•—()（）\[\]【】]+")
+    segs_a = {_norm_key(s) for s in sep_re.split(title_a or "") if len(_norm_key(s)) >= 4}
+    segs_b = {_norm_key(s) for s in sep_re.split(title_b or "") if len(_norm_key(s)) >= 4}
+    return bool(segs_a & segs_b)
+
+
 def merge_reduce_windows(
     windows: list[ReduceWindow],
     page_notes: list[PageScanNote],
@@ -826,23 +973,45 @@ def merge_reduce_windows(
                 return True
         return False
 
-    # 1. Merge adjacent chapters ONLY when normalized titles match and no cover/title break lies between.
+    # Precompute named (non-extra) character keys per (window_id, chapter_id).
+    win_ch_named_chars: dict[tuple[str, str], set[str]] = {}
+    for w in sorted_wins:
+        for ch in w.characters:
+            if is_minor_extra_character(ch):
+                continue
+            keys = {
+                _norm_key(x)
+                for x in (ch.char_id, ch.canonical_name, *ch.aliases)
+                if len(_norm_key(x)) >= 2
+            }
+            if not keys:
+                continue
+            for cid in ch.chapter_ids:
+                win_ch_named_chars.setdefault((w.window_id, cid), set()).update(keys)
+
+    # 1. Merge adjacent chapters when NO cover/title break lies between and either
+    #    titles share the main story arc OR they share named characters.
     merged_chapters: list[ChapterRecord] = []
+    merged_ch_named_chars: dict[str, set[str]] = {}
     ch_remap: dict[tuple[str, str], str] = {}
     for w in sorted_wins:
         for c in sorted(w.chapters, key=lambda x: (x.start_page, x.end_page)):
-            title_k = _norm_key(c.title)
+            c_named = win_ch_named_chars.get((w.window_id, c.chapter_id), set())
             matched: ChapterRecord | None = None
             if merged_chapters:
                 prev = merged_chapters[-1]
-                prev_k = _norm_key(prev.title)
                 close_enough = c.start_page <= prev.end_page + 2
                 no_break = not _has_chapter_break(prev.end_page, c.start_page)
-                if title_k and title_k == prev_k and close_enough and no_break:
+                prev_named = merged_ch_named_chars.get(prev.chapter_id, set())
+                if close_enough and no_break and (
+                    _title_shares_main_arc(prev.title, c.title)
+                    or bool(prev_named and c_named and (prev_named & c_named))
+                ):
                     matched = prev
             if matched is not None:
                 matched.end_page = max(matched.end_page, c.end_page)
                 matched.start_page = min(matched.start_page, c.start_page)
+                merged_ch_named_chars.setdefault(matched.chapter_id, set()).update(c_named)
                 if not matched.genre_and_tone and c.genre_and_tone:
                     matched.genre_and_tone = c.genre_and_tone
                 if c.summary and c.summary not in matched.summary:
@@ -855,6 +1024,7 @@ def merge_reduce_windows(
                 merged_chapters.append(
                     c.model_copy(update={"chapter_id": new_id})
                 )
+                merged_ch_named_chars[new_id] = set(c_named)
                 ch_remap[(w.window_id, c.chapter_id)] = new_id
 
     def _map_ch(win_id: str, old_cid: str) -> str:
@@ -953,14 +1123,16 @@ def merge_reduce_windows(
                 matched_prof.evidence_ids = _dedup_list(
                     [*matched_prof.evidence_ids, *ch.evidence_ids]
                 )[:16]
-                # Gender conflict detection: never overwrite conflicting confirmed genders silently.
+                # Gender conflict detection: never overwrite an existing conflict silently.
                 g_ex = matched_prof.gender_and_pronouns.lower()
                 g_new = ch.gender_and_pronouns.lower()
-                ex_f = "female" in g_ex or "女" in g_ex
-                ex_m = ("male" in g_ex and "female" not in g_ex.replace("male", "")) or "男" in g_ex
-                nw_f = "female" in g_new or "女" in g_new
-                nw_m = ("male" in g_new and "female" not in g_new.replace("male", "")) or "男" in g_new
-                if (ex_f and nw_m) or (ex_m and nw_f):
+                ex_f = bool(re.search(r"\b(?:female|woman|girl)\b|女", g_ex))
+                ex_m = bool(re.search(r"\b(?:male|man|boy)\b|男", g_ex))
+                nw_f = bool(re.search(r"\b(?:female|woman|girl)\b|女", g_new))
+                nw_m = bool(re.search(r"\b(?:male|man|boy)\b|男", g_new))
+                if matched_prof.gender_status == "conflict" or ch.gender_status == "conflict":
+                    matched_prof.gender_status = "conflict"
+                elif (ex_f and nw_m) or (ex_m and nw_f):
                     matched_prof.gender_status = "conflict"
                 elif not matched_prof.gender_and_pronouns and ch.gender_and_pronouns:
                     matched_prof.gender_and_pronouns = ch.gender_and_pronouns

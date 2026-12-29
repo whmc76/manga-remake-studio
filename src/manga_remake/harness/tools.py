@@ -511,12 +511,13 @@ def build_manga_tools(
         char_id: str,
         patch: dict[str, Any],
         reason: str = "",
+        lock: bool = False,
     ) -> ToolResult:
-        prof = pipeline.update_character_override(char_id, patch, reason=reason, locked=True)
+        prof = pipeline.update_character_override(char_id, patch, reason=reason, locked=bool(lock))
         return ToolResult(
             ok=True,
-            summary=f"Updated & locked character override for '{prof.char_id}' ({prof.canonical_name}).",
-            data={"char_id": prof.char_id, "profile": prof.model_dump()},
+            summary=f"Updated character profile override for '{prof.char_id}' ({prof.canonical_name}, locked={bool(lock)}).",
+            data={"char_id": prof.char_id, "locked": bool(lock), "profile": prof.model_dump()},
         )
 
     def _update_panel_plan(
@@ -546,12 +547,25 @@ def build_manga_tools(
         panel_indices: list[int] | None = None,
     ) -> ToolResult:
         idx = _check_idx(page_index)
-        audits = await pipeline.audit_page_panels(idx, panel_indices=panel_indices)
+        audits = await pipeline.audit_page_panels(idx, panel_indices=panel_indices, cancel_event=cancel_event)
         failed = [a.panel_index for a in audits if a.verdict == "fail"]
+        uncertain = [a.panel_index for a in audits if a.verdict == "uncertain"]
+        pg = m.pages[idx]
+        all_passed = pg.verification_status == "verified"
         return ToolResult(
-            ok=len(failed) == 0,
-            summary=f"Audited {len(audits)} panel(s) on page {idx}; failed={failed}.",
-            data={"page_index": idx, "failed_panels": failed, "audits": [a.model_dump() for a in audits]},
+            ok=True,
+            summary=(
+                f"Audited {len(audits)} item(s) on page {idx}; "
+                f"verification_status={pg.verification_status}, failed={failed}, uncertain={uncertain}."
+            ),
+            data={
+                "page_index": idx,
+                "verification_status": pg.verification_status,
+                "failed_panels": failed,
+                "uncertain_panels": uncertain,
+                "all_passed": all_passed,
+                "audits": [a.model_dump() for a in audits],
+            },
         )
 
     async def _repair_panels_gpu(

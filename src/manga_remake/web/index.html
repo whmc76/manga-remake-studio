@@ -77,6 +77,7 @@
           </div>
 
           <div class="toolbar-right">
+            <button id="btn-open-candidates" type="button" class="btn-secondary" hidden>🎴 抽卡画廊</button>
             <button id="btn-toggle-lock" type="button" class="btn-secondary" disabled title="锁定后批量任务将跳过此页">🔒 锁定当前页</button>
             <fieldset id="layer-toggle" class="segmented" aria-label="输出图层" hidden>
               <legend class="visually-hidden">输出图层</legend>
@@ -93,12 +94,12 @@
             <fieldset class="segmented" aria-label="预览模式">
               <legend class="visually-hidden">预览模式</legend>
               <label>
-                <input type="radio" name="view-mode" value="split" checked>
-                <span>卷帘对比</span>
+                <input type="radio" name="view-mode" value="side" checked>
+                <span>并排对比</span>
               </label>
               <label>
-                <input type="radio" name="view-mode" value="side">
-                <span>并排对比</span>
+                <input type="radio" name="view-mode" value="split">
+                <span>卷帘对比</span>
               </label>
               <label>
                 <input type="radio" name="view-mode" value="original">
@@ -112,7 +113,7 @@
           </div>
         </div>
 
-        <div id="canvas-wrap" class="canvas-wrap" data-mode="split">
+        <div id="canvas-wrap" class="canvas-wrap" data-mode="side">
           <div id="empty-stage" class="empty-stage">
             <p>输入本地漫画目录路径，或点击右上角上传图片 / CBZ 压缩包。</p>
             <p class="muted">由轻量化多轮 Agent Harness 统筹全片记忆、分镜规划、多语言清晰重排与 ComfyUI NoctQ_V4 视觉重制。</p>
@@ -144,8 +145,6 @@
           </div>
         </div>
 
-        <section id="candidate-strip" class="candidate-strip" hidden aria-label="候选图选择"></section>
-
         <footer class="job-bar" aria-live="polite">
           <div class="job-copy">
             <span id="job-message">就绪</span>
@@ -163,7 +162,10 @@
             <button id="btn-auto" type="button" class="btn-secondary" disabled>一键自动转换</button>
             <button id="btn-rerender-current" type="button" class="btn-secondary" disabled>仅重绘当前页</button>
           </div>
-          <button id="btn-roll-candidates" type="button" class="btn-secondary" disabled>抽 4 张候选</button>
+          <div class="secondary-actions">
+            <button id="btn-roll-candidates" type="button" class="btn-secondary" disabled>抽 4 张候选</button>
+            <button id="btn-run-qa" type="button" class="btn-secondary" disabled>视觉审片捞图</button>
+          </div>
           <button id="btn-run-agent" type="button" class="btn-secondary" disabled>启动 Agent 自动导演</button>
           <div id="director-readiness" class="director-readiness small" data-state="pending" aria-live="polite">未打开项目</div>
         </section>
@@ -200,7 +202,7 @@
           <div id="harness-log" class="harness-log muted small" aria-live="polite">等待启动 Agent 会话…</div>
         </section>
 
-        <details class="panel-disclosure">
+        <details id="panel-memory" class="panel-disclosure">
           <summary>全本理解与记忆</summary>
           <div class="disclosure-body">
             <div class="inline-action-row">
@@ -208,13 +210,17 @@
               <input id="understand-range" type="text" placeholder="默认全书（all），支持断点续扫" value="">
               <button id="btn-understand" type="button" class="btn-secondary" disabled>理解全书 / 续扫</button>
             </div>
+            <div class="secondary-actions">
+              <button id="btn-auto-resolve-cast" type="button" class="btn-secondary" disabled>Agent 自动消解冲突</button>
+              <button id="btn-cast-review" type="button" class="btn-secondary" disabled>高级角色检查器</button>
+            </div>
             <div id="memory-preview" class="memory-preview muted small">尚未执行全片理解扫描。</div>
             <label class="field-label" for="manual-notes">手动覆写备注</label>
             <textarea id="manual-notes" rows="3" placeholder="可补充术语翻译、服装或场景强制要求。"></textarea>
           </div>
         </details>
 
-        <details class="panel-disclosure">
+        <details id="panel-page-detail" class="panel-disclosure">
           <summary>当前页分镜与气泡译文</summary>
           <div class="disclosure-body">
             <div id="page-badges" class="badge-row"></div>
@@ -228,7 +234,7 @@
           </div>
         </details>
 
-        <details class="panel-disclosure">
+        <details id="panel-style" class="panel-disclosure">
           <summary>风格细节与参考锚定</summary>
           <div class="disclosure-body">
             <p id="style-desc" class="muted small"></p>
@@ -251,7 +257,7 @@
           </div>
         </details>
 
-        <details class="panel-disclosure">
+        <details id="panel-advanced" class="panel-disclosure">
           <summary>分步控制与高级提示词</summary>
           <div class="disclosure-body">
             <label class="field-label" for="agent-goal">导演目标指令</label>
@@ -275,6 +281,66 @@
       </aside>
     </div>
   </div>
+
+  <dialog id="candidate-dialog" class="candidate-dialog" closedby="any" aria-labelledby="candidate-dialog-title">
+    <div class="dialog-body candidate-dialog-body">
+      <div class="dialog-header candidate-dialog-header">
+        <div class="candidate-dialog-heading">
+          <h1 id="candidate-dialog-title">抽卡画廊</h1>
+          <span id="candidate-dialog-subtitle" class="muted small tabular"></span>
+        </div>
+        <div class="candidate-dialog-controls">
+          <label class="check-row candidate-ref-toggle">
+            <input id="candidate-show-ref" type="checkbox" checked>
+            <span>对照原图</span>
+          </label>
+          <button id="btn-candidate-layer" type="button" class="btn-secondary" hidden>最终成图</button>
+          <button id="btn-candidate-reroll" type="button" class="btn-secondary">再抽 4 张</button>
+          <button id="btn-close-candidates" type="button" class="btn-secondary" autofocus>关闭</button>
+        </div>
+      </div>
+      <div id="candidate-dialog-content" class="candidate-dialog-content"></div>
+    </div>
+  </dialog>
+
+  <dialog id="cast-dialog" class="cast-dialog" closedby="any" aria-labelledby="cast-title">
+    <div class="dialog-body cast-dialog-body">
+      <div class="dialog-header">
+        <h1 id="cast-title">高级角色档案检查器</h1>
+        <div class="cast-header-actions">
+          <button id="btn-dialog-resolve-cast" type="button" class="btn-primary">🤖 Agent 自动判断并消解冲突</button>
+          <button id="btn-close-cast" type="button" class="btn-text">关闭</button>
+        </div>
+      </div>
+      <div class="cast-note-banner small">
+        角色档案仅记录<strong>单人固有外貌/性别/年龄</strong>，<strong>不是</strong>整页提示词；多人同格时系统会按格独立绑定每个角色与各自服装，不会互相锁定覆盖。平时交由 Agent 自动判断即可。
+      </div>
+      <div class="cast-toolbar">
+        <select id="cast-chapter-filter" aria-label="按篇章筛选">
+          <option value="">全部篇章</option>
+        </select>
+        <label class="check-row cast-filter-check">
+          <input id="cast-hide-extras" type="checkbox" checked>
+          <span>隐藏背景龙套</span>
+        </label>
+        <label class="check-row cast-filter-check">
+          <input id="cast-conflict-only" type="checkbox">
+          <span>仅看冲突 / 未锁定</span>
+        </label>
+        <span id="cast-summary" class="muted small tabular"></span>
+      </div>
+      <div id="cast-list" class="cast-list"></div>
+    </div>
+    <div id="cast-zoom-overlay" class="cast-zoom-overlay" hidden role="dialog" aria-label="大图预览">
+      <div class="cast-zoom-inner">
+        <div class="cast-zoom-bar">
+          <span id="cast-zoom-caption" class="small"></span>
+          <button id="btn-close-cast-zoom" type="button" class="btn-secondary">关闭放大</button>
+        </div>
+        <img id="cast-zoom-img" alt="角色出场分镜大图">
+      </div>
+    </div>
+  </dialog>
 
   <dialog id="settings-dialog" closedby="any" aria-labelledby="settings-title">
     <form id="settings-form" method="dialog" class="dialog-body">

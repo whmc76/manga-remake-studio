@@ -266,7 +266,11 @@ def test_chapter_isolation_rolling_window_and_lookahead() -> None:
 
     sl4 = bm.build_context_slice(4, pages, window=3)
     assert [r["page_index"] for r in sl4.rolling_prev] == [2, 3]
-    assert sl4.rolling_prev[0]["color_decisions"] == {"akira_top": "orange"}
+    # Unverified draft page color_decisions MUST NOT propagate as locked truth.
+    assert sl4.rolling_prev[0]["color_decisions"] == {}
+    pages[2].locked = True
+    sl4_locked = bm.build_context_slice(4, pages, window=3)
+    assert sl4_locked.rolling_prev[0]["color_decisions"] == {"akira_top": "orange"}
     assert sl4.lookahead_next is not None and sl4.lookahead_next["page_index"] == 5
 
     # Cover page must not leak story scenes.
@@ -457,7 +461,7 @@ def test_detect_color_page_and_palette_isolation(tmp_path: Path) -> None:
     pages = [PageRecord(index=i, filename=f"{i:03d}.jpg", source_path=str(bw_img)) for i in range(8)]
     txt = bm.build_context_slice(2, pages).to_prompt_text("en")
     assert "cobalt blue" in txt
-    assert "Official Color Palette" in txt
+    assert "Color-page palette evidence" in txt
     assert "crimson red" not in txt
 
 
@@ -663,7 +667,8 @@ async def test_character_age_deduction_and_panel_continuity_transition(tmp_path:
             context_slice=sl,
         )
 
-    assert "middle-aged woman" in plan.negative_prompt
+    # Whole-chapter teen character must NOT inject unrelated anti-aging negatives onto every panel.
+    assert "middle-aged woman" not in plan.negative_prompt
     assert plan.panel_breakdown[0].scene_group == "outdoor_beach_court"
     assert plan.panel_breakdown[1].scene_group == "indoor_clubroom"
     assert plan.panel_breakdown[1].transition_from_prev == "hard_scene_cut"

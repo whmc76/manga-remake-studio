@@ -1,16 +1,28 @@
+const UI_PREFS_KEY = "mrs_ui_prefs_v1";
+const VALID_VIEW_MODES = new Set(["side", "split", "original", "restyled"]);
+const VALID_OUTPUT_LAYERS = new Set(["final", "clean"]);
+
 const state = {
   styles: [],
   languages: [],
   config: null,
   project: null,
+  loadedProjectId: null,
   activeIndex: 0,
   selected: new Set(),
-  viewMode: "split",
+  viewMode: "side",
   outputLayer: "final",
+  splitPos: 50,
+  candidateDialogPageIndex: null,
+  candidateZoomIndex: null,
+  candidateShowRef: true,
   eventSource: null,
   harnessLines: [],
   healthTimer: null,
   healthDebounce: null,
+  configSyncTimer: null,
+  configSyncPatch: {},
+  projectSaveTimer: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -103,8 +115,220 @@ function scheduleHealthRefresh() {
   }, 600);
 }
 
+function readJsonStorage(storage, key) {
+  try {
+    const raw = storage.getItem(key);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeJsonStorage(storage, key, value) {
+  try {
+    storage.setItem(key, JSON.stringify(value));
+  } catch {
+    // Ignore storage quota/privacy errors
+  }
+}
+
+function readUiPrefs() {
+  const data = readJsonStorage(localStorage, UI_PREFS_KEY);
+  return data && typeof data === "object" ? data : {};
+}
+
+function saveUiPrefs(patch) {
+  const next = { ...readUiPrefs(), ...patch };
+  writeJsonStorage(localStorage, UI_PREFS_KEY, next);
+  return next;
+}
+
+function projectUiStateKey(projectId) {
+  return `mrs_proj_state_${projectId}`;
+}
+
+function readProjectUiState(projectId) {
+  if (!projectId) return {};
+  const data = readJsonStorage(localStorage, projectUiStateKey(projectId));
+  return data && typeof data === "object" ? data : {};
+}
+
+function saveProjectUiState() {
+  const pid = state.project?.project_id;
+  if (!pid) return;
+  writeJsonStorage(localStorage, projectUiStateKey(pid), {
+    activeIndex: state.activeIndex,
+    selected: Array.from(state.selected).sort((a, b) => a - b),
+    rangeInput: $("range-input")?.value || "",
+  });
+}
+
+function syncUiPrefsToServer(patch) {
+  if (!patch || typeof patch !== "object") return;
+  state.configSyncPatch = { ...state.configSyncPatch, ...patch };
+  if (state.configSyncTimer) clearTimeout(state.configSyncTimer);
+  state.configSyncTimer = setTimeout(async () => {
+    const payload = { ...state.configSyncPatch };
+    state.configSyncPatch = {};
+    try {
+      await api("/api/config", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+    } catch {
+      // Ignore transient offline errors; localStorage remains active.
+    }
+  }, 350);
+}
+
+function scheduleProjectSettingsSave() {
+  if (!state.project) return;
+  if (state.projectSaveTimer) clearTimeout(state.projectSaveTimer);
+  state.projectSaveTimer = setTimeout(() => {
+    saveProjectSettings().catch(() => {});
+  }, 400);
+}
+
+function getOpenPanelIds() {
+  return Array.from(document.querySelectorAll(".panel-disclosure[id]"))
+    .filter((el) => el.open)
+    .map((el) => el.id);
+}
+
+function applyOpenPanelIds(ids) {
+  if (!Array.isArray(ids)) return;
+  const openSet = new Set(ids.map(String));
+  document.querySelectorAll(".panel-disclosure[id]").forEach((el) => {
+    el.open = openSet.has(el.id);
+  });
+}
+
+function setViewMode(mode, { persist = true } = {}) {
+  const next = VALID_VIEW_MODES.has(mode) ? mode : "side";
+  state.viewMode = next;
+  const radio = document.querySelector(`input[name="view-mode"][value="${next}"]`);
+  if (radio) radio.checked = true;
+  const wrap = $("canvas-wrap");
+  if (wrap) wrap.dataset.mode = next;
+  renderStage();
+  if (persist) {
+    saveUiPrefs({ viewMode: next });
+    syncUiPrefsToServer({ default_view_mode: next });
+  }
+}
+
+function setOutputLayer(layer, { persist = true } = {}) {
+  const next = VALID_OUTPUT_LAYERS.has(layer) ? layer : "final";
+  state.outputLayer = next;
+  const radio = document.querySelector(`input[name="output-layer"][value="${next}"]`);
+  if (radio) radio.checked = true;
+  renderStage();
+  updateCandidateEntryPoints(state.project?.pages[state.activeIndex]);
+  if (persist) {
+    saveUiPrefs({ outputLayer: next });
+    syncUiPrefsToServer({ default_output_layer: next });
+  }
+}
+
+function setSplitPos(pos, { persist = true } = {}) {
+  const parsed = Number(pos);
+  const clamped = Number.isFinite(parsed) ? Math.max(0, Math.min(100, Math.round(parsed))) : 50;
+  state.splitPos = clamped;
+  const slider = $("split-slider");
+  if (slider) slider.value = String(clamped);
+  const splitEl = $("compare-split");
+  if (splitEl) splitEl.style.setProperty("--split-pos", `${clamped}%`);
+  if (persist) {
+    saveUiPrefs({ splitPos: clamped });
+    syncUiPrefsToServer({ default_split_pos: clamped });
+  }
+}
+
+function applyLocalUiPrefs() {
+  const prefs = readUiPrefs();
+  setViewMode(prefs.viewMode || "side", { persist: false });
+  setOutputLayer(prefs.outputLayer || "final", { persist: false });
+  setSplitPos(prefs.splitPos ?? 50, { persist: false });
+  if (typeof prefs.candidateShowRef === "boolean") {
+    state.candidateShowRef = prefs.candidateShowRef;
+    const refCb = $("candidate-show-ref");
+    if (refCb) refCb.checked = prefs.candidateShowRef;
+  }
+  if (Array.isArray(prefs.openPanels)) applyOpenPanelIds(prefs.openPanels);
+  if (typeof prefs.agentGoal === "string") $("agent-goal").value = prefs.agentGoal;
+  if (typeof prefs.understandRange === "string") $("understand-range").value = prefs.understandRange;
+}
+
+function applyServerDefaultPrefsIfNeeded() {
+  const c = state.config;
+  if (!c) return;
+  const prefs = readUiPrefs();
+  if (!prefs.viewMode) setViewMode(c.default_view_mode || "side", { persist: false });
+  if (!prefs.outputLayer) setOutputLayer(c.default_output_layer || "final", { persist: false });
+  if (prefs.splitPos === undefined && Number.isFinite(Number(c.default_split_pos))) {
+    setSplitPos(c.default_split_pos, { persist: false });
+  }
+  if (!Array.isArray(prefs.openPanels) && Array.isArray(c.ui_open_panels)) {
+    applyOpenPanelIds(c.ui_open_panels);
+  }
+  if (prefs.agentGoal === undefined && typeof c.default_agent_goal === "string" && c.default_agent_goal) {
+    $("agent-goal").value = c.default_agent_goal;
+  }
+  if (!state.project) {
+    const styleVal = prefs.stylePreset || c.default_style_preset;
+    if (styleVal && state.styles.some((s) => s.id === styleVal)) {
+      $("style-select").value = styleVal;
+      updateStyleDescription();
+    }
+    const langVal = prefs.targetLanguage || c.default_target_language;
+    if (langVal && state.languages.some((l) => l.code === langVal)) {
+      $("target-language").value = langVal;
+    }
+    const textModeVal = prefs.textMode || c.default_text_mode;
+    const modeInput = textModeVal ? document.querySelector(`input[name="text-mode"][value="${textModeVal}"]`) : null;
+    if (modeInput) modeInput.checked = true;
+    const customStyleVal = prefs.customStyle ?? c.default_custom_style;
+    if (typeof customStyleVal === "string") $("custom-style").value = customStyleVal;
+    const castingVal = prefs.castingNote ?? c.default_casting_note;
+    if (typeof castingVal === "string") $("casting-note").value = castingVal;
+    const anchorVal = prefs.useSceneAnchor ?? c.default_use_scene_anchor_ref;
+    if (typeof anchorVal === "boolean") $("use-scene-anchor").checked = anchorVal;
+  }
+}
+
+function restoreProjectUiState(project) {
+  if (!project || !(project.pages || []).length) {
+    state.loadedProjectId = null;
+    state.activeIndex = 0;
+    state.selected = new Set();
+    return;
+  }
+  if (state.loadedProjectId === project.project_id) return;
+  state.loadedProjectId = project.project_id;
+  const saved = readProjectUiState(project.project_id);
+  const total = project.pages.length;
+  state.activeIndex = pickInitialPageIndex(project);
+  if (Array.isArray(saved.selected)) {
+    state.selected = new Set(
+      saved.selected.filter((n) => Number.isInteger(n) && n >= 0 && n < total)
+    );
+  } else {
+    state.selected = new Set();
+  }
+  if (typeof saved.rangeInput === "string") {
+    $("range-input").value = saved.rangeInput;
+  } else {
+    $("range-input").value = "";
+  }
+}
+
 function pickInitialPageIndex(project) {
   if (!project || !(project.pages || []).length) return 0;
+  const savedProj = readProjectUiState(project.project_id);
+  if (Number.isInteger(savedProj.activeIndex) && savedProj.activeIndex >= 0 && savedProj.activeIndex < project.pages.length) {
+    return savedProj.activeIndex;
+  }
   try {
     const saved = sessionStorage.getItem(`mrs_active_${project.project_id}`);
     if (saved !== null) {
@@ -313,6 +537,22 @@ function renderBookMemory(bm) {
   );
 }
 
+const VERIFY_BADGES = {
+  verified: { text: "✅ 已验收", cls: "verify-verified" },
+  failed: { text: "❌ 审片未过", cls: "verify-failed" },
+  needs_review: { text: "⚠️ 待复核", cls: "verify-review" },
+};
+
+const LIFE_STAGE_OPTIONS = [
+  ["unknown", "未知"],
+  ["child", "儿童"],
+  ["high_school_student", "高中生 (16-17)"],
+  ["young_adult", "青年 (18-24)"],
+  ["adult", "成年"],
+  ["middle_aged", "中年"],
+  ["elderly", "老年"],
+];
+
 function renderProject() {
   const p = state.project;
   const hasProj = Boolean(p && p.pages && p.pages.length);
@@ -328,11 +568,26 @@ function renderProject() {
     "btn-retypeset-current",
     "btn-rerender-current",
     "btn-roll-candidates",
+    "btn-run-qa",
+    "btn-cast-review",
+    "btn-auto-resolve-cast",
     "btn-toggle-lock",
     "btn-save-prompt",
     "btn-open-output",
   ]) {
     $(id).disabled = !hasProj;
+  }
+
+  const castBtn = $("btn-cast-review");
+  if (castBtn) {
+    const conflicts = (p?.book_memory?.characters || []).filter((c) => c.gender_status === "conflict").length;
+    castBtn.textContent = conflicts > 0 ? `高级角色检查 (${conflicts} 冲突)` : "高级角色检查";
+    castBtn.dataset.hasConflict = conflicts > 0 ? "true" : "false";
+  }
+  const autoCastBtn = $("btn-auto-resolve-cast");
+  if (autoCastBtn) {
+    const conflicts = (p?.book_memory?.characters || []).filter((c) => c.gender_status === "conflict").length;
+    autoCastBtn.textContent = conflicts > 0 ? `Agent 消解冲突 (${conflicts})` : "Agent 复核冲突";
   }
 
   if (!hasProj) {
@@ -410,7 +665,9 @@ function renderDirectorReadiness() {
       ? `导演方案已就绪${panelsCount ? `（${panelsCount} 格）` : ""}`
       : "尚未规划分镜";
     const outText = hasOut ? "已出图" : "待出图";
-    pageLine = `当前页 ${pg.filename}：${planText} · ${outText}`;
+    const candCount = (pg.candidates || []).length;
+    const candText = candCount > 0 ? ` · 抽卡 ${candCount} 张` : "";
+    pageLine = `当前页 ${pg.filename}：${planText} · ${outText}${candText}`;
   }
 
   el.replaceChildren();
@@ -421,6 +678,29 @@ function renderDirectorReadiness() {
   l2.className = "director-readiness-line";
   l2.textContent = pageLine;
   el.append(l1, l2);
+}
+
+async function togglePageLock(pageIndex) {
+  if (!state.project) return;
+  const pg = state.project.pages[pageIndex];
+  if (!pg) return;
+  try {
+    const res = await api(`/api/project/pages/${pageIndex}/lock`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ locked: !pg.locked }),
+    });
+    state.project.pages[pageIndex] = res.page;
+    updatePageListItem(res.page);
+    if (pageIndex === state.activeIndex) {
+      selectActivePage(state.activeIndex);
+    } else if ($("candidate-dialog")?.open && state.candidateDialogPageIndex === pageIndex) {
+      renderCandidateDialog();
+    }
+    setMessage(res.page.locked ? `已锁定 ${res.page.filename} 🔒（批量任务将跳过）` : `已解锁 ${res.page.filename}`);
+  } catch (err) {
+    setMessage(`锁定操作失败：${err.message}`, "", true);
+  }
 }
 
 function renderPageList() {
@@ -435,6 +715,7 @@ function renderPageList() {
     li.setAttribute("role", "option");
     li.setAttribute("aria-selected", pg.index === state.activeIndex ? "true" : "false");
     li.dataset.index = String(pg.index);
+    li.dataset.locked = pg.locked ? "true" : "false";
 
     const cb = document.createElement("input");
     cb.type = "checkbox";
@@ -444,6 +725,7 @@ function renderPageList() {
       e.stopPropagation();
       if (cb.checked) state.selected.add(pg.index);
       else state.selected.delete(pg.index);
+      saveProjectUiState();
     });
 
     const img = document.createElement("img");
@@ -459,15 +741,57 @@ function renderPageList() {
 
     const name = document.createElement("div");
     name.className = "page-name";
-    name.textContent = `${pg.locked ? "🔒 " : ""}${pg.index + 1}. ${pg.filename}`;
+    name.textContent = `${pg.index + 1}. ${pg.filename}`;
+
+    const stateRow = document.createElement("div");
+    stateRow.className = "page-state-row";
 
     const st = document.createElement("div");
     st.className = "page-state";
     st.dataset.status = pg.status;
     const roleTag = pg.page_role && pg.page_role !== "story" ? ` · ${pg.page_role}` : "";
     st.textContent = `${STATUS_LABELS[pg.status] || pg.status}${roleTag}`;
+    stateRow.appendChild(st);
 
-    info.append(name, st);
+    const vInfo = VERIFY_BADGES[pg.verification_status];
+    if (vInfo) {
+      const vBadge = document.createElement("span");
+      vBadge.className = `page-verify-badge ${vInfo.cls}`;
+      vBadge.textContent = vInfo.text;
+      stateRow.appendChild(vBadge);
+    }
+
+    const metaRow = document.createElement("div");
+    metaRow.className = "page-meta-row";
+
+    const candCount = (pg.candidates || []).length;
+    const candBadge = document.createElement("button");
+    candBadge.type = "button";
+    candBadge.className = "page-cand-badge tabular";
+    candBadge.dataset.hasCands = candCount > 0 ? "true" : "false";
+    candBadge.disabled = candCount === 0;
+    candBadge.title = candCount > 0 ? "点击全屏打开该页抽卡画廊" : "该页暂无抽卡记录";
+    candBadge.textContent = `抽卡 ${candCount} 张`;
+    candBadge.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if ((state.project?.pages[pg.index]?.candidates || []).length > 0) {
+        openCandidateDialog(pg.index);
+      }
+    });
+
+    const lockBadge = document.createElement("button");
+    lockBadge.type = "button";
+    lockBadge.className = "page-lock-badge";
+    lockBadge.dataset.locked = pg.locked ? "true" : "false";
+    lockBadge.title = pg.locked ? "已锁定，点击解锁" : "未锁定，点击锁定";
+    lockBadge.textContent = pg.locked ? "🔒 已锁" : "未锁";
+    lockBadge.addEventListener("click", (e) => {
+      e.stopPropagation();
+      togglePageLock(pg.index);
+    });
+
+    metaRow.append(candBadge, lockBadge);
+    info.append(name, stateRow, metaRow);
     li.append(cb, img, info);
     li.addEventListener("click", () => selectActivePage(pg.index));
     list.appendChild(li);
@@ -477,13 +801,43 @@ function renderPageList() {
 function updatePageListItem(pg) {
   const el = document.querySelector(`.page-item[data-index="${pg.index}"]`);
   if (!el) return;
+  el.dataset.locked = pg.locked ? "true" : "false";
   const nm = el.querySelector(".page-name");
-  if (nm) nm.textContent = `${pg.locked ? "🔒 " : ""}${pg.index + 1}. ${pg.filename}`;
+  if (nm) nm.textContent = `${pg.index + 1}. ${pg.filename}`;
   const st = el.querySelector(".page-state");
   if (st) {
     st.dataset.status = pg.status;
     const roleTag = pg.page_role && pg.page_role !== "story" ? ` · ${pg.page_role}` : "";
     st.textContent = `${STATUS_LABELS[pg.status] || pg.status}${roleTag}`;
+  }
+  const stateRow = el.querySelector(".page-state-row");
+  if (stateRow) {
+    const vInfo = VERIFY_BADGES[pg.verification_status];
+    let vBadge = stateRow.querySelector(".page-verify-badge");
+    if (vInfo) {
+      if (!vBadge) {
+        vBadge = document.createElement("span");
+        stateRow.appendChild(vBadge);
+      }
+      vBadge.className = `page-verify-badge ${vInfo.cls}`;
+      vBadge.textContent = vInfo.text;
+    } else if (vBadge) {
+      vBadge.remove();
+    }
+  }
+  const candBadge = el.querySelector(".page-cand-badge");
+  if (candBadge) {
+    const candCount = (pg.candidates || []).length;
+    candBadge.dataset.hasCands = candCount > 0 ? "true" : "false";
+    candBadge.disabled = candCount === 0;
+    candBadge.title = candCount > 0 ? "点击全屏打开该页抽卡画廊" : "该页暂无抽卡记录";
+    candBadge.textContent = `抽卡 ${candCount} 张`;
+  }
+  const lockBadge = el.querySelector(".page-lock-badge");
+  if (lockBadge) {
+    lockBadge.dataset.locked = pg.locked ? "true" : "false";
+    lockBadge.title = pg.locked ? "已锁定，点击解锁" : "未锁定，点击锁定";
+    lockBadge.textContent = pg.locked ? "🔒 已锁" : "未锁";
   }
 }
 
@@ -536,11 +890,7 @@ function selectActivePage(index) {
   const p = state.project;
   if (!p || !p.pages[index]) return;
   state.activeIndex = index;
-  try {
-    sessionStorage.setItem(`mrs_active_${p.project_id}`, String(index));
-  } catch {
-    // Ignore storage errors
-  }
+  saveProjectUiState();
   const pg = p.pages[index];
 
   document.querySelectorAll(".page-item").forEach((el) => {
@@ -550,10 +900,17 @@ function selectActivePage(index) {
   $("stage-title").textContent = pg.filename;
   const langLabel = p.target_language || "zh-CN";
   const avail = (pg.available_langs || []).join(", ");
-  $("stage-subtitle").textContent = `${index + 1}/${p.pages.length} · ${pg.width}×${pg.height} · ${langLabel}${avail ? ` [${avail}]` : ""}`;
+  const vInfo = VERIFY_BADGES[pg.verification_status];
+  $("stage-subtitle").textContent = `${index + 1}/${p.pages.length} · ${pg.width}×${pg.height} · ${langLabel}${avail ? ` [${avail}]` : ""}${vInfo ? ` · ${vInfo.text}` : ""}`;
 
   const badges = $("page-badges");
   badges.replaceChildren();
+  if (vInfo) {
+    const bv = document.createElement("span");
+    bv.className = `badge ${vInfo.cls}`;
+    bv.textContent = vInfo.text;
+    badges.appendChild(bv);
+  }
   if (pg.page_role) {
     const b1 = document.createElement("span");
     b1.className = "badge";
@@ -601,84 +958,308 @@ function selectActivePage(index) {
     lockBtn.dataset.locked = pg.locked ? "true" : "false";
   }
   const rollBtn = $("btn-roll-candidates");
-  if (rollBtn) rollBtn.disabled = Boolean(pg.locked);
-  renderCandidateStrip(pg);
+  if (rollBtn) {
+    const candCount = (pg.candidates || []).length;
+    rollBtn.disabled = Boolean(pg.locked);
+    rollBtn.textContent = candCount > 0 ? `再抽 4 张候选（当前 ${candCount} 张）` : "抽 4 张候选";
+  }
+  updateCandidateEntryPoints(pg);
   renderDirectorReadiness();
   renderStage();
 }
 
-function renderCandidateStrip(pg) {
-  const strip = $("candidate-strip");
-  if (!strip) return;
-  strip.replaceChildren();
-  const cands = pg?.candidates || [];
-  strip.hidden = !cands.length;
-  if (!cands.length) return;
+async function selectCandidate(pageIndex, candIndex, lockAfter, { closeDialog = false } = {}) {
+  const verb = lockAfter ? "锁定" : "切换";
+  try {
+    const res = await api(`/api/project/pages/${pageIndex}/candidates/${candIndex}/select`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ lock: Boolean(lockAfter) }),
+    });
+    state.project.pages[pageIndex] = res.page;
+    updatePageListItem(res.page);
+    selectActivePage(pageIndex);
+    const cand = (res.page.candidates || []).find((x) => x.index === candIndex);
+    const label = cand?.label || `#${candIndex + 1}`;
+    if (lockAfter) {
+      setMessage(`已选用候选 ${label} 并锁定 ${res.page.filename} 🔒`);
+    } else {
+      setMessage(`已切换到候选 ${label} (seed=${cand?.seed ?? ""})`);
+    }
+    if (closeDialog) {
+      const dlg = $("candidate-dialog");
+      if (dlg?.open) dlg.close();
+    }
+  } catch (err) {
+    setMessage(`${verb}候选失败：${err.message}`, "", true);
+  }
+}
 
-  const title = document.createElement("div");
-  title.className = "candidate-strip-title muted small";
-  title.textContent = `候选图（${cands.length} 张 · 点击即刻切换，点“选用并锁”定稿防覆盖）`;
-  strip.appendChild(title);
+function updateCandidateEntryPoints(pg) {
+  const openBtn = $("btn-open-candidates");
+  const curCount = (pg?.candidates || []).length;
+  if (openBtn) {
+    if (curCount === 0) {
+      openBtn.hidden = true;
+      openBtn.dataset.hasCurrent = "false";
+    } else {
+      openBtn.hidden = false;
+      openBtn.textContent = `🎴 抽卡画廊 (${curCount} 张)`;
+      openBtn.dataset.hasCurrent = "true";
+    }
+  }
+  const dlg = $("candidate-dialog");
+  if (dlg?.open) {
+    renderCandidateDialog();
+  }
+}
 
-  const row = document.createElement("div");
-  row.className = "candidate-row";
+function openCandidateDialog(pageIndex = null) {
+  const allPages = state.project?.pages || [];
+  const targetIdx = Number.isInteger(pageIndex) ? pageIndex : state.activeIndex;
+  const targetPage = allPages[targetIdx];
+  if (!targetPage || !(targetPage.candidates || []).length) {
+    setMessage("当前页暂无抽卡记录");
+    return;
+  }
+  state.candidateDialogPageIndex = targetIdx;
+  state.candidateZoomIndex = null;
+  if (targetIdx !== state.activeIndex) {
+    selectActivePage(targetIdx);
+  }
+  renderCandidateDialog();
+  const dlg = $("candidate-dialog");
+  if (dlg && !dlg.open) dlg.showModal();
+}
+
+function renderCandidateDialog() {
+  const dlg = $("candidate-dialog");
+  const content = $("candidate-dialog-content");
+  if (!dlg || !content) return;
+
+  const allPages = state.project?.pages || [];
+  const pg = allPages[state.candidateDialogPageIndex ?? state.activeIndex];
+  content.replaceChildren();
+
+  if (!pg || !(pg.candidates || []).length) {
+    if (dlg.open) dlg.close();
+    return;
+  }
+  const cands = pg.candidates || [];
+
+  $("candidate-dialog-title").textContent = `抽卡画廊 · ${pg.filename}`;
+  $("candidate-dialog-subtitle").textContent = `共 ${cands.length} 张 · 第 ${pg.index + 1}/${allPages.length} 页${pg.locked ? " · 已锁定" : ""}`;
+
+  const refCb = $("candidate-show-ref");
+  if (refCb) refCb.checked = Boolean(state.candidateShowRef);
+
+  const layerBtn = $("btn-candidate-layer");
+  if (layerBtn) {
+    layerBtn.hidden = !pg.clean_output_url;
+    layerBtn.textContent = state.outputLayer === "clean" ? "当前：无字底图" : "当前：最终成图";
+  }
+
+  const rerollBtn = $("btn-candidate-reroll");
+  if (rerollBtn) {
+    rerollBtn.disabled = Boolean(pg.locked);
+    rerollBtn.textContent = pg.locked ? "已锁定" : "再抽 4 张";
+  }
+
+  const candUrl = (c) => (state.outputLayer === "clean" && c.clean_url ? c.clean_url : (c.url || c.clean_url));
+
+  if (state.candidateZoomIndex !== null) {
+    const pos = cands.findIndex((x) => x.index === state.candidateZoomIndex);
+    if (pos < 0) {
+      state.candidateZoomIndex = null;
+    } else {
+      const c = cands[pos];
+      const isSelected = pg.selected_candidate === c.index;
+      const zoomWrap = document.createElement("div");
+      zoomWrap.className = "candidate-zoom-layout";
+
+      const bar = document.createElement("div");
+      bar.className = "candidate-zoom-bar";
+
+      const nav = document.createElement("div");
+      nav.className = "candidate-zoom-nav";
+      const backBtn = document.createElement("button");
+      backBtn.type = "button";
+      backBtn.className = "btn-secondary";
+      backBtn.textContent = "← 返回画廊";
+      backBtn.addEventListener("click", () => {
+        state.candidateZoomIndex = null;
+        renderCandidateDialog();
+      });
+      const prevBtn = document.createElement("button");
+      prevBtn.type = "button";
+      prevBtn.className = "btn-secondary";
+      prevBtn.textContent = "上一张";
+      prevBtn.disabled = cands.length <= 1;
+      prevBtn.addEventListener("click", () => {
+        state.candidateZoomIndex = cands[(pos - 1 + cands.length) % cands.length].index;
+        renderCandidateDialog();
+      });
+      const nextBtn = document.createElement("button");
+      nextBtn.type = "button";
+      nextBtn.className = "btn-secondary";
+      nextBtn.textContent = "下一张";
+      nextBtn.disabled = cands.length <= 1;
+      nextBtn.addEventListener("click", () => {
+        state.candidateZoomIndex = cands[(pos + 1) % cands.length].index;
+        renderCandidateDialog();
+      });
+      const info = document.createElement("span");
+      info.className = "tabular small";
+      const label = c.label || `#${c.index + 1}`;
+      const timeStr = c.elapsed_s ? ` · ${c.elapsed_s}s` : "";
+      info.textContent = `${label} · seed=${c.seed}${timeStr}${isSelected ? "（当前使用）" : ""}`;
+      nav.append(backBtn, prevBtn, nextBtn, info);
+
+      const act = document.createElement("div");
+      act.className = "candidate-zoom-actions";
+      const pickBtn = document.createElement("button");
+      pickBtn.type = "button";
+      pickBtn.className = isSelected ? "btn-secondary" : "btn-primary";
+      pickBtn.textContent = isSelected ? "保持并关闭" : "选用并关闭";
+      pickBtn.addEventListener("click", () => {
+        if (isSelected) dlg.close();
+        else selectCandidate(pg.index, c.index, false, { closeDialog: true });
+      });
+      const lockBtn = document.createElement("button");
+      lockBtn.type = "button";
+      lockBtn.className = "btn-secondary";
+      lockBtn.textContent = "选用并锁定 🔒";
+      lockBtn.addEventListener("click", () => {
+        selectCandidate(pg.index, c.index, true, { closeDialog: true });
+      });
+      act.append(pickBtn, lockBtn);
+      bar.append(nav, act);
+
+      const compare = document.createElement("div");
+      compare.className = "candidate-zoom-compare";
+
+      const origFig = document.createElement("figure");
+      origFig.className = "candidate-zoom-figure";
+      const origImg = document.createElement("img");
+      origImg.src = pg.source_url;
+      origImg.alt = `原图 ${pg.filename}`;
+      const origCap = document.createElement("figcaption");
+      origCap.textContent = `原图 · ${pg.filename}`;
+      origFig.append(origImg, origCap);
+
+      const candFig = document.createElement("figure");
+      candFig.className = "candidate-zoom-figure";
+      const candImg = document.createElement("img");
+      candImg.src = candUrl(c);
+      candImg.alt = `候选 ${label}`;
+      candImg.title = "点击返回画廊";
+      candImg.style.cursor = "zoom-out";
+      candImg.addEventListener("click", () => {
+        state.candidateZoomIndex = null;
+        renderCandidateDialog();
+      });
+      const candCap = document.createElement("figcaption");
+      candCap.textContent = `候选 ${label} · seed=${c.seed}${isSelected ? " · 当前使用" : ""}`;
+      candFig.append(candImg, candCap);
+
+      compare.append(origFig, candFig);
+      zoomWrap.append(bar, compare);
+      content.appendChild(zoomWrap);
+      return;
+    }
+  }
+
+  const layout = document.createElement("div");
+  layout.className = "candidate-gallery-layout";
+  layout.dataset.showRef = state.candidateShowRef ? "true" : "false";
+
+  if (state.candidateShowRef) {
+    const refFig = document.createElement("figure");
+    refFig.className = "candidate-ref-pane";
+    const refImg = document.createElement("img");
+    refImg.src = pg.source_url;
+    refImg.alt = `原图 ${pg.filename}`;
+    const refCap = document.createElement("figcaption");
+    refCap.textContent = `原图 · ${pg.filename}`;
+    refFig.append(refImg, refCap);
+    layout.appendChild(refFig);
+  }
+
+  const grid = document.createElement("div");
+  grid.className = "candidate-gallery-grid";
   for (const c of cands) {
-    const card = document.createElement("div");
-    card.className = "candidate-card";
-    if (pg.selected_candidate === c.index) card.dataset.selected = "true";
+    const isSelected = pg.selected_candidate === c.index;
+    const label = c.label || `#${c.index + 1}`;
+    const card = document.createElement("article");
+    card.className = "candidate-gallery-card";
+    if (isSelected) card.dataset.selected = "true";
 
     const img = document.createElement("img");
-    img.src = state.outputLayer === "clean" && c.clean_url ? c.clean_url : (c.url || c.clean_url);
-    img.alt = `候选 ${c.index + 1}`;
+    img.src = candUrl(c);
+    img.alt = `候选 ${label}`;
+    img.title = "点击放大并与原图并排对比";
     img.loading = "lazy";
-    img.addEventListener("click", async () => {
-      try {
-        const res = await api(`/api/project/pages/${pg.index}/candidates/${c.index}/select`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ lock: false }),
-        });
-        state.project.pages[pg.index] = res.page;
-        updatePageListItem(res.page);
-        selectActivePage(pg.index);
-        setMessage(`已切换到候选 #${c.index + 1} (seed=${c.seed})`);
-      } catch (err) {
-        setMessage(`切换候选失败：${err.message}`, "", true);
-      }
+    img.addEventListener("click", () => {
+      state.candidateZoomIndex = c.index;
+      renderCandidateDialog();
     });
 
-    const meta = document.createElement("div");
-    meta.className = "candidate-meta";
+    const head = document.createElement("div");
+    head.className = "candidate-meta";
+    const leftMeta = document.createElement("div");
+    leftMeta.className = "candidate-meta-left";
     const lbl = document.createElement("span");
-    lbl.className = "tabular small";
-    lbl.textContent = `#${c.index + 1} · ${c.seed}`;
+    lbl.className = "tabular small candidate-label";
+    lbl.textContent = label;
+    leftMeta.appendChild(lbl);
+    if (isSelected) {
+      const activeTag = document.createElement("span");
+      activeTag.className = "candidate-active-tag";
+      activeTag.textContent = "当前使用";
+      leftMeta.appendChild(activeTag);
+    }
+    const zoomBtn = document.createElement("button");
+    zoomBtn.type = "button";
+    zoomBtn.className = "btn-text candidate-zoom-btn";
+    zoomBtn.textContent = "放大对比";
+    zoomBtn.addEventListener("click", () => {
+      state.candidateZoomIndex = c.index;
+      renderCandidateDialog();
+    });
+    head.append(leftMeta, zoomBtn);
+
+    const seedLine = document.createElement("div");
+    seedLine.className = "candidate-seed muted tabular";
+    const timeStr = c.elapsed_s ? ` · ${c.elapsed_s}s` : "";
+    seedLine.textContent = `seed=${c.seed}${timeStr}`;
+
+    const actions = document.createElement("div");
+    actions.className = "candidate-gallery-actions";
+
+    const adoptBtn = document.createElement("button");
+    adoptBtn.type = "button";
+    adoptBtn.className = isSelected ? "btn-secondary candidate-lock-btn" : "btn-primary candidate-lock-btn";
+    adoptBtn.textContent = isSelected ? "保持并关闭" : "选用并关闭";
+    adoptBtn.addEventListener("click", () => {
+      if (isSelected) dlg.close();
+      else selectCandidate(pg.index, c.index, false, { closeDialog: true });
+    });
 
     const lockAdopt = document.createElement("button");
     lockAdopt.type = "button";
     lockAdopt.className = "btn-secondary candidate-lock-btn";
-    lockAdopt.textContent = "选用并锁";
-    lockAdopt.addEventListener("click", async (e) => {
-      e.stopPropagation();
-      try {
-        const res = await api(`/api/project/pages/${pg.index}/candidates/${c.index}/select`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ lock: true }),
-        });
-        state.project.pages[pg.index] = res.page;
-        updatePageListItem(res.page);
-        selectActivePage(pg.index);
-        setMessage(`已选用候选 #${c.index + 1} 并锁定 ${res.page.filename} 🔒`);
-      } catch (err) {
-        setMessage(`锁定候选失败：${err.message}`, "", true);
-      }
+    lockAdopt.textContent = "选用并锁定 🔒";
+    lockAdopt.addEventListener("click", () => {
+      selectCandidate(pg.index, c.index, true, { closeDialog: true });
     });
 
-    meta.append(lbl, lockAdopt);
-    card.append(img, meta);
-    row.appendChild(card);
+    actions.append(adoptBtn, lockAdopt);
+    card.append(img, head, seedLine, actions);
+    grid.appendChild(card);
   }
-  strip.appendChild(row);
+
+  layout.appendChild(grid);
+  content.appendChild(layout);
 }
 
 function activeOutputUrl(pg) {
@@ -714,8 +1295,12 @@ function renderStage() {
   }
 }
 
+let _settingsReqSeq = 0;
+
 async function saveProjectSettings() {
   if (!state.project) return;
+  const targetPid = state.project.project_id;
+  const reqSeq = ++_settingsReqSeq;
   const textMode = document.querySelector('input[name="text-mode"]:checked')?.value || "translate_retypeset";
   const data = await api("/api/project/settings", {
     method: "PUT",
@@ -730,6 +1315,9 @@ async function saveProjectSettings() {
       use_scene_anchor_ref: $("use-scene-anchor").checked,
     }),
   });
+  // Ignore stale/out-of-order responses or responses after switching projects.
+  if (reqSeq !== _settingsReqSeq) return;
+  if (!state.project || state.project.project_id !== targetPid) return;
   state.project = data.project;
 }
 
@@ -802,7 +1390,7 @@ function connectEvents() {
       const fresh = await api("/api/project");
       if (fresh.project) {
         state.project = fresh.project;
-        state.activeIndex = pickInitialPageIndex(state.project);
+        restoreProjectUiState(state.project);
         renderProject();
       }
     } else if (evt.type === "job_started") {
@@ -846,7 +1434,13 @@ function connectEvents() {
           clean_url: `/api/images/candidate/${evt.index}/${c.index}?layer=clean&t=${ts}`,
         }));
         if (evt.selected_candidate !== undefined) pg.selected_candidate = evt.selected_candidate;
-        if (evt.index === state.activeIndex) renderCandidateStrip(pg);
+        updatePageListItem(pg);
+        if (evt.index === state.activeIndex) {
+          selectActivePage(evt.index);
+        } else {
+          updateCandidateEntryPoints(state.project?.pages[state.activeIndex]);
+          renderDirectorReadiness();
+        }
       }
       const prog = $("job-progress");
       if (evt.total) {
@@ -920,8 +1514,7 @@ function wireEvents() {
         body: JSON.stringify({ path }),
       });
       state.project = data.project;
-      state.activeIndex = 0;
-      state.selected = new Set([0]);
+      restoreProjectUiState(state.project);
       renderProject();
       setMessage(`已打开：${state.project.name}`, `${state.project.pages.length} 页`);
     } catch (err) {
@@ -938,8 +1531,7 @@ function wireEvents() {
       setMessage(`正在上传 ${files.length} 个文件...`);
       const data = await api("/api/projects/upload", { method: "POST", body: fd });
       state.project = data.project;
-      state.activeIndex = 0;
-      state.selected = new Set([0]);
+      restoreProjectUiState(state.project);
       renderProject();
       setMessage(`已上传并打开：${state.project.name}`);
     } catch (err) {
@@ -949,47 +1541,68 @@ function wireEvents() {
     }
   });
 
+  $("range-input").addEventListener("input", () => saveProjectUiState());
+  $("range-input").addEventListener("change", () => saveProjectUiState());
   $("btn-select-range").addEventListener("click", () => {
     if (!state.project) return;
     const indices = parseRangeSpec($("range-input").value, state.project.pages.length);
     state.selected = new Set(indices);
+    saveProjectUiState();
     renderPageList();
     setMessage(`已选中 ${indices.length} 页`);
   });
   $("btn-select-all").addEventListener("click", () => {
     if (!state.project) return;
     state.selected = new Set(state.project.pages.map((p) => p.index));
+    saveProjectUiState();
     renderPageList();
   });
   $("btn-select-none").addEventListener("click", () => {
     state.selected.clear();
+    saveProjectUiState();
     renderPageList();
   });
 
   document.querySelectorAll('input[name="view-mode"]').forEach((radio) => {
     radio.addEventListener("change", () => {
-      state.viewMode = radio.value;
-      $("canvas-wrap").dataset.mode = state.viewMode;
-      renderStage();
+      if (radio.checked) setViewMode(radio.value, { persist: true });
     });
   });
 
   document.querySelectorAll('input[name="output-layer"]').forEach((radio) => {
     radio.addEventListener("change", () => {
-      state.outputLayer = radio.value;
-      renderStage();
+      if (radio.checked) setOutputLayer(radio.value, { persist: true });
     });
   });
 
   $("split-slider").addEventListener("input", (e) => {
-    $("compare-split").style.setProperty("--split-pos", `${e.target.value}%`);
+    setSplitPos(e.target.value, { persist: true });
+  });
+
+  document.querySelectorAll(".panel-disclosure[id]").forEach((el) => {
+    el.addEventListener("toggle", () => {
+      const openPanels = getOpenPanelIds();
+      saveUiPrefs({ openPanels });
+      syncUiPrefsToServer({ ui_open_panels: openPanels });
+    });
+  });
+
+  $("agent-goal").addEventListener("input", () => {
+    const val = $("agent-goal").value;
+    saveUiPrefs({ agentGoal: val });
+    syncUiPrefsToServer({ default_agent_goal: val });
+  });
+  $("understand-range").addEventListener("input", () => {
+    saveUiPrefs({ understandRange: $("understand-range").value });
   });
 
   $("style-select").addEventListener("change", () => {
     updateStyleDescription();
+    saveUiPrefs({ stylePreset: $("style-select").value });
     saveProjectSettings().catch(() => {});
   });
   $("target-language").addEventListener("change", async () => {
+    saveUiPrefs({ targetLanguage: $("target-language").value });
     try {
       await saveProjectSettings();
       renderProject();
@@ -998,12 +1611,36 @@ function wireEvents() {
       setMessage(`切换语言失败：${err.message}`, "", true);
     }
   });
-  $("custom-style").addEventListener("change", () => saveProjectSettings().catch(() => {}));
-  $("casting-note").addEventListener("change", () => saveProjectSettings().catch(() => {}));
+  const onCustomStyle = () => {
+    saveUiPrefs({ customStyle: $("custom-style").value });
+    scheduleProjectSettingsSave();
+  };
+  $("custom-style").addEventListener("input", onCustomStyle);
+  $("custom-style").addEventListener("change", () => {
+    saveUiPrefs({ customStyle: $("custom-style").value });
+    saveProjectSettings().catch(() => {});
+  });
+  const onCastingNote = () => {
+    saveUiPrefs({ castingNote: $("casting-note").value });
+    scheduleProjectSettingsSave();
+  };
+  $("casting-note").addEventListener("input", onCastingNote);
+  $("casting-note").addEventListener("change", () => {
+    saveUiPrefs({ castingNote: $("casting-note").value });
+    saveProjectSettings().catch(() => {});
+  });
+  $("manual-notes").addEventListener("input", () => scheduleProjectSettingsSave());
   $("manual-notes").addEventListener("change", () => saveProjectSettings().catch(() => {}));
-  $("use-scene-anchor").addEventListener("change", () => saveProjectSettings().catch(() => {}));
+  $("use-scene-anchor").addEventListener("change", () => {
+    saveUiPrefs({ useSceneAnchor: $("use-scene-anchor").checked });
+    saveProjectSettings().catch(() => {});
+  });
   document.querySelectorAll('input[name="text-mode"]').forEach((r) => {
-    r.addEventListener("change", () => saveProjectSettings().then(renderProject).catch(() => {}));
+    r.addEventListener("change", () => {
+      if (!r.checked) return;
+      saveUiPrefs({ textMode: r.value });
+      saveProjectSettings().then(renderProject).catch(() => {});
+    });
   });
 
   $("ref-upload").addEventListener("change", async (e) => {
@@ -1058,7 +1695,11 @@ function wireEvents() {
   });
 
   $("btn-auto").addEventListener("click", () =>
-    triggerJob("/api/jobs/auto", { page_indices: getSelectedIndices(), auto_understand: true })
+    triggerJob("/api/jobs/auto", {
+      page_indices: getSelectedIndices(),
+      auto_understand: true,
+      verify_qa: true,
+    })
   );
   $("btn-analyze").addEventListener("click", () =>
     triggerJob("/api/jobs/analyze", { page_indices: getSelectedIndices(), auto_understand: false, force: true })
@@ -1073,29 +1714,305 @@ function wireEvents() {
   $("btn-render").addEventListener("click", () =>
     triggerJob("/api/jobs/render", { page_indices: getSelectedIndices(), force: false })
   );
-  $("btn-toggle-lock").addEventListener("click", async () => {
-    if (!state.project) return;
-    const pg = state.project.pages[state.activeIndex];
-    if (!pg) return;
-    try {
-      const res = await api(`/api/project/pages/${state.activeIndex}/lock`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ locked: !pg.locked }),
-      });
-      state.project.pages[state.activeIndex] = res.page;
-      updatePageListItem(res.page);
-      selectActivePage(state.activeIndex);
-      setMessage(res.page.locked ? `已锁定 ${res.page.filename} 🔒（批量任务将跳过）` : `已解锁 ${res.page.filename}`);
-    } catch (err) {
-      setMessage(`锁定操作失败：${err.message}`, "", true);
-    }
-  });
+  $("btn-toggle-lock").addEventListener("click", () => togglePageLock(state.activeIndex));
 
   $("btn-roll-candidates").addEventListener("click", () => {
     if (!state.project) return;
     triggerJob("/api/jobs/candidates", { page_index: state.activeIndex, count: 4 });
   });
+
+  $("btn-open-candidates").addEventListener("click", () => openCandidateDialog());
+  $("btn-close-candidates").addEventListener("click", () => $("candidate-dialog").close());
+  $("candidate-dialog").addEventListener("close", () => {
+    state.candidateZoomIndex = null;
+    $("candidate-dialog").returnValue = "";
+  });
+  $("candidate-show-ref").addEventListener("change", (e) => {
+    state.candidateShowRef = Boolean(e.target.checked);
+    saveUiPrefs({ candidateShowRef: state.candidateShowRef });
+    renderCandidateDialog();
+  });
+  $("btn-candidate-layer").addEventListener("click", () => {
+    setOutputLayer(state.outputLayer === "clean" ? "final" : "clean", { persist: true });
+  });
+  $("btn-candidate-reroll").addEventListener("click", () => {
+    if (!state.project) return;
+    const targetIdx = state.candidateDialogPageIndex ?? state.activeIndex;
+    triggerJob("/api/jobs/candidates", { page_index: targetIdx, count: 4 });
+  });
+
+  $("btn-run-qa").addEventListener("click", () => {
+    if (!state.project) return;
+    const sel = getSelectedIndices();
+    const targets = sel.length ? sel : [state.activeIndex];
+    triggerJob("/api/jobs/qa", { page_indices: targets, max_reroll_candidates: 3 });
+  });
+
+  let castCache = { chapters: [], characters: [], conflict_count: 0 };
+
+  function openCastZoom(imgUrl, captionText) {
+    $("cast-zoom-img").src = imgUrl;
+    $("cast-zoom-caption").textContent = captionText;
+    $("cast-zoom-overlay").hidden = false;
+  }
+
+  function closeCastZoom() {
+    $("cast-zoom-overlay").hidden = true;
+    $("cast-zoom-img").removeAttribute("src");
+  }
+
+  function renderCastDialog() {
+    const list = $("cast-list");
+    if (!list) return;
+    list.replaceChildren();
+    const chFilter = $("cast-chapter-filter").value;
+    const hideExtras = $("cast-hide-extras").checked;
+    const onlyIssues = $("cast-conflict-only").checked;
+    const filtered = (castCache.characters || []).filter((c) => {
+      if (chFilter && !(c.chapter_ids || []).includes(chFilter)) return false;
+      if (hideExtras && c.is_minor_extra && c.gender_status !== "conflict" && !c.is_locked_override) return false;
+      if (onlyIssues && c.is_locked_override && c.gender_status !== "conflict") return false;
+      return true;
+    });
+    const extrasHiddenCount = (castCache.characters || []).filter((c) => c.is_minor_extra).length;
+    $("cast-summary").textContent =
+      `显示 ${filtered.length}/${(castCache.characters || []).length} 位 · 冲突 ${castCache.conflict_count || 0}` +
+      (hideExtras && extrasHiddenCount ? `（已隐藏 ${extrasHiddenCount} 个背景龙套）` : "");
+    if (!filtered.length) {
+      const empty = document.createElement("div");
+      empty.className = "muted small";
+      empty.textContent = "当前筛选条件下暂无角色。";
+      list.appendChild(empty);
+      return;
+    }
+
+    for (const ch of filtered) {
+      const card = document.createElement("article");
+      card.className = "cast-card";
+      card.dataset.conflict = ch.gender_status === "conflict" ? "true" : "false";
+
+      const head = document.createElement("div");
+      head.className = "cast-card-head";
+      const title = document.createElement("strong");
+      title.textContent = `${ch.canonical_name} (${ch.char_id})`;
+      const tags = document.createElement("div");
+      tags.className = "cast-tags";
+      if ((ch.chapter_titles || []).length) {
+        const tCh = document.createElement("span");
+        tCh.className = "badge";
+        tCh.textContent = ch.chapter_titles.join(" / ");
+        tags.appendChild(tCh);
+      }
+      if (ch.gender_status === "conflict") {
+        const tc = document.createElement("span");
+        tc.className = "badge verify-failed";
+        tc.textContent = "性别冲突";
+        tags.appendChild(tc);
+      }
+      if (ch.is_locked_override) {
+        const tl = document.createElement("span");
+        tl.className = "badge verify-verified";
+        tl.textContent = "🔒 已锁定";
+        tags.appendChild(tl);
+      }
+      head.append(title, tags);
+      card.appendChild(head);
+
+      if ((ch.evidence_quotes || []).length) {
+        const ev = document.createElement("div");
+        ev.className = "cast-evidence small muted";
+        ev.textContent = `原文证据：${ch.evidence_quotes.slice(0, 3).join(" / ")}`;
+        card.appendChild(ev);
+      }
+
+      const refs = Array.isArray(ch.sample_refs) ? ch.sample_refs : [];
+      if (refs.length) {
+        const thumbs = document.createElement("div");
+        thumbs.className = "cast-thumbs";
+        for (const ref of refs.slice(0, 4)) {
+          const wrap = document.createElement("div");
+          wrap.className = "cast-ref-item";
+
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "cast-thumb-btn";
+          btn.title = "点击放大查看原图";
+          const im = document.createElement("img");
+          im.src = ref.thumb_url || `/api/images/source/${ref.page_index}?thumb=1`;
+          im.alt = ref.label || `第 ${ref.page_index + 1} 页`;
+          im.loading = "lazy";
+          const cap = document.createElement("span");
+          cap.className = "cast-ref-label";
+          cap.dataset.solo = ref.is_solo ? "true" : "false";
+          cap.textContent = ref.label || `P${ref.page_index + 1}`;
+          btn.append(im, cap);
+          btn.addEventListener("click", () => {
+            openCastZoom(
+              ref.full_url || `/api/images/source/${ref.page_index}`,
+              `${ch.canonical_name} — ${ref.label || `P${ref.page_index + 1}`}`
+            );
+          });
+
+          const jumpBtn = document.createElement("button");
+          jumpBtn.type = "button";
+          jumpBtn.className = "btn-secondary cast-ref-jump";
+          jumpBtn.textContent = `跳到 P${ref.page_index + 1}`;
+          jumpBtn.addEventListener("click", () => {
+            closeCastZoom();
+            $("cast-dialog").close();
+            selectActivePage(ref.page_index);
+          });
+
+          wrap.append(btn, jumpBtn);
+          thumbs.appendChild(wrap);
+        }
+        card.appendChild(thumbs);
+      } else {
+        const noRef = document.createElement("div");
+        noRef.className = "cast-empty-refs";
+        noRef.textContent = "暂无独立正文出场格（未用封面或其他角色页冒充）";
+        card.appendChild(noRef);
+      }
+
+      const editorGrid = document.createElement("div");
+      editorGrid.className = "cast-editor-grid";
+
+      const controlsRow = document.createElement("div");
+      controlsRow.className = "cast-controls-row";
+
+      const genderSel = document.createElement("select");
+      genderSel.setAttribute("aria-label", `${ch.canonical_name} 性别`);
+      const gCur = String(ch.gender_and_pronouns || "").toLowerCase();
+      for (const [val, lbl] of [
+        ["female (she/her)", "女 (female / she)"],
+        ["male (he/him)", "男 (male / he)"],
+        ["futa/intersex (she/her)", "扶他/双性 (按原文设定)"],
+        ["unknown", "未知"],
+      ]) {
+        const opt = document.createElement("option");
+        opt.value = val;
+        opt.textContent = lbl;
+        if (val.startsWith("futa") && /futa|intersex|双性|扶他/.test(gCur)) opt.selected = true;
+        else if (val.startsWith("female") && /\bfemale\b|女/.test(gCur) && !/futa|intersex|双性|扶他/.test(gCur)) opt.selected = true;
+        else if (val.startsWith("male") && /\bmale\b|男/.test(gCur) && !/\bfemale\b|futa|intersex/.test(gCur)) opt.selected = true;
+        else if (val === "unknown" && !/\b(?:fe)?male\b|futa|intersex|男女/.test(gCur)) opt.selected = true;
+        genderSel.appendChild(opt);
+      }
+
+      const stageSel = document.createElement("select");
+      stageSel.setAttribute("aria-label", `${ch.canonical_name} 年龄段`);
+      for (const [val, lbl] of LIFE_STAGE_OPTIONS) {
+        const opt = document.createElement("option");
+        opt.value = val;
+        opt.textContent = lbl;
+        if ((ch.life_stage || "unknown") === val) opt.selected = true;
+        stageSel.appendChild(opt);
+      }
+
+      const saveBtn = document.createElement("button");
+      saveBtn.type = "button";
+      saveBtn.className = "btn-secondary";
+      saveBtn.textContent = "手动覆写并锁定 🔒";
+      saveBtn.addEventListener("click", async () => {
+        saveBtn.disabled = true;
+        try {
+          const res = await api(`/api/project/characters/${encodeURIComponent(ch.char_id)}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              fields: {
+                gender_and_pronouns: genderSel.value,
+                gender_status: genderSel.value === "unknown" ? "unknown" : "confirmed",
+                life_stage: stageSel.value,
+                appearance: appInput.value.trim(),
+              },
+              reason: "高级检查器人工锁定",
+              locked: true,
+            }),
+          });
+          state.project = res.project;
+          renderProject();
+          castCache = await api("/api/project/cast");
+          renderCastDialog();
+          setMessage(`已锁定角色档案：${ch.canonical_name} 🔒`);
+        } catch (err) {
+          setMessage(`保存角色档案失败：${err.message}`, "", true);
+        } finally {
+          saveBtn.disabled = false;
+        }
+      });
+
+      controlsRow.append(genderSel, stageSel, saveBtn);
+
+      const appLabel = document.createElement("label");
+      appLabel.className = "cast-appearance-label";
+      const appTitle = document.createElement("span");
+      appTitle.className = "field-label";
+      appTitle.textContent = "固有外貌特征（仅发型/五官/体型，勿写单页服装或场景）";
+      const appInput = document.createElement("textarea");
+      appInput.rows = 2;
+      appInput.value = ch.appearance || "";
+      appInput.placeholder = "例如：短黑发、棕眸、运动型高挑身材";
+      appInput.className = "cast-appearance-input";
+      appLabel.append(appTitle, appInput);
+
+      editorGrid.append(controlsRow, appLabel);
+      card.appendChild(editorGrid);
+      list.appendChild(card);
+    }
+  }
+
+  async function triggerResolveCast() {
+    if (!state.project) return;
+    await triggerJob("/api/jobs/resolve-cast", { char_ids: [] });
+    if ($("cast-dialog").open) {
+      $("cast-dialog").close();
+    }
+    setMessage("已启动 Agent 自动核验并消解角色冲突（完成后请查看日志或重新打开检查器）...");
+  }
+
+  $("btn-auto-resolve-cast").addEventListener("click", triggerResolveCast);
+  $("btn-dialog-resolve-cast").addEventListener("click", triggerResolveCast);
+  $("btn-close-cast-zoom").addEventListener("click", closeCastZoom);
+  $("cast-zoom-overlay").addEventListener("click", (e) => {
+    if (e.target === $("cast-zoom-overlay")) closeCastZoom();
+  });
+
+  $("btn-cast-review").addEventListener("click", async () => {
+    if (!state.project) return;
+    try {
+      castCache = await api("/api/project/cast");
+      const sel = $("cast-chapter-filter");
+      sel.replaceChildren();
+      const allOpt = document.createElement("option");
+      allOpt.value = "";
+      allOpt.textContent = "全部篇章";
+      sel.appendChild(allOpt);
+      for (const ch of castCache.chapters || []) {
+        const opt = document.createElement("option");
+        opt.value = ch.chapter_id;
+        opt.textContent = `${ch.chapter_id} · ${ch.title}`;
+        sel.appendChild(opt);
+      }
+      renderCastDialog();
+      $("cast-dialog").showModal();
+    } catch (err) {
+      setMessage(`加载角色档案失败：${err.message}`, "", true);
+    }
+  });
+  $("cast-dialog").addEventListener("cancel", (e) => {
+    if (!$("cast-zoom-overlay").hidden) {
+      e.preventDefault();
+      closeCastZoom();
+    }
+  });
+  $("btn-close-cast").addEventListener("click", () => {
+    closeCastZoom();
+    $("cast-dialog").close();
+  });
+  $("cast-chapter-filter").addEventListener("change", renderCastDialog);
+  $("cast-hide-extras").addEventListener("change", renderCastDialog);
+  $("cast-conflict-only").addEventListener("change", renderCastDialog);
 
   $("btn-rerender-current").addEventListener("click", () => {
     if (!state.project) return;
@@ -1113,17 +2030,24 @@ function wireEvents() {
 
   $("btn-retypeset-current").addEventListener("click", async () => {
     if (!state.project) return;
+    const targetPid = state.project.project_id;
+    const targetIdx = state.activeIndex;
     try {
       await saveProjectSettings();
       const lang = $("target-language").value;
-      const res = await api(`/api/project/pages/${state.activeIndex}/retypeset`, {
+      const res = await api(`/api/project/pages/${targetIdx}/retypeset`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ target_language: lang }),
       });
-      state.project.pages[state.activeIndex] = res.page;
-      state.outputLayer = "final";
-      selectActivePage(state.activeIndex);
+      if (!state.project || state.project.project_id !== targetPid) return;
+      state.project.pages[targetIdx] = res.page;
+      if (state.activeIndex === targetIdx) {
+        setOutputLayer("final", { persist: true });
+        selectActivePage(targetIdx);
+      } else {
+        updatePageListItem(res.page);
+      }
       setMessage(`已无 GPU 即时重排 (${lang})`, `${res.elapsed_typeset_s}s`);
     } catch (err) {
       setMessage(`即时重排失败：${err.message}`, "", true);
@@ -1132,7 +2056,9 @@ function wireEvents() {
 
   $("btn-save-bubbles-retypeset").addEventListener("click", async () => {
     if (!state.project) return;
-    const pg = state.project.pages[state.activeIndex];
+    const targetPid = state.project.project_id;
+    const targetIdx = state.activeIndex;
+    const pg = state.project.pages[targetIdx];
     const lang = $("target-language").value;
     const updated = (pg.bubbles || []).map((b) => ({
       ...b,
@@ -1146,24 +2072,31 @@ function wireEvents() {
       const flag = card.querySelector(".bubble-render-flag");
       if (flag) b.render = flag.checked;
       if (input) {
+        const prevVal = lang === "keep_original" ? (b.source_text || "") : ((b.translations && b.translations[lang]) || "");
+        if (input.value !== prevVal) b.user_edited = true;
         if (lang === "keep_original") b.source_text = input.value;
         else b.translations[lang] = input.value;
       }
     }
     try {
-      await api(`/api/project/pages/${state.activeIndex}/bubbles`, {
+      await api(`/api/project/pages/${targetIdx}/bubbles`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ bubbles: updated }),
       });
-      const res = await api(`/api/project/pages/${state.activeIndex}/retypeset`, {
+      const res = await api(`/api/project/pages/${targetIdx}/retypeset`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ target_language: lang }),
       });
-      state.project.pages[state.activeIndex] = res.page;
-      state.outputLayer = "final";
-      selectActivePage(state.activeIndex);
+      if (!state.project || state.project.project_id !== targetPid) return;
+      state.project.pages[targetIdx] = res.page;
+      if (state.activeIndex === targetIdx) {
+        setOutputLayer("final", { persist: true });
+        selectActivePage(targetIdx);
+      } else {
+        updatePageListItem(res.page);
+      }
       setMessage(`已保存译文并即时重排 (${lang})`, `${res.elapsed_typeset_s}s`);
     } catch (err) {
       setMessage(`保存重排失败：${err.message}`, "", true);
@@ -1177,9 +2110,11 @@ function wireEvents() {
 
   $("btn-save-prompt").addEventListener("click", async () => {
     if (!state.project) return;
+    const targetPid = state.project.project_id;
+    const targetIdx = state.activeIndex;
     const seedVal = $("page-seed").value.trim();
     try {
-      const data = await api(`/api/project/pages/${state.activeIndex}/prompt`, {
+      const data = await api(`/api/project/pages/${targetIdx}/prompt`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1188,7 +2123,8 @@ function wireEvents() {
           seed: seedVal ? parseInt(seedVal, 10) : null,
         }),
       });
-      state.project.pages[state.activeIndex] = data.page;
+      if (!state.project || state.project.project_id !== targetPid) return;
+      state.project.pages[targetIdx] = data.page;
       updatePageListItem(data.page);
       setMessage("已保存当前页提示词");
     } catch (err) {
@@ -1261,6 +2197,22 @@ function wireEvents() {
 
   document.addEventListener("keydown", (e) => {
     if (!state.project) return;
+    const candDlg = $("candidate-dialog");
+    if (candDlg?.open) {
+      if (state.candidateZoomIndex !== null && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+        const pg = state.project.pages[state.candidateDialogPageIndex ?? state.activeIndex];
+        const cands = pg?.candidates || [];
+        const pos = cands.findIndex((x) => x.index === state.candidateZoomIndex);
+        if (pos >= 0 && cands.length > 1) {
+          e.preventDefault();
+          const delta = e.key === "ArrowRight" ? 1 : -1;
+          state.candidateZoomIndex = cands[(pos + delta + cands.length) % cands.length].index;
+          renderCandidateDialog();
+        }
+      }
+      return;
+    }
+    if (document.querySelector("dialog[open]")) return;
     const tag = e.target.tagName;
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
     if (e.key === "ArrowDown" || e.key === "j") {
@@ -1275,13 +2227,15 @@ function wireEvents() {
 
 async function init() {
   setupDialogLightDismissFallback();
+  applyLocalUiPrefs();
   wireEvents();
   connectEvents();
   await Promise.all([loadStylesAndLanguages(), loadConfig(), refreshHealth()]);
+  applyServerDefaultPrefsIfNeeded();
   const existing = await api("/api/project");
   if (existing.project) {
     state.project = existing.project;
-    state.activeIndex = pickInitialPageIndex(existing.project);
+    restoreProjectUiState(existing.project);
     renderProject();
   }
   if (!state.healthTimer) {

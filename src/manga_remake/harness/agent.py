@@ -38,7 +38,7 @@ Operating Discipline (Code-Enforced 3-Phase GPU Handoff Protocol):
 2. **Phase 2 (RENDER) — ComfyUI Hot-VRAM Batch + Auto Unload**: Call `render_pages_batch_gpu(page_indices=[...])` ONCE for the whole batch. It enforces the Pre-Render Director Gate, unloads LLM VRAM, renders every panel (ComfyUI manages its own GPU lease) while persisting per-panel PNG artifacts, then calls `POST /free` to unload ComfyUI VRAM before returning control to AUDIT phase!
 3. **Phase 3 (AUDIT) — Structured Visual Audit & Single-Panel Repair**: Call `audit_page_panels` or `inspect_page_image` / `inspect_panel_crop` on rendered outputs. For pure text defects, call `retypeset_page_cpu` (0 GPU). For defective visual panels, call `repair_panels_gpu(page_index=..., panel_indices=[...])` to re-render ONLY bad panels (bounded by repair budget).
 4. **Evidence-Grounded Completion**: `finish_task` verifies real inspected/audited outputs; unverified pages CANNOT be marked done.
-5. **Visual Ground-Truth & Chapter Isolation**: Rely on `query_book_memory(section="context_slice")` (exact `char_id` and `scene_id`) and actual artwork (`inspect_panel_crop` / `inspect_page_image`). NEVER invent outfits, bib numbers, or gender from covers or other chapters.
+5. **Visual Ground-Truth & Chapter Isolation**: Rely on `query_book_memory(section="context_slice")` (exact `char_id` and `scene_id`) and actual artwork (`inspect_panel_crop` / `inspect_page_image`). NEVER invent outfits, attributes, or gender from covers or other chapters.
 
 Note: `page_index` arguments are 0-based (human page 1 = index 0, page 3 = index 2, page 4 = index 3). Only `scan_book_pages(page_range)` uses 1-based range strings like `'1-8'`.
 """
@@ -235,6 +235,9 @@ class MangaRemakeHarness:
                         "plan_page",
                         "update_page_prompt",
                         "update_panel_plan",
+                        "translate_page_bubbles",
+                        "update_page_bubbles",
+                        "retypeset_page_cpu",
                         "render_pages_batch_gpu",
                         "repair_panels_gpu",
                     ):
@@ -325,6 +328,9 @@ class MangaRemakeHarness:
                         message=f"[Turn {turn}/{run_state.phase}] 调用工具: {tc_name}({json.dumps(tc_args, ensure_ascii=False)[:120]})",
                     )
 
+                    if tc_name == "render_pages_batch_gpu":
+                        run_state.phase = "RENDER"
+
                     result = await registry.call(tc_name, tc_args, allowed=run_state.allowed_tools())
                     obs_payload = {
                         "ok": result.ok,
@@ -367,48 +373,89 @@ class MangaRemakeHarness:
                     )
 
                     # Deterministic phase transitions & verification state tracking.
-                    if result.ok:
-                        if tc_name in (
-                            "scan_book_pages",
-                            "update_book_memory",
-                            "update_character_profile",
-                            "plan_page",
-                            "update_page_prompt",
-                            "update_panel_plan",
-                            "update_page_bubbles",
-                            "translate_page_bubbles",
-                            "retypeset_page_cpu",
-                            "repair_panels_gpu",
-                        ):
-                            run_state.bump_state()
-                        if tc_name == "render_pages_batch_gpu":
-                            run_state.phase = "AUDIT"
-                            run_state.bump_state()
-                        elif tc_name == "inspect_page_image":
-                            layer_arg = str(tc_args.get("layer") or "source").lower()
-                            if layer_arg in ("clean", "final"):
-                                run_state.record_inspected_output(int(tc_args["page_index"]))
-                        elif tc_name == "inspect_panel_crop":
-                            layer_arg = str(tc_args.get("layer") or "rendered").lower()
-                            if layer_arg in ("clean", "rendered"):
-                                run_state.record_inspected_output(int(tc_args["page_index"]))
-                        elif tc_name == "audit_page_panels":
-                            p_idx_aud = int(tc_args["page_index"])
-                            failed_p = list(result.data.get("failed_panels") or [])
-                            if not failed_p:
-                                run_state.record_verified_page(p_idx_aud)
-                            else:
-                                run_state.pending_panels = [f"{p_idx_aud}:{p}" for p in failed_p]
+                    if tc_name in ("scan_book_pages", "update_book_memory", "update_character_profile") and result.ok:
+                        run_state.bump_state(page_index=None)
+                    elif tc_name in (
+                        "plan_page",
+                        "update_page_prompt",
+                        "update_panel_plan",
+                        "update_page_bubbles",
+                        "translate_page_bubbles",
+                        "retypeset_page_cpu",
+                        "repair_panels_gpu",
+                    ) and result.ok:
+                        eff_p = int(tc_args["page_index"]) if tc_args.get("page_index") is not None else None
+                        run_state.bump_state(page_index=eff_p)
+
+                    if tc_name == "render_pages_batch_gpu":
+                        run_state.phase = "AUDIT" if result.ok else "PREPARE"
+                        req_idxs = tc_args.get("page_indices") or (
+                            [tc_args["page_index"]] if tc_args.get("page_index") is not None else []
+                        )
+                        if req_idxs:
+                            for ri in req_idxs:
+                                run_state.bump_state(page_index=int(ri))
+                        else:
+                            run_state.bump_state(page_index=None)
+                    elif result.ok and tc_name == "inspect_page_image":
+                        layer_arg = str(tc_args.get("layer") or "source").lower()
+                        if layer_arg in ("clean", "final"):
+                            run_state.record_inspected_output(int(tc_args["page_index"]))
+                    elif result.ok and tc_name == "inspect_panel_crop":
+                        layer_arg = str(tc_args.get("layer") or "rendered").lower()
+                        if layer_arg in ("clean", "rendered"):
+                            run_state.record_inspected_output(int(tc_args["page_index"]))
+                    elif tc_name == "audit_page_panels" and result.data.get("page_index") is not None:
+                        p_idx_aud = int(result.data["page_index"])
+                        failed_p = list(result.data.get("failed_panels") or [])
+                        uncertain_p = list(result.data.get("uncertain_panels") or [])
+                        if result.ok and bool(result.data.get("all_passed")):
+                            run_state.pending_panels = [
+                                x for x in run_state.pending_panels if not x.startswith(f"{p_idx_aud}:")
+                            ]
+                            run_state.record_verified_page(p_idx_aud)
+                        else:
+                            run_state.revoke_verified_page(p_idx_aud)
+                            other = [x for x in run_state.pending_panels if not x.startswith(f"{p_idx_aud}:")]
+                            run_state.pending_panels = other + [
+                                f"{p_idx_aud}:{p}" for p in (failed_p or uncertain_p or [0])
+                            ]
 
                     for img_path in result.image_paths:
                         if Path(img_path).exists():
                             pending_images.append((result.summary, img_path))
 
                     if result.data.get("__finish__"):
+                        from ..artifacts import evaluate_page_verification
+
                         claimed = [int(x) for x in (result.data.get("verified_pages") or [])]
                         ok_finish, real_verified = run_state.can_finish(claimed_pages=claimed)
+                        # Cross-check live verification against current disk artifacts & plan hashes.
+                        live_verified: list[int] = []
+                        m_live = self.pipeline.manifest
+                        for pidx in real_verified:
+                            if 0 <= pidx < len(m_live.pages):
+                                st_live, _reasons = evaluate_page_verification(
+                                    m_live.pages[pidx],
+                                    m_live,
+                                    lang=m_live.target_language,
+                                )
+                                if st_live == "verified":
+                                    live_verified.append(pidx)
+                        if len(live_verified) != len(real_verified) or (
+                            claimed and set(claimed) - set(live_verified)
+                        ):
+                            ok_finish = False
+                        real_verified = live_verified
                         verified_pages = real_verified
-                        if ok_finish:
+                        if pending_images:
+                            status = "needs_review"
+                            run_state.phase = "NEEDS_REVIEW"
+                            final_summary = (
+                                f"[Unviewed images downgraded to needs_review] {result.summary} "
+                                f"(pending_images={len(pending_images)})"
+                            )
+                        elif ok_finish:
                             status = "done"
                             run_state.phase = "DONE"
                             final_summary = result.summary

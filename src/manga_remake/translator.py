@@ -11,8 +11,9 @@ from pydantic import BaseModel, Field
 from .llm_client import LocalVLMClient, encode_image_for_vlm
 from .memory import ContextSlice
 from .styles import LANGUAGE_NAMES
+from .text_regions import box_iou as _bbox_iou, normalize_bbox_shared
 
-BubbleType = Literal["speech", "thought", "narration", "sfx"]
+BubbleType = Literal["speech", "thought", "narration", "screen_text", "sfx"]
 TextOrientation = Literal["vertical", "horizontal"]
 
 _TRAD_CHARS = set("這為說沒灘澤瀨練學賽個們會來時還過後關裡點廣機體變對與從經無發應動開頭問實長門業進聲")
@@ -108,6 +109,12 @@ class BubbleItem(BaseModel):
     source_text: str = ""
     translations: dict[str, str] = Field(default_factory=dict)
     render: bool = True
+    user_edited: bool = False
+
+    def has_translation(self, lang: str) -> bool:
+        if not lang or lang == "keep_original":
+            return bool(self.source_text.strip())
+        return bool((self.translations.get(lang) or "").strip())
 
     def text_for_language(self, lang: str) -> str:
         if not lang or lang == "keep_original":
@@ -116,42 +123,8 @@ class BubbleItem(BaseModel):
 
 
 def normalize_bbox(raw_bbox: Any) -> list[float] | None:
-    """Normalize [x1, y1, x2, y2] from either 0..1000 or 0..1 coordinates into clamped [0..1]."""
-    if not isinstance(raw_bbox, (list, tuple)) or len(raw_bbox) != 4:
-        return None
-    try:
-        vals = [float(v) for v in raw_bbox]
-    except (TypeError, ValueError):
-        return None
-
-    scale = 1000.0 if max(abs(v) for v in vals) > 1.5 else 1.0
-    x1, y1, x2, y2 = (max(0.0, min(1.0, v / scale)) for v in vals)
-    if x2 < x1:
-        x1, x2 = x2, x1
-    if y2 < y1:
-        y1, y2 = y2, y1
-
-    w = x2 - x1
-    h = y2 - y1
-    area = w * h
-    if w < 0.015 or h < 0.015 or area > 0.28:
-        return None
-    return [round(x1, 4), round(y1, 4), round(x2, 4), round(y2, 4)]
-
-
-def _bbox_iou(a: list[float], b: list[float]) -> float:
-    ix1 = max(a[0], b[0])
-    iy1 = max(a[1], b[1])
-    ix2 = min(a[2], b[2])
-    iy2 = min(a[3], b[3])
-    iw = max(0.0, ix2 - ix1)
-    ih = max(0.0, iy2 - iy1)
-    inter = iw * ih
-    if inter <= 0.0:
-        return 0.0
-    area_a = max(1e-9, (a[2] - a[0]) * (a[3] - a[1]))
-    area_b = max(1e-9, (b[2] - b[0]) * (b[3] - b[1]))
-    return inter / (area_a + area_b - inter)
+    """Normalize [x1, y1, x2, y2] using shared text_regions contract."""
+    return normalize_bbox_shared(raw_bbox, min_w=0.012, min_h=0.012, max_area=0.35)
 
 
 def clean_bubbles(raw_items: list[dict[str, Any]], target_language: str) -> list[BubbleItem]:
@@ -169,7 +142,9 @@ def clean_bubbles(raw_items: list[dict[str, Any]], target_language: str) -> list
 
         btype_raw = str(raw.get("bubble_type", "speech")).strip().lower()
         btype: BubbleType = (
-            btype_raw if btype_raw in ("speech", "thought", "narration", "sfx") else "speech"  # type: ignore[assignment]
+            btype_raw
+            if btype_raw in ("speech", "thought", "narration", "screen_text", "sfx")
+            else "speech"  # type: ignore[assignment]
         )
         ori_raw = str(raw.get("orientation", "")).strip().lower()
         if ori_raw in ("vertical", "horizontal"):
@@ -236,12 +211,18 @@ async def extract_and_translate_bubbles(
     skip_translation = same_lang or is_zh_variant_pair(detected_source_language, target_language)
     need_translation = bool(target_language and target_language != "keep_original" and not skip_translation)
 
+    src_norm = _normalize_lang_code(detected_source_language)
+    reading_order = (
+        "left-to-right, top-to-bottom"
+        if src_norm in ("en", "ko")
+        else "top-to-bottom, right-to-left (or left-to-right when the page uses LTR layout)"
+    )
     system_prompt = (
         "You are a precision manga letterer, OCR specialist, and literary translator. "
-        "Detect EVERY dialogue speech bubble, thought bubble, and narration box on this manga page "
-        "in standard Japanese manga reading order (top-to-bottom, right-to-left). "
+        "Detect EVERY dialogue speech bubble, thought bubble, narration box, and on-screen text message "
+        f"on this page in natural reading order ({reading_order}). "
         "CRITICAL COORDINATE FORMAT: Output `bbox_1000: [x1, y1, x2, y2]` on a 0..1000 integer scale "
-        "matching the outer boundary of each speech bubble/narration box (NOT just a single line of text!). "
+        "matching the outer boundary of each individual text container (do NOT merge two separate bubbles/messages into one box!). "
         "Exclude pure decorative background art, logos, and floating hand-drawn SFX onomatopoeia (do NOT emit SFX bubbles). "
         "Respond strictly with a single valid JSON object."
     )

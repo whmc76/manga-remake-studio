@@ -74,10 +74,30 @@ class ContextManager:
                         if part.get("type") == "text":
                             total += len(str(part.get("text", "")))
                         elif part.get("type") == "image_url":
-                            total += 256
+                            total += 2000
             for tc in msg.get("tool_calls") or []:
                 total += len(json.dumps(tc, ensure_ascii=False))
         return total
+
+    def estimate_tokens(self, image_token_budget: int = 512) -> int:
+        """Estimate token usage across text and inline multimodal image parts."""
+        text_chars = 0
+        images = 0
+        for msg in self.messages:
+            content = msg.get("content")
+            if isinstance(content, str):
+                text_chars += len(content)
+            elif isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict):
+                        if part.get("type") == "text":
+                            text_chars += len(str(part.get("text", "")))
+                        elif part.get("type") == "image_url":
+                            images += 1
+            for tc in msg.get("tool_calls") or []:
+                text_chars += len(json.dumps(tc, ensure_ascii=False))
+        # Conservative ~2.5 chars/token heuristic covering mixed CJK + English JSON.
+        return int(text_chars / 2.5) + images * max(128, image_token_budget)
 
     def _safe_tail_start(self) -> int:
         """Find a tail cut index that never splits an assistant tool_calls message from its tool results."""

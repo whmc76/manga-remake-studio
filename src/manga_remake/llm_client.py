@@ -64,12 +64,26 @@ _VALID_DEFECT_CODES = {
     "WRONG_ENVIRONMENT",
     "WARDROBE_DRIFT",
     "POSE_OR_PROP_LOSS",
+    "STYLE_DRIFT_CARTOON",
+    "ANATOMY_DEFECT",
+    "EXPOSURE_DARK",
+    "PLAN_HALLUCINATION",
     "TEXT_OVERFLOW",
+    "TEXT_MISSING",
     "TRANSLATION_ERROR",
+    "COMPOSITE_ERROR",
     "LAYOUT_ERROR",
     "UNCERTAIN",
 }
-_TEEN_STAGE_MARKERS = ("high school", "high-school", "teen", "schoolgirl", "schoolboy", "高中", "16", "17", "15", "jk")
+_VALID_DEFECT_ORIGINS = {
+    "layout",
+    "memory",
+    "plan",
+    "render",
+    "composite",
+    "typeset",
+    "uncertain",
+}
 
 
 _UNCENSORED_MODEL_MARKERS = (
@@ -99,6 +113,8 @@ class VLMContextOverflowError(RuntimeError):
 class PagePlan(BaseModel):
     page_role: PageRole = "story"
     page_type: str = "story"
+    proposed_page_role: str = ""
+    classification_dispute: str = ""
     chapter_id: str = ""
     scene_id: str = ""
     dialogue_read: list[str] = Field(default_factory=list)
@@ -127,24 +143,15 @@ def _coerce_transition(raw_t: Any) -> str:
 
 
 def _normalize_bubble_boxes(raw_boxes: Any) -> list[list[float]]:
+    from .text_regions import normalize_bbox_shared
+
     out: list[list[float]] = []
     if not isinstance(raw_boxes, list):
         return out
     for item in raw_boxes:
-        if not isinstance(item, (list, tuple)) or len(item) != 4:
-            continue
-        try:
-            x1, y1, x2, y2 = (float(v) for v in item)
-        except (TypeError, ValueError):
-            continue
-        if max(abs(x1), abs(y1), abs(x2), abs(y2)) > 1.5:
-            x1, y1, x2, y2 = x1 / 1000.0, y1 / 1000.0, x2 / 1000.0, y2 / 1000.0
-        x1 = max(0.0, min(1.0, x1))
-        y1 = max(0.0, min(1.0, y1))
-        x2 = max(0.0, min(1.0, x2))
-        y2 = max(0.0, min(1.0, y2))
-        if x2 > x1 + 0.01 and y2 > y1 + 0.01:
-            out.append([round(x1, 4), round(y1, 4), round(x2, 4), round(y2, 4)])
+        norm = normalize_bbox_shared(item, min_w=0.012, min_h=0.012, max_area=0.35)
+        if norm is not None:
+            out.append(norm)
     return out
 
 
@@ -253,26 +260,15 @@ def _parse_page_plan_dict(
         if actual_indices != expected_indices or any(not (p.edit_prompt or "").strip() for p in panel_breakdown):
             return None
 
-    has_teen_char = any(
-        ch.life_stage == "high_school_student"
-        or any(tok in f"{ch.age_and_life_stage} {ch.affiliation_or_role}".lower() for tok in _TEEN_STAGE_MARKERS)
-        for ch in context_slice.characters
-    )
-    all_male_panels = bool(panel_breakdown) and all(p.subject_gender == "male" for p in panel_breakdown)
-    anti_aging_neg = (
-        ", middle-aged woman, mature older face, aged skin, harsh aging wrinkles, 30s woman"
-        if (has_teen_char and not all_male_panels)
-        else ""
-    )
-    sfx_neg = (
-        ", tattoo, red tattoo, body paint, skin markings, printed logo, fabric emblem, underwear emblem, "
-        "kana, japanese text, chinese text, sound effects, sfx, speech bubble, graphic overlay, motion lines, scissors"
+    # Do NOT derive panel negatives from the whole chapter's cast (prevents cross-character contamination).
+    overlay_neg = (
+        ", floating speech bubble, dialogue text, sound effect calligraphy"
         if text_mode != TextMode.PRESERVE_ORIGINAL_BUBBLES
         else ""
     )
     quality_neg = (
-        "mutated hands, extra fingers, fused limbs, waxy plastic skin, blurry faces, "
-        f"altered body proportions, flattened silhouette, slimmed down physique{anti_aging_neg}{sfx_neg}"
+        "mutated hands, extra fingers, fused limbs, blurry faces, "
+        f"altered body proportions{overlay_neg}"
     )
     neg_raw = ",".join(
         p.strip()
@@ -286,16 +282,29 @@ def _parse_page_plan_dict(
         for k, v in (raw.get("color_decisions") or {}).items()
         if str(k).strip() and str(v).strip()
     }
-    chapter_id = str(raw.get("chapter_id") or "").strip() or (
-        context_slice.chapter.chapter_id if context_slice.chapter else ""
-    )
-    scene_id = str(raw.get("scene_id") or "").strip() or (
-        context_slice.scenes[0].scene_id if context_slice.scenes else ""
-    )
+    raw_role_str = str(raw.get("page_role") or "").strip()
+    proposed_role = _coerce_role(raw_role_str) if raw_role_str else ""
+    dispute = str(raw.get("classification_dispute") or "").strip()
+    # Keep authoritative context_slice page_role / chapter_id unless unset.
+    eff_role = context_slice.page_role or role
+    if eff_role in ("cover", "frontispiece", "chapter_title", "credits", "extra", "blank"):
+        chapter_id = ""
+        scene_id = ""
+    else:
+        chapter_id = (
+            context_slice.chapter.chapter_id
+            if context_slice.chapter
+            else str(raw.get("chapter_id") or "").strip()
+        )
+        scene_id = str(raw.get("scene_id") or "").strip() or (
+            context_slice.scenes[0].scene_id if context_slice.scenes else ""
+        )
 
     return PagePlan(
-        page_role=role,
-        page_type=role,
+        page_role=eff_role,
+        page_type=eff_role,
+        proposed_page_role=proposed_role if (proposed_role and proposed_role != eff_role) else "",
+        classification_dispute=dispute,
         chapter_id=chapter_id,
         scene_id=scene_id,
         dialogue_read=[
@@ -336,11 +345,13 @@ def _coerce_env(raw: Any) -> str:
     val = str(raw or "unknown").strip().lower()
     if val in _VALID_ENV:
         return val
-    if "out" in val and "in" in val:
+    has_out = bool(re.search(r"\b(?:outdoor|outdoors|exterior)\b|室外|屋外|戸外", val))
+    has_in = bool(re.search(r"\b(?:indoor|indoors|interior)\b|室内|屋内", val))
+    if has_out and has_in:
         return "mixed"
-    if "out" in val or "beach" in val or "street" in val or "sky" in val:
+    if has_out:
         return "outdoor"
-    if "in" in val or "office" in val or "room" in val or "gym" in val:
+    if has_in:
         return "indoor"
     return "unknown"
 
@@ -349,13 +360,16 @@ def _coerce_subject_gender(raw: Any) -> str:
     val = str(raw or "unknown").strip().lower()
     if val in _VALID_SUBJECT_GENDERS:
         return val
-    if "mixed" in val or "both" in val or ("male" in val and "female" in val):
+    has_mixed = bool(re.search(r"\b(?:mixed|both)\b", val))
+    has_female = bool(re.search(r"\b(?:female|woman|girl)\b|女", val))
+    has_male = bool(re.search(r"\b(?:male|man|boy)\b|男", val))
+    if has_mixed or (has_female and has_male):
         return "mixed"
-    if "female" in val or "woman" in val or "girl" in val:
+    if has_female:
         return "female"
-    if "male" in val or "man" in val or "boy" in val:
+    if has_male:
         return "male"
-    if "none" in val or "empty" in val or "object" in val or "scenery" in val:
+    if re.search(r"\b(?:none|empty|object|scenery)\b", val):
         return "none"
     return "unknown"
 
@@ -368,20 +382,23 @@ def _coerce_attr_status(raw: Any) -> AttributeStatus:
 
 
 def _coerce_life_stage(raw: Any) -> LifeStage:
-    val = str(raw or "unknown").strip().lower().replace("-", "_").replace(" ", "_")
-    if val in _VALID_LIFE_STAGES:
-        return val  # type: ignore[return-value]
-    if "high" in val or "teen" in val or "student" in val or "jk" in val:
-        return "high_school_student"
-    if "middle" in val:
-        return "middle_aged"
-    if "young" in val:
+    raw_norm = str(raw or "unknown").strip().lower().replace("-", "_").replace(" ", "_")
+    if raw_norm in _VALID_LIFE_STAGES:
+        return raw_norm  # type: ignore[return-value]
+    val = re.sub(r"[-_]+", " ", str(raw or "unknown").strip().lower())
+    if re.search(r"\b(?:university|college|undergrad|undergraduate)\b|大学|大學", val):
         return "young_adult"
-    if "child" in val or "kid" in val:
+    if re.search(r"\b(?:high school|highschool|teen|teenager|schoolgirl|schoolboy)\b|高中|高校", val):
+        return "high_school_student"
+    if re.search(r"\b(?:middle aged|middleage)\b|中年", val):
+        return "middle_aged"
+    if re.search(r"\b(?:young adult|twenties|early 20s)\b|青年", val):
+        return "young_adult"
+    if re.search(r"\b(?:child|kid|elementary|grade school)\b|儿童|兒童|小学", val):
         return "child"
-    if "elder" in val or "old" in val:
+    if re.search(r"\b(?:elderly|senior|old man|old woman)\b|老年|老人", val):
         return "elderly"
-    if "adult" in val:
+    if re.search(r"\badult\b|成人|成年", val):
         return "adult"
     return "unknown"
 
@@ -598,15 +615,26 @@ class LocalVLMClient:
         return info["base_url"], info["active_model"]
 
     async def unload_vram(self) -> bool:
-        """Best-effort VRAM release before handing GPU to ComfyUI batch rendering."""
+        """Verify LLM VRAM release before handing the GPU to ComfyUI batch rendering."""
         info = await self.probe()
         if not info["ok"]:
             return False
         base_url: str = info["base_url"]
         model_id: str = info["active_model"]
-        # local-inference (:30500) unloads router weights before returning each response.
         if ":30500" in base_url:
-            return True
+            root = base_url.removesuffix("/v1")
+            try:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(5.0)) as client:
+                    resp = await client.get(f"{root}/gpu/status")
+                    if resp.status_code != 200:
+                        return False
+                    data = resp.json()
+                    for item in data.get("active") or []:
+                        if isinstance(item, dict) and item.get("internal", False):
+                            return False
+                    return True
+            except Exception:
+                return False
         if ":11434" in base_url and model_id:
             ollama_root = base_url.removesuffix("/v1")
             try:
@@ -618,7 +646,8 @@ class LocalVLMClient:
                     return resp.status_code == 200
             except Exception:
                 return False
-        return True
+        # Generic remote/unverified OpenAI endpoint: cannot confirm local GPU VRAM release.
+        return False
 
     async def chat_json(
         self,
@@ -808,26 +837,12 @@ class LocalVLMClient:
 
         expected_indices = [idx for idx, _, _, _ in normalized_chunk]
         system_prompt = (
-            "You are a forensic manga editor performing an objective, evidence-only inventory of a book or anthology. "
-            "Record ONLY visible facts and verbatim dialogue; separate visible people from people merely mentioned in dialogue. "
-            "CRITICAL: Full-color covers, anthology covers showing characters from multiple unrelated stories, "
-            "table-of-contents pages, and pinup frontispieces MUST be classified as 'cover' or 'frontispiece' — "
-            "NEVER as 'story'. Do NOT merge cover outfits or bib numbers onto story pages! "
-            "STRICT GENDER NEUTRALITY & MANGA VISUAL GRAMMAR: NEVER infer identity or gender from short hair, slender art, "
-            "clothing, occupation, or posture alone! In monochrome Japanese manga, male characters (students, photographers, "
-            "otaku, fans) are often drawn slender with eyes shadowed/hidden under bangs, minimalist/no eyelashes, completely flat chest, "
-            "and loose crewneck sweatshirt + trousers. Do NOT invent a bust or call a flat-chested character 'female'! "
-            "If visual + dialogue evidence is insufficient, return gender_hint='unknown' rather than guessing 'female'! "
-            "ENVIRONMENT EVIDENCE RULE: Do NOT misread sports net mesh or wire fencing against bright sky as enclosed indoor tile walls; "
-            "distinguish confirmed indoor/outdoor cues objectively. "
-            "BRIGHT WELL-LIT INDOOR EXPOSURE RULE: Monochrome manga screentone does NOT mean lights-off darkness! Default ALL ordinary "
-            "indoor rooms (school corridors, clubrooms, classrooms, storage/equipment rooms, locker rooms, bedrooms, hotel rooms) to "
-            "bright ceiling lights ON or bright natural daylight with clean wall/skin readability — NEVER write 'dim overhead bulb', "
-            "'dim interior', 'low-key', or 'deep shadowed corners' unless explicitly night outdoors or blackout. "
-            "HOWEVER, on OFFICIAL COLOR PAGES (marked [OFFICIAL COLOR PAGE]), you MUST extract EVERY visible "
-            "character's EXACT official color palette (PURE COLORS & TRIM ONLY — e.g. 'vivid orange with pale gray trim', "
-            "NEVER garment cut names like 'halter singlet' or 'long tank'!) into `color_palette_observations` — "
-            "labeling which story/character each observation belongs to so anthology stories stay strictly separated! "
+            "You are a forensic manga archivist performing an objective, evidence-only inventory. "
+            "Record ONLY visible facts and verbatim dialogue; separate visible people from people merely mentioned. "
+            "Classify covers, frontispieces, chapter titles, credits, and extras strictly as non-story roles. "
+            "Never guess gender, age, or identity without visual or dialogue evidence; preserve 'unknown' when ambiguous. "
+            "On pages marked [COLOR PAGE], record observed colors and trim per visible subject/story inside "
+            "`color_palette_observations` without inventing unshown garments or merging separate stories. "
             "Respond strictly with a single valid JSON object."
         )
 
@@ -852,13 +867,13 @@ class LocalVLMClient:
                     "1. Exact 0-based `page_index` matching the list above.\n"
                     "2. `page_role`: one of cover | frontispiece | chapter_title | story | credits | extra | blank.\n"
                     "3. `chapter_hint`: story title/chapter name (keep separate stories in an anthology distinct!).\n"
-                    "4. `scene_hint`: concise scene tag (if top & bottom panels switch locations, name both like 'beach_volleyball -> office').\n"
-                    "5. `is_scene_transition`: true if location/time/outfit changes mid-page OR from the previous page.\n"
-                    "6. `dialogue_snippets`: verbatim key dialogue lines read character-by-character from speech bubbles in the original script (do NOT translate or guess phonetically; max 10 items).\n"
-                    "7. `visible_outfits`: exact clothing CUT, hairstyle, and objective visible anatomy ONLY. Only note bust/curves on figures where female bust anatomy is UNAMBIGUOUSLY drawn; for flat-chested characters explicitly write 'flat chest' and NEVER invent a bust! Leave gender as 'unknown' if ambiguous.\n"
-                    "8. `visible_environment`: exact location, indoor vs outdoor ('outdoor | indoor | mixed | unknown'), and ground/background materials based on visual + plot cues (e.g. transparent volleyball net mesh/wire fencing against bright sky is NOT an enclosed indoor tile wall; record ambiguity if unclear).\n"
+                    "4. `scene_hint`: concise scene tag (note intra-page transitions if present).\n"
+                    "5. `is_scene_transition`: true if location, time, or outfit changes mid-page or from previous page.\n"
+                    "6. `dialogue_snippets`: verbatim dialogue lines read from speech regions (max 10 items).\n"
+                    "7. `visible_outfits`: objective visible clothing, hairstyle, and anatomy only; leave unknown if unclear.\n"
+                    "8. `visible_environment`: visible location, indoor/outdoor/mixed/unknown, materials, and lighting.\n"
                     "9. `beat_summary`: concise 1-2 sentence plot/action summary.\n"
-                    "10. `color_palette_observations`: REQUIRED on [OFFICIAL COLOR PAGE] pages (empty list on monochrome pages). List exact official colors per story/character, e.g. 'Cracked Crystal / Akira Kase: hair=jet black short crop, eyes=dark brown, skin=sun-kissed tan, beach volleyball top=<exact primary color + trim>, briefs=<exact color>, blazer=<exact color>, ribbon=<exact color>'. NEVER merge colors across two different stories!\n"
+                    "10. `color_palette_observations`: on [COLOR PAGE] pages only, record pure colors/trim per story/subject.\n"
                     "11. `person_observations`: structured list of actually visible people (one entry per distinct visible figure on this page, NOT people merely mentioned in dialogue): `observation_id`, `visible_traits`, `clothing`, `action`, `identity_hint`, `gender_hint` ('male' | 'female' | 'unknown').\n"
                     "12. `evidence`: short objective visual/dialogue quotes backing key observations (`evidence_id`, `source`: 'visual'|'dialogue', `observation`, `quote`).\n\n"
                     "Return JSON with exactly these keys:\n"
@@ -1027,11 +1042,9 @@ class LocalVLMClient:
         system_prompt = (
             "You are a concise forensic manga archivist scanning a batch of pages. "
             "Record ONLY visible facts and verbatim short dialogue quotes. "
-            "Keep covers/frontispieces/TOC strictly distinct from story pages. "
-            "NEVER guess gender='female' from short hair or slender art; use 'unknown' if ambiguous "
-            "(flat-chested shadowed-eye fan/blackmailer = 'male' or 'unknown'). "
-            "Mark `flags` whenever a page needs deep inspection: "
-            "'identity', 'gender', 'boundary', 'transition', 'palette'. "
+            "Keep non-story roles (cover, frontispiece, chapter_title, credits, extra, blank) distinct from story pages. "
+            "Use 'unknown' whenever gender, age, or identity is not directly evidenced. "
+            "Mark `flags` when deeper inspection is warranted: 'identity', 'gender', 'boundary', 'transition', 'palette'. "
             "Respond strictly with ONE compact JSON object."
         )
         user_content: list[dict[str, Any]] = [
@@ -1046,11 +1059,11 @@ class LocalVLMClient:
                     '      "i": 0,\n'
                     '      "role": "cover|frontispiece|chapter_title|story|credits|extra|blank",\n'
                     '      "chapter": "short story title if known",\n'
-                    '      "scenes": ["outdoor_beach", "indoor_office"],\n'
+                    '      "scenes": ["scene_tag"],\n'
                     '      "cut": "none|page|intra_page",\n'
                     '      "beat": "<=20 words summary",\n'
                     '      "people": [["id", "traits", "outfit", "name_or_role", "male|female|unknown"]],\n'
-                    '      "quotes": ["<=3 short verbatim quotes (school/name/age/plot clues)"],\n'
+                    '      "quotes": ["<=3 short verbatim quotes"],\n'
                     '      "flags": ["identity|gender|boundary|transition|palette"]\n'
                     "    }\n"
                     "  ],\n"
@@ -1168,16 +1181,15 @@ class LocalVLMClient:
         payload = [n.model_dump(exclude_none=True) for n in sorted(page_notes, key=lambda x: x.page_index)]
         system_prompt = (
             "You are a narrative & visual continuity architect performing a BOUNDED WINDOW REDUCE. "
-            f"You receive notes covering pages including read-only neighbors, but you MUST emit authoritative "
-            f"records ONLY for CORE pages [{core_start}..{core_end}] (0-based inclusive). "
+            f"You receive notes including read-only neighbors, and must emit authoritative records ONLY "
+            f"for CORE pages [{core_start}..{core_end}] (0-based inclusive). "
             "RULES:\n"
-            "1. Keep non-story pages (cover, frontispiece, chapter_title, credits, extra) OUTSIDE story scenes.\n"
-            "2. Separate anthology stories into distinct chapters; NEVER merge two unrelated stories.\n"
-            "3. Assign every character ONLY their active chapter_ids in this window; extract exact official colors "
-            "from color_palette_observations (PURE colors/trim only, never garment cut names!).\n"
-            "4. Entity resolution: separate school/org vs personal name (e.g. '西澤高的加瀨晶' -> school='西澤高', char='加瀨晶 / Akira Kase'); "
-            "keep high-school age/life_stage accurate and flag ambiguous/shadowed-eye male characters honestly (`gender_status`).\n"
-            "5. If a page contains an intra-page transition (e.g. beach -> office), emit TWO SceneRecords covering that page.\n"
+            "1. Keep non-story pages (cover, frontispiece, chapter_title, credits, extra, blank) outside story scenes.\n"
+            "2. Separate distinct stories in an anthology into separate chapters.\n"
+            "3. Assign every character only active `chapter_ids`; copy only evidenced pure color/trim observations "
+            "into `canonical_palette` without inventing unshown garments.\n"
+            "4. Keep organization/affiliation names separate from personal names; mark ambiguous gender/life_stage honestly as 'unknown' or 'conflict'.\n"
+            "5. If a page contains an intra-page location change, emit separate SceneRecords covering that page.\n"
             f"6. Emit up to 12 concise glossary entries with translations for: {', '.join(langs)}.\n"
             "7. Respond strictly with ONE valid JSON object."
         )
@@ -1324,25 +1336,17 @@ class LocalVLMClient:
         notes_payload = [n.model_dump() for n in sorted(page_notes, key=lambda x: x.page_index)]
 
         system_prompt = (
-            "You are a narrative & visual continuity architect building an authoritative BookMemory JSON "
+            "You are a narrative & visual continuity architect building a chapter-isolated BookMemory JSON "
             "from per-page scan notes. "
-            "STRICT ISOLATION RULES:\n"
-            "1. Keep non-story pages (cover, frontispiece, chapter_title, credits, extra) OUTSIDE story scenes.\n"
-            "2. If this is an anthology with multiple stories, separate them into distinct chapters with exact "
-            "0-based [start_page, end_page] bounds.\n"
-            "3. Assign every character ONLY the `chapter_ids` where they ACTUALLY appear in story pages — "
-            "NEVER mix a cover-only character from story B into story A!\n"
-            "4. Keep physical `appearance` strictly separate from `wardrobe_by_scene` (keyed by `scene_id`) and `canonical_palette` (official colors). Record exact drawn physique/body proportions objectively in `appearance` (bust/chest volume, waist-to-hip ratio, hip/thigh fullness, shoulder width, muscular definition, posture) — NEVER euphemize distinctive curves or musculature to 'average build'.\n"
-            "4b. Aggregate ALL `color_palette_observations` from official color pages (`is_color_page=true`) into each matching character's `canonical_palette` dict (keys like `hair`, `eyes`, `skin`, `beach_top`, `beach_bottoms`, `blazer`, `ribbon`). Record PURE COLORS & TRIM ONLY (e.g. 'vivid orange with pale gray neckband and hem trim') — NEVER write garment cut names like 'halter singlet', 'long tank', or 'one-piece' into `canonical_palette` because individual story panels may have different cuts (e.g. midriff-baring crop)! Match strictly by story/character — NEVER borrow a color from another story in an anthology, and NEVER invent monochrome 'grey' if an official color page reveals the real color!\n"
-            "4c. ENTITY RESOLUTION & AGE DEDUCTION RULE: Carefully parse school/org names vs personal names from dialogue (e.g. '西澤高的加瀨晶' means school='西澤高 / Nishizawa High' + student='加瀨晶 / Akira Kase' — NEVER fuse them into '西澤晶' or split her into two characters!). Deduce EVERY character's `age_and_life_stage`, `affiliation_or_role`, and `evidence_quotes` strictly from dialogue/uniform/grade clues (e.g. '升上二年级', '同学', school blazer -> '16-17yo Japanese high school 2nd-year student (youthful teenage face, NOT adult/middle-aged)'). NEVER label a high-school student as 'early 20s' or 'adult woman'!\n"
-            "4d. CROSS-PAGE GENDER & CAST AUDIT: Cross-check characters appearing across consecutive pages of the same indoor/dialogue scene using `person_observations`, `visible_traits`, clothing, and dialogue role. In monochrome Japanese manga, a slender short-haired character with shadowed/hidden eyes under bangs, flat chest, no eyelashes, boxy crewneck sweatshirt/trousers, or acting as a fan/photographer/blackmailer demanding 'fan service' is typically MALE — mark `gender_status='confirmed' | 'provisional' | 'unknown' | 'conflict'` honestly! Unify recurring characters as ONE profile instead of inventing a duplicate phantom character from a single-page misread!\n"
-            "4e. STRUCTURED LIFE STAGE: Populate `life_stage` ('child | high_school_student | young_adult | adult | middle_aged | elderly | unknown') plus optional `age_min`/`age_max` ONLY when backed by evidence.\n"
-            "5. PLOT-DRIVEN PHYSICAL WORLD REASONING RULE: Infer every scene's indoor/outdoor lighting and background materials from the STORY PREMISE and physical common sense (e.g. beach volleyball is ALWAYS an outdoor sunlit white-sand sport; square/diamond grids behind players are translucent volleyball net mesh or wire fencing against bright sky — NEVER dark indoor bathroom/pool tile walls!). If a single page contains an intra-page scene transition (e.g. outdoor beach volleyball top -> indoor office school uniform bottom), create TWO SceneRecords whose page ranges both include that page.\n"
-            "6. Build a clean multilingual `glossary` (proper nouns, school names, character names, coaches, sports/terms) "
-            f"with translations for: {', '.join(langs)}.\n"
-            "CONCISE JSON RULE: Keep every summary/description concise (<= 25 words), include at most 12 core glossary entries, "
-            "and omit anonymous background extras/crowd members.\n"
-            "Respond strictly with a single valid JSON object."
+            "RULES:\n"
+            "1. Keep non-story pages (cover, frontispiece, chapter_title, credits, extra, blank) outside story scenes.\n"
+            "2. Separate distinct anthology stories into distinct chapters with exact 0-based [start_page, end_page] bounds.\n"
+            "3. Assign each character only `chapter_ids` where they actually appear in story pages.\n"
+            "4. Keep intrinsic physical `appearance` separate from `wardrobe_by_scene` (keyed by `scene_id`) and `canonical_palette` (color evidence only).\n"
+            "5. Separate organizations/affiliations from personal names; populate `life_stage`, `gender_status`, `age_min`/`age_max` only when backed by evidence (use 'unknown' or 'conflict' otherwise).\n"
+            "6. If a single page spans multiple distinct locations, emit a SceneRecord for each.\n"
+            f"7. Emit up to 12 concise glossary entries with translations for: {', '.join(langs)}.\n"
+            "Respond strictly with ONE valid JSON object."
         )
 
         user_text = (
@@ -1353,69 +1357,11 @@ class LocalVLMClient:
             "{\n"
             '  "book_title": "",\n'
             '  "source_language": "zh-CN | zh-TW | ja | en | ko | mixed",\n'
-            '  "is_anthology": true,\n'
-            '  "chapters": [\n'
-            "    {\n"
-            '      "chapter_id": "ch1",\n'
-            '      "title": "story title",\n'
-            '      "start_page": 2,\n'
-            '      "end_page": 7,\n'
-            '      "genre_and_tone": "",\n'
-            '      "summary": "",\n'
-            '      "setting_summary": ""\n'
-            "    }\n"
-            "  ],\n"
-            '  "scenes": [\n'
-            "    {\n"
-            '      "scene_id": "ch1_s1_beach",\n'
-            '      "chapter_id": "ch1",\n'
-            '      "start_page": 2,\n'
-            '      "end_page": 3,\n'
-            '      "location": "outdoor beach volleyball stadium",\n'
-            '      "indoor_or_outdoor": "outdoor",\n'
-            '      "ground_and_props": "bright white beach sand, volleyball net, bleachers",\n'
-            '      "lighting_and_atmosphere": "bright natural sunlight, sharp outdoor sky light",\n'
-            '      "wardrobe_rules": "two-piece midriff-baring beach volleyball uniform (sports top + bikini-cut bottoms)",\n'
-            '      "summary": ""\n'
-            "    }\n"
-            "  ],\n"
-            '  "characters": [\n'
-            "    {\n"
-            '      "char_id": "akira_kase",\n'
-            '      "canonical_name": "加濑晶 / Akira Kase",\n'
-            '      "aliases": ["加瀬晶", "加瀨同學"],\n'
-            '      "chapter_ids": ["ch1"],\n'
-            '      "gender_and_pronouns": "female (she/her)",\n'
-            '      "gender_status": "confirmed | provisional | unknown | conflict",\n'
-            '      "life_stage": "high_school_student",\n'
-            '      "age_and_life_stage": "16-17yo Japanese high school 2nd-year student (youthful teenage face, NOT mature/middle-aged)",\n'
-            '      "age_min": 16,\n'
-            '      "age_max": 17,\n'
-            '      "affiliation_or_role": "Nishizawa High School beach volleyball player",\n'
-            '      "evidence_quotes": ["西澤高的加瀨晶", "升上二年級的時候"],\n'
-            '      "speech_style": "athletic, composed, slightly guarded",\n'
-            '      "appearance": "short cropped dark hair, dark sharp eyes, exact physique proportions (bust/chest volume, waist-to-hip ratio, hip/thigh fullness, shoulder width, muscular definition — physical traits ONLY, never average build)",\n'
-            '      "canonical_palette": {\n'
-            '        "hair": "jet black",\n'
-            '        "eyes": "dark brown",\n'
-            '        "skin": "warm sun-kissed tan",\n'
-            '        "beach_top": "exact color from official color page",\n'
-            '        "beach_bottoms": "exact color from official color page"\n'
-            '      },\n'
-            '      "wardrobe_by_scene": {\n'
-            '        "ch1_s1_beach": "two-piece midriff-baring beach volleyball sports top + bikini-cut bottoms",\n'
-            '        "ch1_s2_office": "high school blazer, white dress shirt, ribbon tie, pleated skirt"\n'
-            "      }\n"
-            "    }\n"
-            "  ],\n"
-            '  "glossary": [\n'
-            "    {\n"
-            '      "source_term": "西澤高",\n'
-            '      "category": "org",\n'
-            '      "translations": {"zh-CN": "西泽高", "en": "Nishizawa High"},\n'
-            '      "notes": "high school"\n'
-            "    }\n"
-            "  ]\n"
+            '  "is_anthology": false,\n'
+            '  "chapters": [{"chapter_id": "ch1", "title": "", "start_page": 0, "end_page": 0, "genre_and_tone": "", "summary": "", "setting_summary": ""}],\n'
+            '  "scenes": [{"scene_id": "ch1_s1", "chapter_id": "ch1", "start_page": 0, "end_page": 0, "location": "", "indoor_or_outdoor": "outdoor|indoor|mixed|unknown", "ground_and_props": "", "lighting_and_atmosphere": "", "wardrobe_rules": "", "summary": ""}],\n'
+            '  "characters": [{"char_id": "char_1", "canonical_name": "", "aliases": [], "chapter_ids": ["ch1"], "gender_and_pronouns": "", "gender_status": "confirmed|provisional|unknown|conflict", "life_stage": "child|high_school_student|young_adult|adult|middle_aged|elderly|unknown", "age_and_life_stage": "", "age_min": null, "age_max": null, "affiliation_or_role": "", "evidence_quotes": [], "speech_style": "", "appearance": "", "canonical_palette": {}, "wardrobe_by_scene": {}}],\n'
+            '  "glossary": [{"source_term": "", "category": "character|place|org|term|other", "translations": {}, "notes": ""}]\n'
             "}"
         )
 
@@ -1565,51 +1511,14 @@ class LocalVLMClient:
         )
 
         system_prompt = (
-            "You are a precision film-translation director writing 1:1 PIXEL-LOCKED edit prompts for NoctQ_V4. "
-            "THIS IS NOT CREATIVE REWRITING — IT IS FAITHFUL 1:1 RE-RENDERING OF <image1>. "
-            "When numbered panel crop images ([Panel 1 Crop], [Panel 2 Crop], ...) are provided, "
-            "`panel_breakdown[i]` MUST describe ONLY `[Panel i+1 Crop]` pixel-by-pixel in EXACT order! "
-            "NEVER reorder panels, NEVER borrow characters/outfits/settings from another panel!\n"
-            "PLOT-DRIVEN PHYSICAL WORLD REASONING: Reason about every panel's setting from the chapter plot & physical common sense "
-            "BEFORE interpreting linework! Beach volleyball is ALWAYS bright sunlit outdoor white-sand court — square/diamond grids "
-            "behind players are translucent volleyball net mesh or wire fencing against bright sky/sand, NEVER dark indoor pool/bathroom tile walls! "
-            "Every panel belonging to the same `scene_group` MUST share consistent outdoor/indoor daylight exposure and color temperature.\n"
-            "CHARACTER AGE & IDENTITY LOCK: Always read `Age/Stage (STRICT)` and `Affiliation/Role` from `BookMemory`. "
-            "When a character is a high school student, explicitly describe them as a youthful 16-17yo Japanese high school student "
-            "with fresh teenage facial structure — NEVER write 'early 20s', 'adult woman', or render a middle-aged face!\n"
-            "INDEPENDENT PANEL GENDER & CAST AUDIT: For EVERY attached [Panel k Crop], independently verify WHO is actually drawn (`actors`: exact `char_id` from BookMemory `[char_id=...]` + `resolution`: 'confirmed|provisional|unknown', plus readable `characters_in_panel`) "
-            "and their biological gender (`subject_gender`: 'male' | 'female' | 'mixed' | 'none' | 'unknown'). "
-            "In monochrome Japanese manga, hidden/shadowed eyes under bangs + flat chest + loose sweatshirt/trousers + no eyelashes + fan/photographer/blackmailer role = MALE, even if a noisy `BookMemory` guessed 'female'! "
-            "When `BookMemory` contradicts the panel's drawn anatomy, OVERRIDE `BookMemory` and explicitly write masculine descriptors "
-            "('young Japanese man / teenage high school boy, flat chest, masculine jaw and brow, NOT female') in that panel's `edit_prompt`!\n"
-            "PANEL CONTINUITY & TRANSITIONS: For each panel, assign `scene_group` (e.g. 'outdoor_beach_court' vs 'indoor_clubroom'), "
-            "`transition_from_prev` (start | continuous_action | same_scene_angle_cut | time_skip | hard_scene_cut), and `continuity_note` "
-            "BEFORE writing `edit_prompt`. Panels linked by `continuous_action` or `same_scene_angle_cut` MUST keep identical lighting/exposure/location; "
-            "panels marked `hard_scene_cut` or `time_skip` explicitly state the new location, lighting, and outfit change.\n"
-            "CONCISE 1:1 EDIT PROMPT RULE (60-115 words per panel): Every panel `edit_prompt` MUST open with: "
-            "'Faithfully re-render <image1> 1:1 as a cinematic live-action 35mm movie still. Keep the EXACT camera angle/tilt, "
-            "character positions, poses, limb/hand placement, facial expression, gaze direction, hairstyle, clothing cut "
-            "(e.g. midriff-baring crop vs full top), and background geometry of <image1> unchanged — replace ONLY "
-            "black-and-white manga ink/screentones with photorealistic film photography.' "
-            "Then state ONLY the missing monochrome-to-photo facts: (1) true lighting & real materials (distinguish net mesh vs wall), "
-            "(2) PURE COLORS/TRIM from `BookMemory.Official Color Palette` (NEVER override the drawn garment cut or change a "
-            "midriff-baring crop into a long singlet!), (3) exact gender/age/hair length/serious-vs-smiling expression/facing direction "
-            "of the person(s) ACTUALLY drawn (never draw an off-screen person mentioned in dialogue!), "
-            "(4) exact drawn body silhouette/proportions without slimming or flattening, and (5) keep key foreground props "
-            "(airborne volleyball, spectators behind railing, foreground skirt edge) while removing speech bubbles/text/speed lines. "
-            "SFX & ONOMATOPOEIA ERASURE RULE: Whenever floating Japanese/Chinese hand-drawn sound effects (e.g. する, ぴく, パチン, "
-            "diamond SFX boxes, tremble marks) overlap bare skin, clothing, or hands, explicitly instruct clean erasure into bare "
-            "unmarked skin, plain solid fabric, or empty hands — NEVER describe SFX ink strokes as tattoos, red marks, fabric emblems, or held tools like scissors! "
-            "BRIGHT WELL-LIT INDOOR EXPOSURE RULE: Monochrome screentone does NOT mean lights-off darkness! Default ALL ordinary indoor rooms "
-            "(school corridors, clubrooms, classrooms, storage/equipment rooms, locker rooms, bedrooms, hotel rooms) to bright ceiling lights ON "
-            "or bright natural daylight unless explicitly night outdoors or blackout; NEVER write 'dim overhead bulb', 'dim interior', 'low-key', "
-            "or 'deep shadowed corners' for ordinary indoor scenes! "
-            "STRICT ANATOMY INTEGRITY RULE: Preserve complete, naturally connected limbs, hands, and feet strictly faithful to <image1>. "
-            "NEVER write 'flat chest' for busty characters or contradict <image1>'s drawn anatomy/proportions! "
-            "CLOTHING / NUDITY STRICT FIDELITY RULE: Inspect <image1> directly for EVERY panel — NEVER strip clothes off a clothed character "
-            "(NEVER inherit 'nude' or 'undressed' from previous pages' rolling context when <image1> shows shirts, blazers, skirts, underwear, or sportswear!) "
-            "and NEVER invent clothing over bare skin. "
-            "Your negative_prompt MUST NEVER contradict what is visible on the page. "
+            "Observe each numbered source region independently.\n"
+            "Record only visible subjects, spatial relationships, actions, clothing state, props, "
+            "environment, and lighting directly depicted in <image1>. Preserve ambiguity ('unknown').\n"
+            "Use the supplied registry only to resolve supported identities and missing color evidence; "
+            "never introduce objects, rooms, clothing changes, or people from memory when not drawn.\n"
+            "Return only the supplied panel_index values and permitted registry IDs (use null for unresolved actors).\n"
+            "Apply the requested target style and text policy without altering source-visible facts.\n"
+            "Do not alter page_role or chapter_id owned by the registry; put disagreements in classification_dispute.\n"
             "Respond strictly with a single valid JSON object."
         )
 
@@ -1642,57 +1551,52 @@ class LocalVLMClient:
                 panel_crop_parts.append({"type": "image_url", "image_url": {"url": crop_uri}})
 
         user_prompt = (
-            f"Page {page_index + 1} of {total_pages} (0-based page_index={page_index}).\n"
+            f"Page {page_index + 1} of {total_pages} (0-based page_index={page_index}, authoritative_role={context_slice.page_role}).\n"
             f"Target style: {target_style}\n"
             f"{f'Casting hint: {style.casting_hint}' if style.casting_hint else ''}\n"
             f"{f'Lighting hint: {style.lighting_hint}' if style.lighting_hint else ''}\n"
-            f"Text / Bubble rendering rule: {text_rule}\n"
+            f"Text / Overlay policy: {text_rule}\n"
             f"{ref_note}\n"
             f"{panel_layout_hint}"
-            f"{f'Additional director guidance / repair instructions: {extra_guidance.strip()}\n' if extra_guidance.strip() else ''}"
-            f"{f'\nBookMemory Context Slice:\n{context_text}\n' if context_text else ''}\n"
-            "Think step-by-step inside the JSON fields in this EXACT order before writing edit_prompt:\n"
-            "1. `page_role` (cover | frontispiece | chapter_title | story | credits | extra | blank)\n"
-            "2. `chapter_id` and primary `scene_id` (matching the active BookMemory slice if applicable)\n"
-            "3. `dialogue_read`: list of visible dialogue lines read verbatim from the page\n"
-            "4. `panel_breakdown`: EXACTLY one object per detected panel crop in the EXACT attached order (DO NOT REORDER!). "
-            "For each panel FIRST decide `scene_group`, `transition_from_prev` (`start | continuous_action | same_scene_angle_cut | time_skip | hard_scene_cut`), "
-            "and `continuity_note` from story logic; THEN write a CONCISE 60-115 word 1:1 `edit_prompt` starting with 'Faithfully re-render <image1> 1:1 as ...' "
-            "— enforce exact character age (e.g. 16-17yo high school girl, NOT adult/middle-aged!), plot-grounded outdoor/indoor lighting (net mesh vs tile wall!), "
-            "do NOT turn serious expressions into smiles, do NOT omit foreground arms/props/spectators, and do NOT change the drawn garment cut! "
-            "Explicitly erase any floating SFX calligraphy/diamond boxes/tremble marks back into clean unmarked skin, plain fabric, or empty hands (never tattoos, logos, or scissors).\n"
-            "5. `color_decisions`: locked PURE color mapping dict inheriting from BookMemory's `Official Color Palette` "
-            "(NEVER leave garments as 'grey' when an official color page gives the true color, and omit garment cut names!)\n"
-            "6. `edit_prompt`: concise 1:1 full-page fallback prompt (80-160 words) describing each panel accurately.\n"
-            "7. `negative_prompt`: comma-separated artifacts/wrong mediums to avoid (include mutated hands, extra fingers, fused limbs, waxy plastic skin, blurry faces, altered body proportions, flattened silhouette, slimmed down physique, smiling when serious, changed pose; ZERO conflicts with panel_breakdown!).\n\n"
+            f"{f'Director guidance / repair instructions: {extra_guidance.strip()}\n' if extra_guidance.strip() else ''}"
+            f"{f'\nRegistry & Context Slice:\n{context_text}\n' if context_text else ''}\n"
+            "Think step-by-step inside the JSON fields:\n"
+            "1. Keep `page_role`, `chapter_id` matching the authoritative registry (use `classification_dispute` if you disagree).\n"
+            "2. List visible `dialogue_read` and normalized `bubble_boxes` [[x1,y1,x2,y2], ...] (0..1).\n"
+            "3. For `panel_breakdown`, output one object per supplied region index describing only what is visibly drawn in that region.\n"
+            "   Use `char_id: null, resolution: 'unknown'` for any unresolved figure; never invent registry IDs.\n"
+            "4. Put evidenced color notes in `color_decisions` without changing drawn garment cuts.\n"
+            "5. Write concise `edit_prompt` faithful to `<image1>` and the requested target style.\n"
+            "6. Write `negative_prompt` without contradicting visible elements.\n\n"
             "Return JSON with exact keys:\n"
             "{\n"
             '  "page_role": "story",\n'
+            '  "classification_dispute": "",\n'
             '  "chapter_id": "",\n'
             '  "scene_id": "",\n'
             '  "dialogue_read": [],\n'
-            '  "bubble_boxes": [[0.10, 0.05, 0.22, 0.18]],\n'
+            '  "bubble_boxes": [],\n'
             '  "panel_breakdown": [\n'
             "    {\n"
             '      "panel_index": 1,\n'
-            '      "scene_id": "exact scene_id from BookMemory if applicable",\n'
-            '      "actors": [{"char_id": "exact char_id from BookMemory", "resolution": "confirmed | provisional | unknown"}],\n'
+            '      "scene_id": null,\n'
+            '      "actors": [{"char_id": null, "resolution": "unknown"}],\n'
             '      "location": "",\n'
-            '      "indoor_or_outdoor": "outdoor",\n'
+            '      "indoor_or_outdoor": "outdoor | indoor | mixed | unknown",\n'
             '      "ground_material": "",\n'
             '      "lighting": "",\n'
             '      "characters_and_outfits": [],\n'
-            '      "characters_in_panel": ["canonical name or role of character(s) ACTUALLY drawn in this panel only"],\n'
+            '      "characters_in_panel": [],\n'
             '      "subject_gender": "female | male | mixed | none | unknown",\n'
             '      "action": "",\n'
-            '      "scene_group": "outdoor_beach_court",\n'
+            '      "scene_group": "",\n'
             '      "transition_from_prev": "start | continuous_action | same_scene_angle_cut | time_skip | hard_scene_cut",\n'
-            '      "continuity_note": "1 sentence explaining spatial/action link or hard cut from previous panel",\n'
-            '      "edit_prompt": "Faithfully re-render <image1> 1:1 as ..."\n'
+            '      "continuity_note": "",\n'
+            '      "edit_prompt": ""\n'
             "    }\n"
             "  ],\n"
             '  "color_decisions": {},\n'
-            '  "scene_summary": "concise 1-2 sentence summary in Chinese",\n'
+            '  "scene_summary": "",\n'
             '  "characters_present": [],\n'
             '  "edit_prompt": "",\n'
             '  "negative_prompt": ""\n'
@@ -1753,17 +1657,19 @@ class LocalVLMClient:
         text_rule = text_mode_prompt_instruction(text_mode)
         img_side = max_side or min(self.max_image_side, 1024)
 
-        # Deduplicate BookMemory context lines across pages in this batch to stay compact.
-        shared_ctx_lines: list[str] = []
-        seen_ctx: set[str] = set()
+        # Isolate context strictly PER PAGE (never merge pages from different chapters into one shared block).
+        per_page_ctx_blocks: list[str] = []
         for item in batch_items:
+            idx = int(item["page_index"])
             sl: ContextSlice = item["context_slice"]
-            for ln in sl.to_prompt_text(target_language).splitlines():
-                key = ln.strip()
-                if key and key not in seen_ctx:
-                    seen_ctx.add(key)
-                    shared_ctx_lines.append(ln)
-        shared_ctx = "\n".join(shared_ctx_lines[:120])
+            ch_label = sl.chapter.chapter_id if sl.chapter else "non_story"
+            ctx_body = sl.to_prompt_text(target_language).strip()
+            if ctx_body:
+                per_page_ctx_blocks.append(
+                    f"[Context for page_index={idx} (#{idx + 1}/{total_pages}, role={sl.page_role}, chapter={ch_label})]\n"
+                    f"{ctx_body}"
+                )
+        per_page_ctx = "\n\n".join(per_page_ctx_blocks)
 
         page_specs: list[str] = []
         user_content: list[dict[str, Any]] = []
@@ -1780,56 +1686,48 @@ class LocalVLMClient:
 
         ref_note = (
             "Scene reference anchors (<image2>) may be attached at render time ONLY for matching framing; "
-            "each panel edit_prompt MUST preserve 100% of its own <image1> framing/pose/composition."
+            "each edit_prompt must preserve its own <image1> framing and composition."
             if has_style_ref
             else ""
         )
         system_prompt = (
-            "You are a precision film-translation director generating 1:1 PIXEL-LOCKED remake plans for a BATCH "
-            "of consecutive manga pages in ONE call. Keep continuity across pages in the batch! "
-            "CRITICAL: For every page that lists N panels [P1:[...], ...], `panel_breakdown` MUST have EXACTLY N "
-            "entries with matching `panel_index` (1..N) and non-empty `edit_prompt` starting with "
-            "'Faithfully re-render <image1> 1:1 as ...'. "
-            "Infer outdoor/indoor lighting from plot & common sense (beach volleyball = sunlit outdoor sand + translucent net mesh, NOT indoor tile walls). "
-            "Verify every panel's biological gender & high-school age independently (shadowed-eye flat-chest fan/blackmailer = MALE, NOT female!). "
-            "Explicitly erase floating SFX calligraphy/diamond boxes into clean bare skin, plain fabric, or empty hands (never scissors/tattoos/emblems). "
-            "BRIGHT WELL-LIT INDOOR EXPOSURE RULE: Default ALL ordinary indoor rooms (corridors, clubrooms, storage rooms, locker rooms, bedrooms, hotel rooms) to bright ceiling lights ON or bright daylight — NEVER write 'dim overhead bulb', 'dim interior', 'low-key', or 'deep shadowed corners' unless explicitly night outdoors or blackout! "
-            "STRICT ANATOMY INTEGRITY RULE: Preserve complete intact limbs/hands/feet faithful to <image1>; NEVER write 'flat chest' for busty characters or contradict drawn anatomy! "
-            "CLOTHING / NUDITY STRICT FIDELITY RULE: Inspect <image1> directly for EVERY panel — NEVER strip clothes off a clothed character "
-            "(NEVER inherit 'nude' or 'undressed' from previous pages' rolling context when <image1> shows shirts, blazers, skirts, underwear, or sportswear!) "
-            "and NEVER invent clothing over bare skin. "
-            "Include normalized `bubble_boxes` [[x1,y1,x2,y2], ...] (0..1) giving rough speech-bubble locations only (do NOT invent OCR text!). "
-            "FORBID phrases like 'manga layout' or 'comic layout' in `edit_prompt` — always open full-page `edit_prompt` with "
-            "'Convert <image1> 1:1 into authentic cinematic 35mm live-action movie stills (completely replace all 2D manga line art and drawn faces with real human actors): ...' "
-            "Keep each panel `edit_prompt` concise (40-75 words) so the whole batch JSON fits cleanly. "
+            "Observe each numbered source page and region independently.\n"
+            "Use each page's own [Context for page_index=...] block strictly for that page; "
+            "never share characters, scenes, or outfits across different chapters.\n"
+            "Record only visible subjects, spatial relationships, actions, clothing state, props, "
+            "environment, and lighting. Preserve ambiguity ('unknown').\n"
+            "Return only supplied region IDs and permitted registry IDs (null for unresolved actors).\n"
+            "Apply the requested target style and text policy without altering source-visible facts.\n"
+            "Keep each page's edit_prompt concise and faithful to <image1>. "
             "Respond strictly with ONE valid JSON object."
         )
 
         header = (
-            f"Batch of {len(batch_items)} manga pages (0-based page_index):\n"
+            f"Batch of {len(batch_items)} pages (0-based page_index):\n"
             + "\n".join(page_specs)
             + f"\n\nTarget style: {target_style}\n"
             + f"{f'Casting hint: {style.casting_hint}\n' if style.casting_hint else ''}"
             + f"{f'Lighting hint: {style.lighting_hint}\n' if style.lighting_hint else ''}"
-            + f"Text / Bubble rule: {text_rule}\n"
+            + f"Text / Overlay policy: {text_rule}\n"
             + f"{ref_note}\n"
             + (f"Extra guidance: {extra_guidance.strip()}\n" if extra_guidance.strip() else "")
-            + (f"\nShared BookMemory Context:\n{shared_ctx}\n" if shared_ctx else "")
+            + (f"\nPer-Page Isolated Context:\n{per_page_ctx}\n" if per_page_ctx else "")
             + "\nReturn JSON with exact top-level key `pages`:\n"
             "{\n"
             '  "pages": [\n'
             "    {\n"
-            '      "page_index": 2,\n'
+            '      "page_index": 0,\n'
             '      "page_role": "story",\n'
+            '      "classification_dispute": "",\n'
             '      "chapter_id": "",\n'
             '      "scene_id": "",\n'
             '      "dialogue_read": [],\n'
-            '      "bubble_boxes": [[0.10, 0.05, 0.22, 0.18]],\n'
+            '      "bubble_boxes": [],\n'
             '      "panel_breakdown": [\n'
             "        {\n"
             '          "panel_index": 1,\n'
-            '          "scene_id": "",\n'
-            '          "actors": [{"char_id": "", "resolution": "confirmed | provisional | unknown"}],\n'
+            '          "scene_id": null,\n'
+            '          "actors": [{"char_id": null, "resolution": "unknown"}],\n'
             '          "location": "",\n'
             '          "indoor_or_outdoor": "outdoor | indoor | mixed | unknown",\n'
             '          "ground_material": "",\n'
@@ -1841,13 +1739,13 @@ class LocalVLMClient:
             '          "scene_group": "",\n'
             '          "transition_from_prev": "start | continuous_action | same_scene_angle_cut | time_skip | hard_scene_cut",\n'
             '          "continuity_note": "",\n'
-            '          "edit_prompt": "Faithfully re-render <image1> 1:1 as ..."\n'
+            '          "edit_prompt": ""\n'
             "        }\n"
             "      ],\n"
             '      "color_decisions": {},\n'
-            '      "scene_summary": "concise Chinese summary",\n'
+            '      "scene_summary": "",\n'
             '      "characters_present": [],\n'
-            '      "edit_prompt": "concise full-page fallback prompt",\n'
+            '      "edit_prompt": "",\n'
             '      "negative_prompt": ""\n'
             "    }\n"
             "  ]\n"
@@ -1898,17 +1796,41 @@ class LocalVLMClient:
         rendered_crop: bytes,
         expected_facts: dict[str, Any],
         panel_index: int = 1,
+        style_id: str = "cinematic_live_action",
+        style_directive: str = "",
     ) -> PanelAudit:
-        """Post-render visual audit comparing source manga crop vs rendered crop against expected facts."""
-        src_uri = encode_bytes_for_vlm(source_crop, max_side=640, quality=86)
-        ren_uri = encode_bytes_for_vlm(rendered_crop, max_side=640, quality=88)
+        """Root-cause visual audit comparing SOURCE vs EXPECTED_PLAN vs RENDERED under the active style."""
+        is_full_page = panel_index == 0
+        src_uri = encode_bytes_for_vlm(source_crop, max_side=896 if is_full_page else 640, quality=86)
+        ren_uri = encode_bytes_for_vlm(rendered_crop, max_side=896 if is_full_page else 640, quality=88)
+        scope_desc = "full multi-panel page" if is_full_page else "single panel"
+        src_label = "[SOURCE Full Page]" if is_full_page else "[SOURCE Panel Crop]"
+        ren_label = "[RENDERED Full Page]" if is_full_page else "[RENDERED Panel Crop]"
+        style_note = (
+            f"Target medium/style: {style_id}"
+            + (f" ({style_directive[:200]})" if style_directive else "")
+            + ". Evaluate style adherence ONLY against this requested style — NEVER penalize anime, oil, watercolor, "
+            "noir, night scenes, or non-human subjects for not being bright live-action photos."
+        )
         system_prompt = (
-            "You are a strict visual QA critic for manga-to-film adaptation. Compare the SOURCE manga panel "
-            "against the RENDERED panel and the expected structured facts. Report ONLY concrete visible defects: "
-            "WRONG_CHARACTER (wrong gender, face, or identity swap — especially male drawn as female or vice versa!), "
-            "AGE_STAGE_DRIFT (teenager drawn middle-aged or wrong age), WRONG_ENVIRONMENT (outdoor beach drawn indoor or vice versa), "
-            "WARDROBE_DRIFT (wrong garment cut or major color mismatch), POSE_OR_PROP_LOSS (missing key prop/wrong pose), "
-            "LAYOUT_ERROR (severe crop/distortion), or UNCERTAIN. Respond strictly with one JSON object."
+            f"You are a strict visual QA critic evaluating one {scope_desc}. {style_note}\n"
+            "Answer three independent questions before assigning defects:\n"
+            "1. source_fact: What is visibly present in [SOURCE]?\n"
+            "2. planned_fact: What did expected_facts ask to render?\n"
+            "3. rendered_fact: What did [RENDERED] actually produce?\n"
+            "SOURCE pixels are ground truth for subject count, framing, pose, setting, props, and clothing state.\n"
+            "Assign each defect an explicit `origin`:\n"
+            "- 'plan': SOURCE != PLAN and RENDERED matches PLAN (PLAN_HALLUCINATION).\n"
+            "- 'render': SOURCE agrees with PLAN, but RENDERED drifted (anatomy/style/exposure/prop/layout).\n"
+            "- 'memory': cast identity/profile contradicts SOURCE across panels.\n"
+            "- 'composite': individual panels look right but composition lost/corrupted a region.\n"
+            "- 'typeset': base art is faithful but dialogue text is missing, clipped, or overflowing.\n"
+            "- 'uncertain': insufficient evidence.\n"
+            "Valid codes: WRONG_CHARACTER, AGE_STAGE_DRIFT, WRONG_ENVIRONMENT, WARDROBE_DRIFT, POSE_OR_PROP_LOSS, "
+            "STYLE_DRIFT_CARTOON, ANATOMY_DEFECT, EXPOSURE_DARK, PLAN_HALLUCINATION, TEXT_OVERFLOW, TEXT_MISSING, "
+            "TRANSLATION_ERROR, COMPOSITE_ERROR, LAYOUT_ERROR, UNCERTAIN.\n"
+            "If RENDERED matches SOURCE and the requested style with no material defects, return verdict='pass'.\n"
+            "Respond strictly with ONE valid JSON object."
         )
         user_content: list[dict[str, Any]] = [
             {
@@ -1922,14 +1844,23 @@ class LocalVLMClient:
                     '  "verdict": "pass | fail | uncertain",\n'
                     '  "summary": "1 concise sentence",\n'
                     '  "defects": [\n'
-                    '    {"code": "WRONG_CHARACTER", "severity": "major", "observation": "", "evidence_ids": []}\n'
+                    '    {\n'
+                    '      "code": "PLAN_HALLUCINATION",\n'
+                    '      "origin": "layout | memory | plan | render | composite | typeset | uncertain",\n'
+                    '      "severity": "minor | major | critical",\n'
+                    '      "observation": "",\n'
+                    '      "source_fact": "",\n'
+                    '      "planned_fact": "",\n'
+                    '      "rendered_fact": "",\n'
+                    '      "evidence_ids": []\n'
+                    "    }\n"
                     "  ]\n"
                     "}"
                 ),
             },
-            {"type": "text", "text": "[SOURCE Manga Panel Crop]"},
+            {"type": "text", "text": src_label},
             {"type": "image_url", "image_url": {"url": src_uri}},
-            {"type": "text", "text": "[RENDERED Output Panel Crop]"},
+            {"type": "text", "text": ren_label},
             {"type": "image_url", "image_url": {"url": ren_uri}},
         ]
         raw = await self.chat_json(
@@ -1950,14 +1881,24 @@ class LocalVLMClient:
             code = str(d.get("code") or "UNCERTAIN").strip().upper()
             if code not in _VALID_DEFECT_CODES:
                 code = "UNCERTAIN"
+            origin = str(d.get("origin") or "uncertain").strip().lower()
+            if origin not in _VALID_DEFECT_ORIGINS:
+                origin = "plan" if code == "PLAN_HALLUCINATION" else "uncertain"
+            obs = str(d.get("observation", "")).strip()
+            if origin == "uncertain" and obs.upper().startswith("PLAN_HALLUCINATION"):
+                origin = "plan"
             sev = str(d.get("severity") or "major").strip().lower()
             if sev not in ("minor", "major", "critical"):
                 sev = "major"
             defects.append(
                 PanelDefect(
                     code=code,  # type: ignore[arg-type]
+                    origin=origin,  # type: ignore[arg-type]
                     severity=sev,  # type: ignore[arg-type]
-                    observation=str(d.get("observation", "")).strip(),
+                    observation=obs,
+                    source_fact=str(d.get("source_fact", "")).strip(),
+                    planned_fact=str(d.get("planned_fact", "")).strip(),
+                    rendered_fact=str(d.get("rendered_fact", "")).strip(),
                     evidence_ids=[str(e).strip() for e in (d.get("evidence_ids") or []) if str(e).strip()],
                 )
             )
@@ -1967,3 +1908,173 @@ class LocalVLMClient:
             defects=defects,
             summary=str(raw.get("summary", "")).strip(),
         )
+
+    async def rank_candidates(
+        self,
+        source_path: Path,
+        candidate_paths: list[Path],
+        expected_summary: str,
+        style_id: str = "cinematic_live_action",
+        style_directive: str = "",
+    ) -> dict[str, Any]:
+        """Rank up to 4 rendered candidates in a labeled 2x2 grid under the active style preset."""
+        from PIL import ImageDraw, ImageFont
+
+        # Preserve exact caller slot indices rather than shifting out missing files silently.
+        indexed_valid = [(slot, Path(p)) for slot, p in enumerate(candidate_paths[:4]) if Path(p).exists()]
+        if not indexed_valid:
+            return {"best_index": 0, "scores": [], "summary": "No readable candidate images."}
+        if len(indexed_valid) == 1:
+            only_slot = indexed_valid[0][0]
+            return {
+                "best_index": only_slot,
+                "scores": [{"index": only_slot, "total": 100, "note": "Single candidate available."}],
+                "summary": "Only one candidate image present.",
+            }
+
+        cell_w, cell_h = 512, 512
+        cols = 2
+        rows = 1 if len(indexed_valid) <= 2 else 2
+        sheet = Image.new("RGB", (cols * cell_w, rows * cell_h), (24, 24, 24))
+        draw = ImageDraw.Draw(sheet)
+        try:
+            font = ImageFont.truetype("arial.ttf", 36)
+        except Exception:
+            font = ImageFont.load_default()
+
+        valid_slots: list[int] = []
+        for grid_pos, (orig_slot, cp) in enumerate(indexed_valid):
+            valid_slots.append(orig_slot)
+            gx = (grid_pos % cols) * cell_w
+            gy = (grid_pos // cols) * cell_h
+            with Image.open(cp) as cim:
+                rgb = cim.convert("RGB")
+                rgb.thumbnail((cell_w - 8, cell_h - 8), Image.Resampling.LANCZOS)
+                ox = gx + (cell_w - rgb.width) // 2
+                oy = gy + (cell_h - rgb.height) // 2
+                sheet.paste(rgb, (ox, oy))
+            badge_box = (gx + 8, gy + 8, gx + 92, gy + 56)
+            draw.rectangle(badge_box, fill=(220, 48, 48))
+            draw.text((gx + 22, gy + 12), f"#{orig_slot}", fill=(255, 255, 255), font=font)
+
+        buf = io.BytesIO()
+        sheet.save(buf, format="JPEG", quality=88)
+        sheet_uri = encode_bytes_for_vlm(buf.getvalue(), max_side=1024, quality=88)
+        src_uri = encode_image_for_vlm(Path(source_path), max_side=768, quality=85)
+
+        system_prompt = (
+            "You are a visual QA judge ranking labeled candidate renders against the SOURCE page. "
+            "Score each candidate 0-25 on 4 style-aware criteria (total 0-100): "
+            "(1) style_adherence (faithful to the requested target style/medium — NOT forced photorealism if style is anime/oil/watercolor/etc.), "
+            "(2) integrity (intact anatomy, geometry, and composition with no severe artifacts), "
+            "(3) lighting (matches the source scene's intended lighting mood and readable exposure), "
+            "(4) fidelity (accurate subject count, identity, clothing state, props, and layout matching SOURCE). "
+            "Pick the highest-scoring label ID as `best_index`. Respond strictly with one JSON object."
+        )
+        user_content: list[dict[str, Any]] = [
+            {
+                "type": "text",
+                "text": (
+                    f"Target style: {style_id}"
+                    + (f" — {style_directive[:200]}" if style_directive else "")
+                    + f"\nExpected scene summary: {expected_summary}\n"
+                    f"Candidate labels shown in grid: {valid_slots}\n\n"
+                    "Return JSON with exact keys:\n"
+                    "{\n"
+                    f'  "best_index": {valid_slots[0]},\n'
+                    '  "scores": [\n'
+                    f'    {{"index": {valid_slots[0]}, "style_adherence": 22, "integrity": 20, "lighting": 21, "fidelity": 22, "total": 85, "note": ""}}\n'
+                    "  ],\n"
+                    '  "summary": "1 concise sentence explaining why best_index won"\n'
+                    "}"
+                ),
+            },
+            {"type": "text", "text": "[SOURCE Page]"},
+            {"type": "image_url", "image_url": {"url": src_uri}},
+            {"type": "text", "text": "[LABELED CANDIDATES GRID]"},
+            {"type": "image_url", "image_url": {"url": sheet_uri}},
+        ]
+        raw = await self.chat_json(
+            [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+            max_tokens=1800,
+            temperature=0.1,
+        )
+        best_idx = _coerce_int(raw.get("best_index"), valid_slots[0])
+        if best_idx not in valid_slots:
+            best_idx = valid_slots[0]
+        scores = [s for s in (raw.get("scores") or []) if isinstance(s, dict)]
+        return {
+            "best_index": best_idx,
+            "scores": scores,
+            "summary": str(raw.get("summary", "")).strip(),
+        }
+
+    async def resolve_character_conflict(
+        self,
+        character: CharacterProfile,
+        sample_crops: list[tuple[str, bytes]],
+        chapter_title: str = "",
+    ) -> dict[str, Any]:
+        """Resolve a conflicting character profile using source crops & evidence, allowing insufficient_evidence."""
+        system_prompt = (
+            "You are a continuity editor resolving a conflicting character profile using attached crops and dialogue quotes. "
+            "Determine gender/presentation, life stage, and intrinsic physical traits only (never page-specific outfits or backgrounds). "
+            "If the provided evidence is genuinely insufficient or contradictory, return gender_status='insufficient_evidence' "
+            "instead of guessing. Respond strictly with ONE valid JSON object."
+        )
+        user_content: list[dict[str, Any]] = [
+            {
+                "type": "text",
+                "text": (
+                    f"Chapter: {chapter_title or 'unspecified'}\n"
+                    f"char_id: {character.char_id}\n"
+                    f"canonical_name: {character.canonical_name}\n"
+                    f"aliases: {character.aliases}\n"
+                    f"current_gender: {character.gender_and_pronouns}\n"
+                    f"current_life_stage: {character.life_stage}\n"
+                    f"current_appearance: {character.appearance}\n"
+                    f"evidence_quotes: {character.evidence_quotes[:8]}\n\n"
+                    "Return JSON with exact keys:\n"
+                    "{\n"
+                    '  "gender_and_pronouns": "",\n'
+                    '  "gender_status": "confirmed | conflict | insufficient_evidence",\n'
+                    '  "life_stage": "child | high_school_student | young_adult | adult | middle_aged | elderly | unknown",\n'
+                    '  "appearance": "concise intrinsic traits only (no outfits or scenes)",\n'
+                    '  "reasoning": "1 concise sentence explaining the evidence"\n'
+                    "}"
+                ),
+            }
+        ]
+        for label, img_bytes in sample_crops[:3]:
+            uri = encode_bytes_for_vlm(img_bytes, max_side=768, quality=86)
+            user_content.append({"type": "text", "text": f"[{label}]"})
+            user_content.append({"type": "image_url", "image_url": {"url": uri}})
+
+        raw = await self.chat_json(
+            [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+            max_tokens=1400,
+            temperature=0.1,
+        )
+        raw_status = str(raw.get("gender_status") or "conflict").strip().lower()
+        if raw_status == "insufficient_evidence":
+            g_status = "unknown"
+        elif raw_status in ("confirmed", "conflict"):
+            g_status = raw_status
+        else:
+            g_status = "conflict"
+        stage = str(raw.get("life_stage") or character.life_stage or "unknown").strip().lower()
+        if stage not in _VALID_LIFE_STAGES:
+            stage = character.life_stage or "unknown"
+        return {
+            "gender_and_pronouns": str(raw.get("gender_and_pronouns") or character.gender_and_pronouns).strip(),
+            "gender_status": g_status,
+            "life_stage": stage,
+            "appearance": str(raw.get("appearance") or character.appearance).strip(),
+            "reasoning": str(raw.get("reasoning") or "").strip(),
+        }
