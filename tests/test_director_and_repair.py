@@ -1536,3 +1536,62 @@ async def test_render_full_page_uses_full_page_resolution(tmp_path: Path) -> Non
         await pipe.render_pages([0], force=True)
 
     assert captured_res == [1536]
+
+
+@pytest.mark.asyncio
+async def test_render_full_page_never_injects_other_page_as_image2(tmp_path: Path) -> None:
+    import io
+    from manga_remake.styles import TextMode
+
+    manga = tmp_path / "no_cross_anchor_book"
+    out = tmp_path / "out"
+    manga.mkdir(parents=True, exist_ok=True)
+    for name in ("001.jpg", "002.jpg"):
+        Image.new("RGB", (600, 900), (140, 140, 140)).save(manga / name, format="JPEG")
+    manifest = open_or_create_project(manga, out)
+    manifest.text_mode = TextMode.CLEAN_TEXTLESS
+    manifest.use_scene_anchor_ref = True
+
+    p0_clean = out / "clean_001.png"
+    Image.new("RGB", (600, 900), (180, 180, 180)).save(p0_clean, format="PNG")
+    manifest.pages[0].scene_id = "shared_school_scene"
+    manifest.pages[0].page_role = "story"
+    manifest.pages[0].clean_output_path = str(p0_clean)
+    manifest.pages[0].output_path = str(p0_clean)
+    manifest.pages[0].edit_prompt = "Page 1"
+
+    manifest.pages[1].scene_id = "shared_school_scene"
+    manifest.pages[1].page_role = "story"
+    manifest.pages[1].edit_prompt = "Page 2"
+    manifest.save()
+
+    pipe = MangaPipeline(
+        AppConfig(output_root=str(out), resolution=1024, full_page_resolution=1536, panel_by_panel=True),
+        manifest,
+    )
+    captured_refs: list[str | None] = []
+    captured_prompts: list[str] = []
+
+    def fake_build_wf(**kw):
+        captured_refs.append(kw.get("ref_image_name"))
+        captured_prompts.append(str(kw.get("prompt", "")))
+        return {"1": {}}
+
+    buf = io.BytesIO()
+    Image.new("RGB", (200, 300), (200, 200, 200)).save(buf, format="PNG")
+    fake_png = buf.getvalue()
+
+    with (
+        patch.object(pipe, "_wait_for_external_gpu_lease", new_callable=AsyncMock),
+        patch.object(pipe.comfy, "probe", return_value={"ok": True, "url": "http://127.0.0.1:8510", "object_info": {}, "has_qwen21_node": True, "has_qwen21_cache": False}),
+        patch.object(pipe.comfy, "upload_image", return_value="up.png"),
+        patch.object(pipe.comfy, "execute_workflow", return_value=(fake_png, {})),
+        patch.object(pipe.comfy, "free_vram", return_value=True),
+        patch.object(pipe.vlm, "unload_vram", return_value=True),
+        patch("manga_remake.pipeline.auto_select_models", return_value={}),
+        patch("manga_remake.pipeline.build_qwen21_workflow", side_effect=fake_build_wf),
+    ):
+        await pipe.render_pages([1], force=True)
+
+    assert captured_refs == [None]
+    assert "<image2>" not in captured_prompts[0]

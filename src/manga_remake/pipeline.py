@@ -2408,16 +2408,10 @@ class MangaPipeline:
                         uploaded_page = await self.comfy.upload_image(
                             comfy_url, src_path, f"page_{self.manifest.project_id}_{idx:04d}.png"
                         )
+                        # NEVER inject another entire multi-panel rendered page as <image2> on full-page renders:
+                        # Qwen-Image-2.1 splices <image2>'s VAE latents straight into the sequence and overwrites
+                        # <image1>'s layout, fusing/severing limbs across pages and spreading dark exposure.
                         active_ref = uploaded_ref_name
-                        if not active_ref and self.manifest.use_scene_anchor_ref:
-                            anchor_page = select_scene_anchor_page(self.manifest, page)
-                            if anchor_page is not None:
-                                anchor_file = anchor_page.clean_output_path or anchor_page.output_path
-                                active_ref = await self.comfy.upload_image(
-                                    comfy_url,
-                                    Path(anchor_file),
-                                    f"anchor_{self.manifest.project_id}_{anchor_page.scene_id}.png",
-                                )
 
                         full_res = (
                             max(self.config.resolution, self.config.full_page_resolution)
@@ -2427,7 +2421,7 @@ class MangaPipeline:
                         full_prompt = compile_panel_prompt(
                             page.edit_prompt,
                             memory=self.manifest.book_memory,
-                            has_scene_anchor=bool(active_ref and not uploaded_ref_name),
+                            has_scene_anchor=False,
                             backend=backend_caps,
                             erase_sfx=(text_mode != TextMode.PRESERVE_ORIGINAL_BUBBLES),
                         )
