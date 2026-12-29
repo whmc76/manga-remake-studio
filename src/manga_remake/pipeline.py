@@ -1458,10 +1458,28 @@ class MangaPipeline:
                     message=f"分镜规划失败 {page.filename}: {exc}",
                 )
 
-        for start in range(0, len(to_plan), effective_batch):
+        single_panel_queue: list[int] = []
+        for idx in to_plan:
+            pg = self.manifest.pages[idx]
+            src_path = Path(pg.source_path)
+            dps = (
+                detect_manga_panels(src_path)
+                if (self.config.panel_by_panel and pg.page_role not in NON_STORY_ROLES)
+                else []
+            )
+            if len(dps) >= 2:
+                if cancel_event and cancel_event.is_set():
+                    raise asyncio.CancelledError("Analysis cancelled.")
+                # Multi-panel pages MUST use plan_page_edit with actual [Panel k Crop] images
+                # so panel order and per-panel attributes never scramble.
+                await _plan_single_page(idx)
+            else:
+                single_panel_queue.append(idx)
+
+        for start in range(0, len(single_panel_queue), effective_batch):
             if cancel_event and cancel_event.is_set():
                 raise asyncio.CancelledError("Analysis cancelled.")
-            chunk = to_plan[start : start + effective_batch]
+            chunk = single_panel_queue[start : start + effective_batch]
             if len(chunk) == 1:
                 await _plan_single_page(chunk[0])
                 continue
@@ -1479,17 +1497,12 @@ class MangaPipeline:
                     self.manifest.pages,
                     window=self.config.context_window,
                 )
-                dps = (
-                    detect_manga_panels(src_path)
-                    if (self.config.panel_by_panel and pg.page_role not in NON_STORY_ROLES)
-                    else []
-                )
                 batch_items.append(
                     {
                         "page_index": idx,
                         "page_path": src_path,
                         "context_slice": ctx_slice,
-                        "detected_panels": dps if len(dps) >= 2 else None,
+                        "detected_panels": None,
                     }
                 )
             self.manifest.save()
@@ -2021,7 +2034,9 @@ class MangaPipeline:
                         item_seed: int,
                         prefix: str,
                         extra_refs: list[str] | None = None,
+                        res_override: int | None = None,
                     ) -> dict[str, Any]:
+                        eff_res = int(res_override) if res_override else int(self.config.resolution)
                         if use_custom:
                             if not self.config.custom_workflow_path:
                                 raise ValueError("workflow_preset='custom' requires custom_workflow_path.")
@@ -2035,7 +2050,7 @@ class MangaPipeline:
                                     "{{SEED}}": item_seed,
                                     "{{STEPS}}": self.config.steps,
                                     "{{CFG}}": self.config.cfg,
-                                    "{{RESOLUTION}}": self.config.resolution,
+                                    "{{RESOLUTION}}": eff_res,
                                 },
                             )
                         if self.config.workflow_preset == "flux3_klein":
@@ -2054,7 +2069,7 @@ class MangaPipeline:
                                 cfg=klein_cfg,
                                 sampler_name=self.config.sampler_name,
                                 scheduler=self.config.scheduler,
-                                resolution=self.config.resolution,
+                                resolution=eff_res,
                                 lora_strength=self.config.lora_strength,
                                 filename_prefix=prefix,
                             )
@@ -2090,7 +2105,7 @@ class MangaPipeline:
                             cfg=cfg_val,
                             sampler_name=self.config.sampler_name,
                             scheduler=self.config.scheduler,
-                            resolution=self.config.resolution,
+                            resolution=eff_res,
                             use_lightning=is_lightning,
                             lora_strength=self.config.lora_strength,
                             cache_device=self.config.cache_device,
@@ -2404,6 +2419,11 @@ class MangaPipeline:
                                     f"anchor_{self.manifest.project_id}_{anchor_page.scene_id}.png",
                                 )
 
+                        full_res = (
+                            max(self.config.resolution, self.config.full_page_resolution)
+                            if page.page_role not in NON_STORY_ROLES
+                            else self.config.resolution
+                        )
                         full_prompt = compile_panel_prompt(
                             page.edit_prompt,
                             memory=self.manifest.book_memory,
@@ -2416,11 +2436,12 @@ class MangaPipeline:
                             comfy_url,
                             _build_wf(
                                 full_prompt,
-                                page.negative_prompt,
+                                sanitize_negative_prompt(page.negative_prompt, page.panel_breakdown),
                                 uploaded_page,
                                 active_ref,
                                 seed,
                                 f"manga_remake/{self.manifest.project_id}_{idx:04d}",
+                                res_override=full_res,
                             ),
                             on_progress=_on_prog,
                             cancel_event=cancel_event,

@@ -119,6 +119,12 @@ class AppConfig(BaseModel):
     lora_strength: float = Field(default=1.0, ge=0.0, le=2.0)
 
     resolution: int = Field(default=1024, ge=256, le=2048)
+    full_page_resolution: int = Field(
+        default=1536,
+        ge=512,
+        le=2560,
+        description="Higher resolution for unsplit multi-panel full-page story renders (prevents limb mutilation).",
+    )
     steps: int = Field(default=20, ge=1, le=80)
     cfg: float = Field(default=2.0, ge=0.0, le=20.0)
     panel_by_panel: bool = Field(

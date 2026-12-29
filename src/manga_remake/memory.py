@@ -703,6 +703,16 @@ def sanitize_negative_prompt(
         "logo": ("logo", "brand print", "jersey number", "bib"),
         "emblem": ("emblem", "crest", "badge", "patch"),
     }
+    dark_scene_blob = " ".join(
+        f"{p.location} {p.lighting}" for p in panel_breakdown
+    ).lower()
+    is_explicit_night = bool(
+        re.search(
+            r"\b(?:night street|night exterior|outdoor.{0,20}night|at night|nighttime|midnight|blackout|pitch dark|lights (?:turned )?off|power out)\b",
+            dark_scene_blob,
+        )
+    )
+    night_conflict_substrs = ("pitch dark room", "lights off", "underexposed")
 
     seen: set[str] = set()
     kept: list[str] = []
@@ -716,6 +726,8 @@ def sanitize_negative_prompt(
         if has_outdoor and any(s in low for s in _OUTDOOR_CONFLICT_SUBSTRS):
             continue
         if has_indoor and any(s in low for s in _INDOOR_CONFLICT_SUBSTRS):
+            continue
+        if is_explicit_night and any(s in low for s in night_conflict_substrs):
             continue
         if any(
             guard_key in low and any(w in positive_blob for w in allowed_words)

@@ -183,18 +183,16 @@ def _xy_cut_recursive(
     if strict:
         return strict
 
-    # Pass 2: bounded relaxed fallback (88% white, thicker gutter) ONLY on large unsplit regions
-    # where a tiny hair/bubble/SFX overlap crosses a real white gutter.
-    if depth <= 2 and tw >= min_panel_w * 2.8 and th >= min_panel_h * 3.0:
-        relaxed = _split_at_ratio(0.88, max(3, min_gutter_px))
-        if relaxed:
-            return relaxed
-
     return [(tx1, ty1, tx2, ty2)]
 
 
-def detect_manga_panels(image_path: Path) -> list[DetectedPanel]:
-    """Detect story panels via recursive XY-cut on white gutters in manga reading order."""
+def detect_manga_panels(image_path: Path, max_aspect_ratio: float = 3.0) -> list[DetectedPanel]:
+    """Detect story panels via strict pure-white XY-cut gutters in manga reading order.
+
+    Refuses to slice through overlapping limbs/ink (no relaxed gutter fallback) and
+    falls back to a single full-page panel if any split panel would have an extreme
+    aspect ratio (> max_aspect_ratio) that distorts anatomy in diffusion latents.
+    """
     with Image.open(image_path) as im:
         orig_w, orig_h = im.size
         work_w = min(900, orig_w)
@@ -225,6 +223,22 @@ def detect_manga_panels(image_path: Path) -> list[DetectedPanel]:
         for (x1, y1, x2, y2) in raw_boxes
         if (x2 - x1) >= work_w * 0.14 and (y2 - y1) >= work_h * 0.09
     ]
+
+    # Aspect-ratio safety guard: reject splits that yield ultra-thin strips distorting limbs/bodies.
+    if len(kept) >= 2:
+        inv_x_chk = orig_w / float(work_w)
+        inv_y_chk = orig_h / float(work_h)
+        for wx1, wy1, wx2, wy2 in kept:
+            pw = max(1.0, (wx2 - wx1) * inv_x_chk)
+            ph = max(1.0, (wy2 - wy1) * inv_y_chk)
+            if max(pw / ph, ph / pw) > max_aspect_ratio:
+                return [
+                    DetectedPanel(
+                        panel_index=1,
+                        bbox=[0, 0, orig_w, orig_h],
+                        norm_bbox=[0.0, 0.0, 1.0, 1.0],
+                    )
+                ]
 
     inv_x = orig_w / float(work_w)
     inv_y = orig_h / float(work_h)

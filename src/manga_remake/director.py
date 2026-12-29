@@ -487,6 +487,29 @@ _SFX_ERASURE_DIRECTIVE = (
 )
 
 
+_ANATOMY_INTEGRITY_DIRECTIVE = (
+    "ANATOMY INTEGRITY LOCK: Complete, naturally connected intact human anatomy, limbs, hands, "
+    "and feet strictly faithful to <image1> — never sever, detach, float, or fuse body parts."
+)
+
+_EXPOSURE_LOCK_DIRECTIVE = (
+    "EXPOSURE LOCK: Bright, well-lit, evenly exposed scene with indoor ceiling lights ON or clear "
+    "daylight and clean shadow readability — NEVER render a lights-off pitch-dark room or heavy black vignette."
+)
+
+_NIGHT_OR_DARK_RE = re.compile(
+    r"\b(?:night street|night exterior|outdoor.{0,20}night|at night|nighttime|midnight|blackout|pitch dark|lights (?:turned )?off|power out)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_explicit_night_or_blackout(base_prompt: str, panel: PanelDetail | None) -> bool:
+    blob = base_prompt or ""
+    if panel is not None:
+        blob = f"{blob} {panel.location or ''} {panel.lighting or ''}"
+    return bool(_NIGHT_OR_DARK_RE.search(blob))
+
+
 def compile_panel_prompt(
     base_prompt: str,
     *,
@@ -504,6 +527,10 @@ def compile_panel_prompt(
 
     if erase_sfx:
         notes.append(_SFX_ERASURE_DIRECTIVE)
+
+    notes.append(_ANATOMY_INTEGRITY_DIRECTIVE)
+    if not _is_explicit_night_or_blackout(base_prompt, panel):
+        notes.append(_EXPOSURE_LOCK_DIRECTIVE)
 
     if panel is not None:
         actor_profs = _panel_actor_profiles(panel, memory) if memory is not None else []

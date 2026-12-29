@@ -83,7 +83,10 @@ BUILTIN_STYLES: list[StylePreset] = [
         ),
         negative_prompt=(
             "anime, manga, cartoon, 2D illustration, cel shading, ink outlines, screentone, "
-            "comic hatching, plastic skin, doll face, 3D CGI render, deformed anatomy, blurry"
+            "comic hatching, plastic skin, doll face, 3D CGI render, deformed anatomy, blurry, "
+            "severed limbs, floating body parts, detached feet or hands, amputated, dismembered, "
+            "fused limbs, extra limbs, missing limbs, pitch dark room, lights off, underexposed, "
+            "heavy black vignette"
         ),
         casting_hint=(
             "Natural East Asian live-action actors matching each character's exact drawn age, body silhouette, "
@@ -91,7 +94,11 @@ BUILTIN_STYLES: list[StylePreset] = [
             "and facial proportions directly from <image1> — never slim, flatten, or average out their physique "
             "unless the artwork explicitly depicts a different build or ethnicity."
         ),
-        lighting_hint="Natural cinematic lighting, subtle film grain, balanced contrast, realistic shadows.",
+        lighting_hint=(
+            "Bright, well-lit, evenly exposed natural daylight or crisp indoor ceiling lights ON with clear "
+            "room and skin visibility, subtle film grain, realistic shadows. Avoid unmotivated lights-off dim "
+            "rooms or heavy black vignette."
+        ),
     ),
     StylePreset(
         id="japanese_film_drama",
